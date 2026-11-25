@@ -2127,7 +2127,7 @@ fn fileSection(app: *App, d: Document) void {
             ui.text("Frame {d} / {d}{s}", .{ d.display.real.index + 1, d.frameCount(), if (app.session.isEdited(d.display.real.index)) "  (edited)" else "" });
             if (f.path) |p| {
                 const stale = if (app.session.isEdited(d.display.real.index)) " (stale: this frame is edited)" else "";
-                if (p.coordinate) |x| ui.textWrapped("Reaction coordinate {d}{s}{s}", .{ x, if (p.mass_weighted) " " ++ cv.path.mass_weighted_unit else "", stale });
+                if (p.coordinate) |x| ui.textWrapped("Rxn coord {d}{s}{s}", .{ x, if (p.mass_weighted) " " ++ cv.path.mass_weighted_unit else "", stale });
                 // Always two lines, so that nothing below moves from frame to frame.
                 if (p.number == 0 and p.moved > 0) {
                     ui.textWrapped("point 0, moved {d:.3} A to match the others; geometry {d} of the file", .{ p.moved, p.geometry });
