@@ -1,6 +1,7 @@
 #!/bin/sh
 # Enable once per clone: git config core.hooksPath .githooks
 set -eu
-zig fmt --check build.zig build.zig.zon src packaging
+# packaging/aur holds only what makepkg built.
+zig fmt --check --exclude packaging/aur build.zig build.zig.zon src packaging
 zig build --error-style minimal
 zig build test --error-style minimal
