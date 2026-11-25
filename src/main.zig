@@ -335,6 +335,7 @@ pub fn main(init: std.process.Init) !void {
         if (args.play) app.togglePlay();
     }
 
+    var last_start: ?Io.Timestamp = null;
     while (!app.quit_requested) {
         var ev: c.SDL_Event = undefined;
         const idle = !app.playing and app.saving == null and !app.data.reading() and app.isSettled() and startup.phase == .done;
@@ -342,6 +343,8 @@ pub fn main(init: std.process.Init) !void {
         if (idle and c.SDL_WaitEventTimeout(&ev, wait_ms)) handleEvent(&app, &ev);
         while (c.SDL_PollEvent(&ev)) handleEvent(&app, &ev);
 
+        const t_start = Io.Timestamp.now(io, .awake);
+        defer last_start = t_start;
         app.update();
         ui_scale.apply(window, app.ui_scale);
         const want_theme: ThemeKey = .{ .theme = app.style.theme, .aero = app.style.shading == .aero };
@@ -361,10 +364,13 @@ pub fn main(init: std.process.Init) !void {
         c.igNewFrame();
         app.drawUi();
         c.igRender();
+        const t_ui = Io.Timestamp.now(io, .awake);
         app.refresh();
+        const t_scene = Io.Timestamp.now(io, .awake);
 
         // Nothing to draw into while minimized.
         const frame = try gpu.beginFrame() orelse continue;
+        const t_wait = Io.Timestamp.now(io, .awake);
         const w: c_int = @intCast(frame.extent.width);
         const h: c_int = @intCast(frame.extent.height);
         const aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(@max(h, 1)));
@@ -386,6 +392,8 @@ pub fn main(init: std.process.Init) !void {
 
         const action = try startup.step(&app, io, w, h);
         try gpu.endFrame(frame, action == .screenshot);
+        const t_end = Io.Timestamp.now(io, .awake);
+        app.frame_times.add(if (last_start) |l| micros(l, t_start) else 0, .{ micros(t_start, t_ui), micros(t_ui, t_scene), micros(t_scene, t_wait), micros(t_wait, t_end) });
         switch (action) {
             .none => {},
             .exit => break,
@@ -395,6 +403,10 @@ pub fn main(init: std.process.Init) !void {
             },
         }
     }
+}
+
+fn micros(a: Io.Timestamp, b: Io.Timestamp) u32 {
+    return @intCast(std.math.clamp(@divTrunc(a.durationTo(b).nanoseconds, 1000), 0, std.math.maxInt(u32)));
 }
 
 /// Keeps ImGui's style and font scale in sync with the monitor's content
