@@ -1,6 +1,7 @@
 //! What the timeline's axis measures: frames, or a column of a source that only goes
-//! one way. Nothing is interpolated: a frame is at the value of the last row at or
-//! before it, so frames without a row of their own share a place.
+//! one way. Places between two rows are spread evenly between their values; after the
+//! last row nothing is known, and all share its place. Only places are: the values of
+//! series are those of rows.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = @import("align.zig").Alignment;
@@ -92,11 +93,20 @@ pub const Coordinate = struct {
     fn span(values: []const f64, at: Alignment, frames: usize) union(enum) { refused: Refusal, ends: Ends } {
         if (check(values)) |r| return .{ .refused = r };
         if (frames < 2) return .{ .refused = .outside };
-        const last = at.rowAt(@floatFromInt(frames - 1), values.len) orelse return .{ .refused = .outside };
-        const first: usize = @intFromFloat(@max(@ceil(at.offset), 0));
-        const from = values[at.rowAt(@floatFromInt(first), values.len) orelse return .{ .refused = .outside }];
-        if (from == values[last]) return .{ .refused = .constant };
-        return .{ .ends = .{ .first = first, .from = from, .to = values[last] } };
+        const first: usize = @intFromFloat(std.math.clamp(@ceil(at.offset), 0, 1e15));
+        if (first >= frames) return .{ .refused = .outside };
+        const from = valueIn(values, at, @floatFromInt(first)) orelse return .{ .refused = .outside };
+        const to = valueIn(values, at, @floatFromInt(frames - 1)).?;
+        if (from == to) return .{ .refused = .constant };
+        return .{ .ends = .{ .first = first, .from = from, .to = to } };
+    }
+
+    fn valueIn(values: []const f64, at: Alignment, position: f64) ?f64 {
+        const r = at.rowAt(position, values.len) orelse return null;
+        if (r + 1 == values.len) return values[r];
+        const t = std.math.clamp((position - at.frameOf(r)) / at.frames_per_row, 0, 1);
+        if (t < 1e-9) return values[r];
+        return values[r] + t * (values[r + 1] - values[r]);
     }
 
     pub fn valueOf(c: *const Coordinate, p: f64) f64 {
@@ -113,7 +123,25 @@ pub const Coordinate = struct {
     }
 
     pub fn place(c: *const Coordinate, position: f64) ?f64 {
-        return c.placeOf(c.values[c.row(position) orelse return null]);
+        return c.placeOf(c.valueAt(position) orelse return null);
+    }
+
+    /// Between two rows it is an estimate; see `isRow`.
+    pub fn valueAt(c: *const Coordinate, position: f64) ?f64 {
+        return valueIn(c.values, c.at, position);
+    }
+
+    /// Whether the value at a position is a row's.
+    pub fn isRow(c: *const Coordinate, position: f64) bool {
+        const r = c.row(position) orelse return false;
+        return @abs(position - c.at.frameOf(r)) <= 1e-6 * @max(c.at.frames_per_row, 1);
+    }
+
+    /// The position among the frames that is at `p`, the first one if there are
+    /// several; within the trajectory.
+    pub fn positionAt(c: *const Coordinate, p: f64) f64 {
+        const last: f64 = @floatFromInt(c.frames - 1);
+        return std.math.clamp(c.positionFrom(p, false), @as(f64, @floatFromInt(c.first)), last);
     }
 
     /// How far it reaches past the trajectory's ends.
@@ -143,7 +171,8 @@ pub const Coordinate = struct {
         return c.frameFrom(before, false);
     }
 
-    /// Position of its first row at `p` or after it (with `past`, after it), or infinity.
+    /// The first position at `p` (with `past`, the last), or infinity if it is after
+    /// the last row.
     fn positionFrom(c: *const Coordinate, p: f64, past: bool) f64 {
         var lo: usize = 0;
         var hi = c.values.len;
@@ -152,7 +181,11 @@ pub const Coordinate = struct {
             const at = c.placeOf(c.values[mid]);
             if (at < p or (past and at == p)) lo = mid + 1 else hi = mid;
         }
-        return if (lo == c.values.len) std.math.inf(f64) else c.at.frameOf(lo);
+        if (lo == c.values.len) return std.math.inf(f64);
+        if (lo == 0) return c.at.frameOf(0);
+        const a = c.placeOf(c.values[lo - 1]);
+        const b = c.placeOf(c.values[lo]);
+        return c.at.frameOf(lo - 1) + (p - a) / (b - a) * c.at.frames_per_row;
     }
 };
 
@@ -185,6 +218,12 @@ pub const Axis = struct {
         return @min(a.window.frameAt(px, a.x0, a.width), n - 1);
     }
 
+    /// The position among the frames at `px`.
+    pub fn positionAt(a: Axis, px: f32) f64 {
+        const p = a.window.fromX(px, a.x0, a.width);
+        return if (a.coord) |c| c.positionAt(p) else p;
+    }
+
     /// The frames in view, and those that lines going out of it lead to: [first, end).
     pub fn frames(a: Axis, n: usize) [2]usize {
         const c = a.coord orelse return a.window.frames(n);
@@ -198,7 +237,8 @@ pub const Axis = struct {
     pub fn rows(a: Axis, at: Alignment, count: usize) [2]usize {
         if (a.coord) |c| {
             const first = at.rowAt(c.positionFrom(a.window.lo, false), count) orelse 0;
-            const end = at.rowFrom(c.positionFrom(a.window.hi, true), count);
+            // Not to lose the last one to rounding.
+            const end = at.rowsTo(c.positionFrom(a.window.hi, true) + 1e-6, count);
             return .{ first, @max(first, end) };
         }
         const first = at.rowAt(a.window.lo, count) orelse 0;
@@ -214,6 +254,7 @@ pub const Axis = struct {
 
 const testing = std.testing;
 const expectEqual = testing.expectEqual;
+const expect = testing.expect;
 
 fn testCoordinate(values: []const f64, at: Alignment, frames: usize) !Coordinate {
     return (try Coordinate.init(testing.allocator, values, at, frames)).ok;
@@ -221,21 +262,27 @@ fn testCoordinate(values: []const f64, at: Alignment, frames: usize) !Coordinate
 
 const by_ten: Alignment = .{ .rule = .whole, .frames_per_row = 10 };
 
-test "frames are at the value of the last row, and nowhere between" {
+test "frames between rows are spread evenly, and after the last all at its place" {
     var c = try testCoordinate(&.{ 0.5, 0.6, 0.6, 0.9 }, by_ten, 31);
     defer c.deinit(testing.allocator);
-    for (0..10) |f| try expectEqual(0, c.place(@floatFromInt(f)).?);
-    try testing.expectApproxEqAbs(7.5, c.place(10).?, 1e-9);
-    try expectEqual(c.place(10), c.place(29));
+    for (0..11) |f| try testing.expectApproxEqAbs(0.75 * @as(f64, @floatFromInt(f)), c.place(@floatFromInt(f)).?, 1e-9);
+    try testing.expectApproxEqAbs(0.525, c.valueAt(2.5).?, 1e-12);
+    try expectEqual(0.6, c.valueAt(10).?);
+    try expect(c.isRow(10) and !c.isRow(11) and c.isRow(0) and !c.isRow(-1));
+    try expectEqual(c.place(10), c.place(20));
     try testing.expectApproxEqAbs(30, c.place(30).?, 1e-9);
-    try testing.expectApproxEqAbs(0.6, c.valueOf(c.place(15).?), 1e-12);
-    // And back, to the first frame there; rows 1 and 2 are a tie.
+    try expectEqual(c.place(30), c.place(35));
+    // And back, to the first there; rows 1 and 2 are a tie.
     try expectEqual(0, c.frameAt(-5));
-    try expectEqual(0, c.frameAt(3));
-    try expectEqual(10, c.frameAt(4));
-    try expectEqual(10, c.frameAt(18));
-    try expectEqual(30, c.frameAt(19));
+    try expectEqual(4, c.frameAt(3));
+    try expectEqual(10, c.frameAt(7.5));
+    try expectEqual(21, c.frameAt(9.7));
     try expectEqual(30, c.frameAt(99));
+    try testing.expectApproxEqAbs(2.5, c.positionAt(c.place(2.5).?), 1e-9);
+    try testing.expectApproxEqAbs(10, c.positionAt(c.place(15).?), 1e-9);
+    try testing.expectApproxEqAbs(23.7, c.positionAt(c.place(23.7).?), 1e-9);
+    try expectEqual(0, c.positionAt(-9));
+    try expectEqual(30, c.positionAt(99));
     try expectEqual([2]f64{ 0, 0 }, c.beyond());
 }
 
@@ -267,6 +314,9 @@ test "every frame leads to a place, and that back to the first frame there" {
             const back = c.frameAt(p);
             try testing.expect(back <= f);
             try expectEqual(p, c.place(@floatFromInt(back)).?);
+            const position = c.positionAt(p);
+            try testing.expectApproxEqAbs(p, c.place(position).?, 1e-6 * @as(f64, @floatFromInt(n)));
+            try testing.expect(position <= @as(f64, @floatFromInt(f)) + 1e-6);
             if (back > c.first) try testing.expect(c.place(@floatFromInt(back - 1)).? < p);
             if (f > c.first) try testing.expect(c.place(@floatFromInt(f - 1)).? <= p);
         }
@@ -292,6 +342,7 @@ test "frames before the first row have no place, and rows past the ends are in r
     try expectEqual(null, c.place(1));
     try expectEqual(2, c.frameAt(0));
     // It goes down, and is drawn left to right.
+    try testing.expectApproxEqAbs(4.5, c.valueAt(3).?, 1e-12);
     try expectEqual(0, c.place(2).?);
     try testing.expectApproxEqAbs(6, c.place(6).?, 1e-9);
     var d = try testCoordinate(&.{ 0, 1, 2, 3, 4 }, .{ .rule = .clock, .offset = -1, .frames_per_row = 1 }, 3);
@@ -309,7 +360,7 @@ test "columns that can't be an axis, with the first row that is wrong" {
     try expectEqual(.few, check(&.{2}).?);
     try expectEqual(null, check(&.{ 2, 2, 2 }));
     try expectEqual(.constant, Coordinate.refusal(&.{ 2, 2, 2 }, by_ten, 21).?);
-    try expectEqual(.constant, Coordinate.refusal(&.{ 1, 1, 2 }, by_ten, 15).?);
+    try expectEqual(.constant, Coordinate.refusal(&.{ 1, 1, 2 }, by_ten, 11).?);
     try expectEqual(.outside, Coordinate.refusal(&.{ 1, 2 }, .{ .rule = .user, .offset = 50, .frames_per_row = 1 }, 20).?);
     try expectEqual(.outside, Coordinate.refusal(&.{ 1, 2 }, by_ten, 1).?);
     try expectEqual(.outside, Coordinate.refusal(&.{ 1, 2 }, .{ .rule = .user, .offset = 18.5, .frames_per_row = 1 }, 19).?);

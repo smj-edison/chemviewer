@@ -40,37 +40,49 @@ pub fn draw(app: *App, h: f32) void {
     c.igSameLine(0, -1);
 
     // Frame number: type one and press Enter to go there, or select and copy it.
+    const enter = c.ImGuiInputTextFlags_EnterReturnsTrue | c.ImGuiInputTextFlags_AutoSelectAll;
+    const head = plot.playhead(app, d);
     c.igAlignTextToFramePadding();
     ui.text("frame", .{});
     c.igSameLine(0, -1);
-    c.igSetNextItemWidth(c.igGetFontSize() * 4.5);
-    var cur: c_int = @intCast(d.current + 1);
-    if (c.igInputInt("##frame", &cur, 0, 0, c.ImGuiInputTextFlags_EnterReturnsTrue | c.ImGuiInputTextFlags_AutoSelectAll)) {
-        app.setFrame(@intCast(std.math.clamp(cur, 1, @as(c_int, @intCast(@max(n, 1)))) - 1));
-    }
-    ui.tooltip("Type a frame number and press Enter.");
+    c.igSetNextItemWidth(c.igGetFontSize() * 5.5);
+    // A blend runs by too fast to read.
+    var number = (if (app.playing) @floor(head) else head) + 1;
+    if (c.igInputDouble("##frame", &number, 0, 0, "%.10g", enter)) app.goTo(number - 1);
+    ui.tooltip("Type a frame number and press Enter. Between two frames, the structure and all values are those of the last one before.");
     c.igSameLine(0, -1);
     ui.text("/ {d}", .{n});
     c.igSameLine(0, -1);
     if (app.timeline.coord) |*x| {
-        // As it is in the file, and where.
-        var buf: [128]u8 = undefined;
-        const s = plot.coordValue(x, @floatFromInt(d.current), &buf);
-        var text: [129]u8 = undefined;
-        @memcpy(text[0..s.len], s);
-        text[s.len] = 0;
-        c.igSetNextItemWidth(c.igGetFontSize() * 9);
-        _ = c.igInputText("##coordinate", &text, s.len + 1, c.ImGuiInputTextFlags_ReadOnly | c.ImGuiInputTextFlags_AutoSelectAll, null, null);
+        const at = if (app.playing) @floor(head) else head;
+        c.igSetNextItemWidth(c.igGetFontSize() * 7);
+        if (x.valueAt(at)) |v| {
+            var value = v;
+            if (c.igInputDouble("##coordinate", &value, 0, 0, "%.15g", enter) and std.math.isFinite(value)) app.goTo(x.positionAt(x.placeOf(value)));
+        } else {
+            var none = "-".*;
+            _ = c.igInputText("##coordinate", &none, none.len + 1, c.ImGuiInputTextFlags_ReadOnly, null, null);
+        }
         const hovered = c.igIsItemHovered(c.ImGuiHoveredFlags_ForTooltip);
         if (plot.coordUnit(app)) |u| {
             c.igSameLine(0, c.igGetStyle().*.ItemInnerSpacing.x);
             ui.text("{s}", .{u});
         }
         if (hovered and c.igBeginTooltip()) {
-            ui.text("Where this frame is on the axis, from the last row at or before it:", .{});
-            ui.text("{s}", .{plot.coordText(app, x, @floatFromInt(d.current), &buf)});
+            var buf: [256]u8 = undefined;
+            ui.text("Where the playhead is on the axis: {s}.", .{plot.coordText(app, x, at, &buf)});
+            ui.text("Type a value and press Enter to go there.", .{});
             c.igEndTooltip();
         }
+        c.igSameLine(0, -1);
+        // Never mistaken for a value in the file. It keeps its room, so that nothing moves.
+        const left = c.igGetCursorScreenPos();
+        const doubt: [:0]const u8 = if (x.row(at)) |row|
+            (if (x.isRow(at)) "" else if (row + 1 == x.values.len) "last row" else "estimated")
+        else
+            "";
+        c.igDummy(ui.v2(c.igCalcTextSize("estimated", null, false, -1).x, c.igGetFrameHeight()));
+        c.ImDrawList_AddText_Vec2(c.igGetWindowDrawList(), ui.v2(left.x, left.y + c.igGetStyle().*.FramePadding.y), c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 1), doubt.ptr, null);
         c.igSameLine(0, -1);
     }
     c.igSetNextItemWidth(c.igGetFontSize() * 10);

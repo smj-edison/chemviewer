@@ -54,6 +54,9 @@ loop_playback: bool = true,
 /// Right-drag scrubbing on the timeline (null = not scrubbing): pixels moved
 /// that don't add up to a whole frame yet.
 fine_scrub: ?f32 = null,
+/// The playhead rests this far past a frame. Everything floors: what is shown and edited
+/// is the frame's.
+rest: ?struct { frame: usize, part: f64 } = null,
 /// Frame last scrubbed to by the current drag on the timeline.
 plot_drag: ?usize = null,
 timeline: plot_mod.State = .{},
@@ -476,9 +479,24 @@ pub fn moveTo(app: *App, index: usize) void {
     const to = @min(index, d.frameCount() - 1);
     if (to != d.current and to != d.display.real.index) app.endDrag(false);
     d.current = to;
+    app.rest = null;
     app.interp_t = 0;
     // Ask the loader right away (the UI sets frames mid-frame, after update()).
     d.stream.request(d.current);
+}
+
+/// Put the playhead at a position among the frames, perhaps between two.
+pub fn goTo(app: *App, position: f64) void {
+    const d = &(app.doc orelse return);
+    if (d.frameCount() == 0 or !std.math.isFinite(position)) return;
+    const at = std.math.clamp(position, 0, @as(f64, @floatFromInt(d.frameCount() - 1)));
+    // A whole number but for rounding is one.
+    const near = @abs(@round(at) - at) < 1e-6;
+    const floor = if (near) @round(at) else @floor(at);
+    const frame: usize = @intFromFloat(floor);
+    if (app.playing) app.togglePlay();
+    if (frame == d.current) app.moveTo(frame) else app.setFrame(frame);
+    if (!near) app.rest = .{ .frame = frame, .part = at - floor };
 }
 
 /// True when the displayed frame is the requested one, or that one can't be
@@ -984,6 +1002,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
 }
 
 pub fn togglePlay(app: *App) void {
+    app.rest = null;
     const d = app.doc orelse return;
     if (d.frameCount() < 2) return;
     app.endDrag(false);
@@ -3858,6 +3877,39 @@ test "the timeline's window: a new file's, following, and pans that hold" {
     try expectEqual(Window.all(50), s.window);
 }
 
+test "the playhead rests between frames, and everything floors" {
+    var t: TestApp = try .init(20);
+    defer t.deinit();
+    const d = &t.app.doc.?;
+    t.app.goTo(2.25);
+    try t.settle();
+    try expectEqual(2, d.current);
+    try expectEqual(2.25, plot_mod.playhead(&t.app, d));
+    try expectEqual(2, d.display.real.index);
+    // Editing edits that frame.
+    t.setDistance(3);
+    try expect(t.app.session.isEdited(2));
+    // Any other way to a frame is to the frame itself, also back to this one.
+    t.app.goTo(2.25);
+    t.app.setFrame(2);
+    try expectEqual(2, plot_mod.playhead(&t.app, d));
+    t.app.goTo(2.25);
+    d.current = 5; // as playback does
+    try expectEqual(5, plot_mod.playhead(&t.app, d));
+    t.app.goTo(2.25);
+    t.app.togglePlay();
+    t.app.togglePlay();
+    try expectEqual(@floor(plot_mod.playhead(&t.app, d)), plot_mod.playhead(&t.app, d));
+    t.app.goTo(99.5);
+    try expectEqual(19, plot_mod.playhead(&t.app, d));
+    t.app.goTo(-3);
+    try expectEqual(0, plot_mod.playhead(&t.app, d));
+    t.app.goTo(std.math.nan(f64));
+    try expectEqual(0, plot_mod.playhead(&t.app, d));
+    t.app.goTo(6.9999999999);
+    try expectEqual(7, plot_mod.playhead(&t.app, d));
+}
+
 test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     const Window = cv.window.Window;
     var t: TestApp = try .init(41);
@@ -3882,7 +3934,8 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     try expectEqual(Window.all(41), s.window);
     // 10 frames per row: frame 25 is at row 2.
     var text: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("4 (row at frame 21)", plot_mod.coordText(&t.app, &s.coord.?, 25, &text));
+    try std.testing.expectEqualStrings("4.5, estimated between the rows at frames 21 and 31", plot_mod.coordText(&t.app, &s.coord.?, 25, &text));
+    try std.testing.expectEqualStrings("4, of the row at frame 21", plot_mod.coordText(&t.app, &s.coord.?, 20, &text));
     const changes = s.coord_changes;
     s.updateCoord(&t.app, d);
     try expectEqual(changes, s.coord_changes);

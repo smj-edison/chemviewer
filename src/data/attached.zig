@@ -823,5 +823,5 @@ test "a time is an axis once its unit is known, and a column once it is read" {
     a.alignment = .byHand(0, 10);
     var c = (try a.coordinate(testing.allocator, 0, 1000)).ok;
     defer c.deinit(testing.allocator);
-    try testing.expectApproxEqAbs(50, c.valueOf(c.place(19).?), 1e-9);
+    try testing.expectApproxEqAbs(95, c.valueOf(c.place(19).?), 1e-9);
 }

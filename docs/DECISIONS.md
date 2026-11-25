@@ -411,10 +411,12 @@ values are in `data/`.
 
 ### D29 — The timeline's axis
 *Decided and implemented 2026-11-25.* It is the frame, or any column of a source that only
-goes one way, chosen in a menu at its left end, where the others say why not. Nothing is
-interpolated (the user: it gives a false sense of security; only atoms are animated): a
-frame is at the value of the last row at or before it, so frames without a row of their
-own share a place, and those before the first row have none. That holds for time, too,
-whose unit must be known. The mouse goes to the first frame at the nearest place; the
-other frames there are reached by steps. Places run from 0 to the last frame's number, so
+goes one way, chosen in a menu at its left end, where the others say why not. Frames
+between two rows are spread evenly between their values, so that each has its own place
+(they were all at the row's for a day; the user found that worse). Only places are
+estimated, and the readout says so; plotted values are never interpolated, only atoms, to
+animate them. After a column's last row all are at its place, and before its first they
+have none. A time's unit must be known. The playhead may rest between frames, by
+Shift+drag or a number typed in: what is shown, read out and edited is the frame's, or the
+row's, before. Places run from 0 to the last frame's number, so
 zooming is the same for every axis (`data/axis.zig`).

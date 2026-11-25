@@ -148,10 +148,11 @@ pub const State = struct {
     }
 };
 
-/// Where the playhead is, in frames: between two while a blend plays, which
-/// aren't next to each other if one that can't be read is between them.
-fn playhead(app: *const App, d: *const App.Document) f64 {
+/// Where the playhead is, in frames: between two if it rests there or while a blend
+/// plays, which aren't next to each other if one that can't be read is between them.
+pub fn playhead(app: *const App, d: *const App.Document) f64 {
     const from: f64 = @floatFromInt(d.current);
+    if (!app.playing) if (app.rest) |r| if (r.frame == d.current) return from + r.part;
     const t: f64 = if (app.playing) app.blendTime() else 0;
     const next = d.display.next orelse return from;
     return if (t > 0) from + t * (@as(f64, @floatFromInt(next.index)) - from) else from;
@@ -174,7 +175,7 @@ fn isFitted(app: *const App) bool {
     return false;
 }
 
-pub const hint: [:0]const u8 = "drag: scrub   right drag: finely   Ctrl+wheel: zoom   Shift+wheel or middle drag: pan   Z: show all";
+pub const hint: [:0]const u8 = "drag: scrub   Shift+drag: between frames   right drag: finely   Ctrl+wheel: zoom   Shift+wheel or middle drag: pan   Z: show all";
 
 /// The energy and the lanes.
 fn plotCount(app: *const App) usize {
@@ -268,22 +269,25 @@ fn axisName(app: *const App, buf: []u8) [:0]const u8 {
     return (if (a.unitOf(k.column.column)) |u| ui.printZ(buf, "{s} ({s})", .{ name, lanes.cut(u, 8) }) else ui.printZ(buf, "{s}", .{name})) catch "axis";
 }
 
-/// What the axis is at a position, exactly as in the file.
-pub fn coordValue(x: *const Coordinate, position: f64, buf: []u8) []const u8 {
-    const row = x.row(position) orelse return "-";
-    return std.fmt.bufPrint(buf, "{d}", .{x.values[row]}) catch "";
-}
-
 pub fn coordUnit(app: *const App) ?[]const u8 {
     const k = (app.timeline.coord_key orelse return null).column;
     return lanes.cut(k.source.unitOf(k.column) orelse return null, 20);
 }
 
-/// The same, and which row's.
+/// What the axis is at a position, and where that is from.
 pub fn coordText(app: *const App, x: *const Coordinate, position: f64, buf: []u8) []const u8 {
-    const row = x.row(position) orelse return "none before the first row";
-    var value: [128]u8 = undefined;
-    return std.fmt.bufPrint(buf, "{s}{s}{s} (row at frame {d})", .{ coordValue(x, position, &value), if (coordUnit(app) != null) " " else "", coordUnit(app) orelse "", x.at.frameOf(row) + 1 }) catch "";
+    const value = x.valueAt(position) orelse return "nothing before its first row";
+    const row = x.row(position).?;
+    var w: std.Io.Writer = .fixed(buf);
+    const unit = coordUnit(app);
+    const at = x.at.frameOf(row) + 1;
+    (blk: {
+        w.print("{d}{s}{s}, ", .{ value, if (unit != null) " " else "", unit orelse "" }) catch |e| break :blk e;
+        if (x.isRow(position)) break :blk w.print("of the row at frame {d}", .{at});
+        if (row + 1 == x.values.len) break :blk w.print("of its last row, at frame {d}", .{at});
+        break :blk w.print("estimated between the rows at frames {d} and {d}", .{ at, at + x.at.frames_per_row });
+    }) catch {};
+    return w.buffered();
 }
 
 /// What the axis can be, and what it can't and why.
@@ -296,7 +300,7 @@ fn axisMenu(app: *App, n: usize) void {
     if (app.timeline.coord_key) |k| {
         var tip: [400]u8 = undefined;
         const col = k.column.source.table.columns[k.column.column].name;
-        ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames are at the value of the last row at or before them; nothing is interpolated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(k.column.source.path), 80) }) catch "");
+        ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames between two rows are spread evenly; that is only where they are, values are never estimated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(k.column.source.path), 80) }) catch "");
     } else ui.tooltip("The axis is the frame number. Click for another.");
     if (!c.igBeginPopup("choose", 0)) return;
     defer c.igEndPopup();
@@ -493,7 +497,9 @@ fn plot(app: *App, d: *App.Document) void {
         // Holding the button still isn't asking for the frame again (playback
         // may have moved on from it meanwhile).
         const i = if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
-        if (app.plot_drag == i) app.moveTo(i) else app.setFrame(i);
+        if (pointed == null and (c.SDL_GetModState() & c.SDL_KMOD_SHIFT) != 0) {
+            app.goTo(axis.positionAt(mouse.x));
+        } else if (app.plot_drag == i) app.moveTo(i) else app.setFrame(i);
         app.plot_drag = i;
     } else {
         app.plot_drag = null;
@@ -585,7 +591,7 @@ fn plot(app: *App, d: *App.Document) void {
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}", .{ i + 1, e, unit orelse "" }) else ui.text("frame {d}", .{i + 1});
             if (s.coord) |*x| {
                 var buf: [128]u8 = undefined;
-                ui.text("axis: {s}", .{coordText(app, x, @floatFromInt(i), &buf)});
+                ui.text("axis: {s}", .{coordText(app, x, if (app.fine_scrub != null or app.rest != null and app.plot_drag != null) head else @floatFromInt(i), &buf)});
             }
             for (app.data.lanes.items) |lane| {
                 // Names never change, so it needn't be locked for them.
