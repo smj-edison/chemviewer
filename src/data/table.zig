@@ -251,6 +251,13 @@ pub const Table = struct {
         t.rewinds += 1;
     }
 
+    /// Metadynamics' hills, whatever the file is called: single events.
+    pub fn isHills(t: *const Table) bool {
+        if (t.kind != .plumed or t.column("height") == null) return false;
+        for (t.columns) |c| if (std.mem.startsWith(u8, c.name, "sigma_")) return true;
+        return false;
+    }
+
     pub fn column(t: *const Table, name: []const u8) ?*const Column {
         for (t.columns) |*c| if (std.mem.eql(u8, c.name, name)) return c;
         return null;
@@ -397,6 +404,14 @@ test "a skipped line says nothing of the digits" {
     defer t.deinit();
     try expectEqual(1, t.columns[1].precision.decimals);
     try expectEqual(3, t.skipped);
+}
+
+test "hills are known by their columns" {
+    for ([_][]const u8{ "#! FIELDS time cv sigma_cv height biasf", "#! FIELDS time cv height", "time sigma_cv height" }, [_]bool{ true, false, false }) |header, want| {
+        var t: Table = try .init(testing.allocator, header);
+        defer t.deinit();
+        try expectEqual(want, t.isHills());
+    }
 }
 
 test "SET lines are kept, the last of each" {

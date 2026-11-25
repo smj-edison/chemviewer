@@ -89,7 +89,7 @@ pub const State = struct {
         if (s.laneOf(source, column)) |i| {
             _ = s.lanes.orderedRemove(i);
         } else {
-            const points = std.ascii.startsWithIgnoreCase(std.fs.path.basename(source.path), "HILLS");
+            const points = source.table.isHills();
             try s.lanes.append(gpa, .{ .source = source, .column = column, .points = points });
         }
     }
@@ -429,6 +429,7 @@ fn sourceTree(app: *App, a: *Attached) bool {
 
 /// Call with the source locked.
 fn unitChoice(a: *Attached) void {
+    var buf: [128]u8 = undefined;
     const fs = c.igGetFontSize();
     c.igAlignTextToFramePadding();
     ui.text("Time unit", .{});
@@ -445,8 +446,8 @@ fn unitChoice(a: *Attached) void {
     ui.tooltip("Of the time column. With both units known, a file can be lined up by the clock of another.");
     c.igSameLine(0, -1);
     if (a.unit.unit != null) {
-        ui.textDisabled("{s}", .{a.unit.origin.label()});
-    } else ui.textWrapped("Choose it: {s}", .{a.unit.problem});
+        ui.textDisabled("{s}", .{a.unit.why(&buf)});
+    } else ui.textWrapped("Choose it: {s}", .{a.unit.why(&buf)});
 }
 
 /// Where the rows are, why, and the means to change that. Call with the source locked.

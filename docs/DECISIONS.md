@@ -400,8 +400,10 @@ comes from matching energies (up to 64 spread rows, all the same to the printed 
 least 8 different; wrong rows between them aren't seen), else from the clock of a file placed so or confirmed, both time units being
 known, else it is guessed from the number of rows. It is proposed with that evidence, and
 better evidence replaces it until the user confirms it or sets it by hand, which
-confirms it. A rule the user picks keeps up with its evidence. A time unit that
-isn't found is asked for and never assumed, PLUMED's default included. Where plotted rows
+confirms it. A rule the user picks keeps up with its evidence. A time unit
+comes from the header or from any PLUMED log or input beside the file, and hills are drawn
+as points: both are known by their contents, never by names, and files that disagree
+count as none. One that isn't found is asked for and never assumed, PLUMED's default included. Where plotted rows
 go past the trajectory, the axis goes with them and is hatched; numbers set by hand count up to its own length.
 Folders only offer files; the user picks. Data goes with the trajectory it was
 attached to, and so does an open dialog's answer. Parsing, alignment and reading

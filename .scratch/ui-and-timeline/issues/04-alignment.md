@@ -20,7 +20,7 @@
 
 src/data/align.zig (energies, clocks, guesses), src/data/units.zig (PLUMED's units), src/data/attached.zig (`resolve`, the choice between them), src/data/window.zig (the axis past the trajectory), src/app/data.zig and lanes.zig (unit, position, Confirm, hatching: 03's open criterion). D28.
 
-Open: when plumed.log is missing, unreadable or says nothing, plumed.dat's unit is used, which the description allows and the criterion and C3 don't; the user is to decide. That data is shown meanwhile is tested for a missing log only.
+Open, changed by the user after closing: files aren't known by their names but by their contents, so any PLUMED log or input beside the data counts, and all that say a unit must agree. One that can't be read says nothing. That data is shown meanwhile is tested for a missing unit only.
 
 Checked on the test run with a temporary test, not kept: md.log 64 of 64 energies at 10 frames per row; COLVAR at 10 and HILLS at 20 from frame 21, by its clock. The slowest pass took 18 ms on the UI thread.
 
