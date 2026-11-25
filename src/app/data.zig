@@ -23,13 +23,19 @@ pub const Column = struct {
     column: usize,
 };
 
+pub const AxisChoice = union(enum) {
+    /// The reaction coordinate of the document's path.
+    path,
+    variable: Column,
+};
+
 pub const State = struct {
     sources: std.ArrayList(*Attached) = .empty,
     /// From the top, under the energy.
     lanes: std.ArrayList(Lane) = .empty,
     show_energy: bool = true,
-    /// The column that is the axis, or is to be once it is read (null = frames).
-    axis: ?Column = null,
+    /// What is the axis, or is to be once it is read (null = frames).
+    axis: ?AxisChoice = null,
     show_panel: bool = false,
     /// Recognised files of a folder, to choose from. Owned paths.
     offered: std.ArrayList([]u8) = .empty,
@@ -116,7 +122,7 @@ pub const State = struct {
     pub fn chooseAxis(s: *State, name: []const u8) bool {
         for (s.sources.items) |a| for (a.table.columns, 0..) |*col, k| {
             if (!std.mem.eql(u8, col.name, name)) continue;
-            s.axis = .{ .source = a, .column = k };
+            s.axis = .{ .variable = .{ .source = a, .column = k } };
             return true;
         };
         return false;
@@ -124,7 +130,7 @@ pub const State = struct {
 
     pub fn detach(s: *State, i: usize) void {
         const a = s.sources.orderedRemove(i);
-        if (s.axis) |x| if (x.source == a) {
+        if (s.axis) |x| if (x == .variable and x.variable.source == a) {
             s.axis = null;
         };
         var k = s.lanes.items.len;

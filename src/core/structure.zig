@@ -15,6 +15,19 @@ pub const Frame = struct {
     energy: ?f64 = null,
     /// Free-form comment (XYZ line 2, Gaussian title, ...). Owned.
     comment: []const u8 = "",
+    /// If it is a point on a reaction path.
+    path: ?PathPoint = null,
+
+    pub const PathPoint = struct {
+        /// As the file numbers it, from 0 where the paths start (the TS, if all is well).
+        number: u32,
+        /// On the reverse path.
+        reverse: bool,
+        /// Reaction coordinate, as in the file; negative on the reverse path.
+        coordinate: ?f64,
+        /// Which of the file's geometries it is, from 1.
+        geometry: u32,
+    };
 
     pub fn init(gpa: Allocator, n: usize) !Frame {
         const positions = try gpa.alloc(Vec3, n);
@@ -37,6 +50,7 @@ pub const Frame = struct {
         @memcpy(r.numbers, f.numbers);
         r.cell = f.cell;
         r.energy = f.energy;
+        r.path = f.path;
         r.comment = if (f.comment.len > 0) try gpa.dupe(u8, f.comment) else "";
         return r;
     }

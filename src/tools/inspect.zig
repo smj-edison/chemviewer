@@ -43,6 +43,13 @@ pub fn main(init: std.process.Init) !void {
         try out.print("  open {f}, load last frame {f}\n", .{ t_open, t_last });
         if (first.energy) |e| try out.print("  E(first) = {d}\n", .{e});
         if (last.energy) |e| try out.print("  E(last)  = {d}\n", .{e});
+        if (opened.source == .memory) if (try cv.path.Path.of(gpa, opened.source.memory)) |found| {
+            var p = found;
+            defer p.deinit(gpa);
+            try out.print("  reaction path from {d} to {d}, {d} without a coordinate, highest frame {?d}", .{ p.coordinates[0], p.coordinates[n - 1], p.missing, p.highest });
+            if (p.highest) |i| try out.print(" (point {d})", .{opened.source.memory[i].path.?.number});
+            try out.print("\n", .{});
+        };
         if (last.cell != null) try out.print("  periodic cell\n", .{});
         if (opened.source.isStreamed()) {
             const t2 = Io.Timestamp.now(io, .awake);

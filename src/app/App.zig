@@ -27,6 +27,8 @@ pub const Document = struct {
     /// Heap-allocated so the stream's worker can hold stable pointers.
     source: *cv.source.Source,
     stream: *cv.stream.FrameStream,
+    /// If its frames are points on a reaction path.
+    path_of: ?cv.path.Path = null,
     /// Frame the user asked for (timeline position).
     current: usize = 0,
     /// What is on screen (its frame may lag `current` while that loads).
@@ -221,6 +223,7 @@ pub fn closeDocument(app: *App) void {
     app.gpa.destroy(d.source);
     d.display.deinit(app.gpa);
     app.gpa.free(d.path);
+    if (d.path_of) |*p| p.deinit(app.gpa);
     app.doc = null;
     app.unlockRotation();
 }
@@ -253,10 +256,14 @@ fn install(app: *App, opened: cv.source.Opened, path: []const u8) !void {
     errdefer stream.deinit();
     try stream.start();
     const owned_path = try gpa.dupe(u8, path);
+    errdefer gpa.free(owned_path);
+    const path_of: ?cv.path.Path = if (src.* == .memory) try .of(gpa, src.memory) else null;
 
     app.closeDocument();
     app.documents_opened += 1;
-    app.doc = .{ .path = owned_path, .format = opened.format, .source = src, .stream = stream };
+    app.doc = .{ .path = owned_path, .format = opened.format, .source = src, .stream = stream, .path_of = path_of };
+    // A path is looked at from its top.
+    if (path_of) |p| app.doc.?.current = p.highest orelse 0;
     app.inform("Opened {s} ({s}, {d} frame{s})", .{
         std.fs.path.basename(path),             opened.format.label(), src.frameCount(),
         if (src.frameCount() == 1) "" else "s",
@@ -2115,6 +2122,12 @@ fn fileSection(app: *App, d: Document) void {
         ui.textDisabled("{s}{s}", .{ d.format.label(), if (d.source.isStreamed()) ", streamed" else "" });
         if (d.display.real.frame) |f| {
             ui.text("Frame {d} / {d}{s}", .{ d.display.real.index + 1, d.frameCount(), if (app.session.isEdited(d.display.real.index)) "  (edited)" else "" });
+            if (f.path) |p| {
+                if (p.coordinate) |x| ui.text("Reaction coordinate {d}", .{x});
+                if (p.number == 0) {
+                    ui.textWrapped("point 0, where the path starts; geometry {d} of the file", .{p.geometry});
+                } else ui.textWrapped("point {d} of the {s} path; geometry {d} of the file", .{ p.number, if (p.reverse) "reverse" else "forward", p.geometry });
+            }
             var drawn: usize = 0;
             for (app.bonds()) |b| drawn += @intFromBool(Renderer.isDrawn(app.style, b.character));
             ui.text("{d} atoms, {d} bonds", .{ f.len(), drawn });
@@ -3938,6 +3951,44 @@ test "back from between two frames is to the first of them, and playing goes on 
     try expect(!t.app.playing);
 }
 
+test "a reaction path starts at its top, and offers its coordinate" {
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    var text: Io.Writer.Allocating = .init(TestApp.gpa);
+    defer text.deinit();
+    for ([_]f64{ -1, -1.1, -1.3, -1.2 }, [_]u32{ 0, 1, 2, 1 }, [_]u32{ 1, 1, 1, 2 }, [_]f64{ 0, 0.25, 0.5, 0.3 }) |e, number, path, net| {
+        try text.writer.print(" Input orientation:\n ---\n h\n h\n ---\n 1 1 0 {d} 0.0 0.0\n -----\n SCF Done:  E(R) =  {d}  A.U.\n Point Number: {d}  Path Number: {d}\n", .{ net, e, number, path });
+        if (number > 0) try text.writer.print(" NET REACTION COORDINATE UP TO THIS POINT = {d}\n", .{net});
+    }
+    const s = &t.app.timeline;
+    // Whole, and cut off before the last coordinate.
+    for ([_]bool{ true, false }) |whole| {
+        const log = if (whole) text.written() else text.written()[0..std.mem.findLast(u8, text.written(), " NET").?];
+        const frames = try cv.formats.gaussian.parseOutput(TestApp.gpa, log);
+        var opened: cv.source.Opened = .{ .format = .gaussian_output, .source = .{ .memory = frames } };
+        t.app.install(opened, "irc.log") catch |e| {
+            opened.source.deinit(TestApp.io, TestApp.gpa);
+            return e;
+        };
+        const d = &t.app.doc.?;
+        try expectEqual(1, d.current); // -0.3, 0, 0.25, 0.5
+        try t.settle();
+        s.follow(&t.app, d);
+        t.app.data.axis = .path;
+        s.updateCoord(&t.app, d);
+        if (!whole) {
+            try expect(s.coord == null and t.app.data.axis == null);
+            try std.testing.expectEqualStrings("The reaction coordinate can't be the axis: 1 frame has none", t.app.messages.last.?.text());
+            continue;
+        }
+        for ([_]f64{ -0.3, 0, 0.25, 0.5 }, 0..) |x, i| try expectEqual(x, s.coord.?.valueAt(@floatFromInt(i)).?);
+        try expectEqual(null, plot_mod.coordUnit(&t.app));
+    }
+    // Other files have none.
+    try t.open(3);
+    try expect(t.app.doc.?.path_of == null and t.app.doc.?.current == 0);
+}
+
 test "a variable as the axis: chosen, kept up, refused, and gone with its file" {
     var t: TestApp = try .init(41);
     defer t.deinit();
@@ -4004,7 +4055,7 @@ test "a variable as the axis: chosen, kept up, refused, and gone with its file" 
     try expect(data.chooseAxis("s"));
     s.updateCoord(&t.app, d);
     const was = data.axis.?;
-    data.axis = .{ .source = was.source, .column = 1 };
+    data.axis = .{ .variable = .{ .source = was.variable.source, .column = 1 } };
     data.sources.items[0].table.columns[1].values.items[3] = 1;
     data.sources.items[0].table.columns[1].values.items[4] = 0;
     data.sources.items[0].table.columns[1].values.items[0] = 2;

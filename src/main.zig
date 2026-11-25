@@ -319,7 +319,9 @@ pub fn main(init: std.process.Init) !void {
         return error.NoSuchVariable;
     };
 
-    if (args.axis) |name| if (!app.data.chooseAxis(name)) {
+    if (args.axis) |name| if (std.mem.eql(u8, name, "path")) {
+        app.data.axis = .path;
+    } else if (!app.data.chooseAxis(name)) {
         std.log.err("no variable {s} in the data", .{name});
         return error.NoSuchVariable;
     };

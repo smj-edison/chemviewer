@@ -420,3 +420,11 @@ have none. A time's unit must be known. The playhead may rest between frames, at
 a number typed in: what is shown, read out and edited is the frame's, or the
 row's, before. Places run from 0 to the last frame's number, so
 zooming is the same for every axis (`data/axis.zig`).
+
+### D30 — Reaction paths
+*Decided and implemented 2026-11-25.* The frames of a Gaussian IRC go from one end over
+the starting point to the other, with the larger drop in energy to the right (the user's
+convention), and open at the highest point, which is marked and need not be point 0. The
+coordinate is offered as an axis, not chosen by itself. Its values and signs are the
+file's, so the axis may run from + to -. Only its points' own coordinates are used, so a
+log whose frames don't all have one doesn't offer it.

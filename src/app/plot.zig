@@ -15,6 +15,9 @@ const Envelope = cv.envelope.Envelope;
 const Scale = cv.envelope.Scale;
 const Ticks = cv.envelope.Ticks;
 
+/// Of a path's coordinates among its frames.
+const path_alignment: cv.alignment.Alignment = .{ .rule = .whole, .frames_per_row = 1, .confirmed = true };
+
 pub const State = struct {
     window: Window = .{ .lo = 0, .hi = 0 },
     /// Whose window it is (`App.documents_opened`).
@@ -46,7 +49,7 @@ pub const State = struct {
     /// Counts its changes.
     coord_changes: u64 = 0,
 
-    const CoordKey = struct { column: data_mod.Column, rows: usize, rewinds: usize, offset: f64, per: f64, document: u64 };
+    const CoordKey = struct { choice: data_mod.AxisChoice, rows: usize, rewinds: usize, offset: f64, per: f64, document: u64 };
 
     const Part = enum { lo, hi, window };
 
@@ -76,10 +79,10 @@ pub const State = struct {
     /// before anything is drawn: the source may be gone.
     pub fn updateCoord(s: *State, app: *App, d: *const App.Document) void {
         const n = d.frameCount();
-        const old = if (s.coord_key) |k| k.column else null;
+        const old = if (s.coord_key) |k| k.choice else null;
         const changes = s.coord_changes;
         s.remake(app, n);
-        const new = if (s.coord_key) |k| k.column else null;
+        const new = if (s.coord_key) |k| k.choice else null;
         s.window.least = if (s.coord) |*x| x.leastIn(s.window) else 10;
         if (std.meta.eql(old, new)) {
             // Moved with its alignment, not by the user.
@@ -100,26 +103,45 @@ pub const State = struct {
     }
 
     fn remake(s: *State, app: *App, n: usize) void {
-        const want = app.data.axis orelse return if (s.coord != null) s.dropCoord(app.gpa);
+        const choice = app.data.axis orelse return if (s.coord != null) s.dropCoord(app.gpa);
+        const want = switch (choice) {
+            .path => return s.remakePath(app, n),
+            .variable => |v| v,
+        };
         const a = want.source;
         a.lock();
         defer a.unlock();
         const at = a.aligned(n);
-        const key: CoordKey = .{ .column = want, .rows = a.table.rows, .rewinds = a.table.rewinds, .offset = at.offset, .per = at.frames_per_row, .document = app.documents_opened };
+        const key: CoordKey = .{ .choice = choice, .rows = a.table.rows, .rewinds = a.table.rewinds, .offset = at.offset, .per = at.frames_per_row, .document = app.documents_opened };
         const has_unit = a.table.time != want.column or a.unit.unit != null;
         if (has_unit) if (s.coord_key) |k| if (std.meta.eql(k, key)) return;
         const name = a.table.columns[want.column].name;
         const made = a.coordinate(app.gpa, want.column, n) catch |e| {
-            // What was the axis still is, unless that is what has changed.
-            const was = if (s.coord_key) |k| k.column else null;
-            if (was != null and !std.meta.eql(was.?, want)) {
-                app.data.axis = was;
-            } else {
-                app.data.axis = null;
-                s.dropCoord(app.gpa);
-            }
-            return app.fail("Could not make {s} the axis: {t}", .{ name, e });
+            return s.notMade(app, choice, name, e);
         };
+        s.take(app, made, key, name);
+    }
+
+    /// The reaction coordinate: every frame has one of its own.
+    fn remakePath(s: *State, app: *App, n: usize) void {
+        const name = "The reaction coordinate";
+        const p = &(app.doc.?.path_of orelse {
+            app.data.axis = null;
+            return s.dropCoord(app.gpa);
+        });
+        const at = path_alignment;
+        const key: CoordKey = .{ .choice = .path, .rows = n, .rewinds = 0, .offset = at.offset, .per = at.frames_per_row, .document = app.documents_opened };
+        if (s.coord_key) |k| if (std.meta.eql(k, key)) return;
+        if (p.missing > 0) {
+            app.data.axis = null;
+            s.dropCoord(app.gpa);
+            return app.refuse("{s} can't be the axis: {d} frame{s} none", .{ name, p.missing, if (p.missing == 1) " has" else "s have" });
+        }
+        const made = Coordinate.init(app.gpa, p.coordinates, at, n) catch |e| return s.notMade(app, .path, name, e);
+        s.take(app, made, key, name);
+    }
+
+    fn take(s: *State, app: *App, made: Coordinate.Result, key: CoordKey, name: []const u8) void {
         s.dropCoord(app.gpa);
         switch (made) {
             .ok => |x| {
@@ -134,6 +156,18 @@ pub const State = struct {
                 app.refuse("{s} can't be the axis: {s}", .{ name, r.write(&buf) });
             },
         }
+    }
+
+    /// What was the axis still is, unless that is what has changed.
+    fn notMade(s: *State, app: *App, choice: data_mod.AxisChoice, name: []const u8, e: anyerror) void {
+        const was = if (s.coord_key) |k| k.choice else null;
+        if (was != null and !std.meta.eql(was.?, choice)) {
+            app.data.axis = was;
+        } else {
+            app.data.axis = null;
+            s.dropCoord(app.gpa);
+        }
+        app.fail("Could not make {s} the axis: {t}", .{ name, e });
     }
 
     /// The energy scale changes only when the user fits it, so that a height
@@ -293,13 +327,17 @@ const Placed = struct {
 /// For the menu's button; short.
 fn axisName(app: *const App, buf: []u8) [:0]const u8 {
     const k = app.timeline.coord_key orelse return "frame";
-    const a = k.column.source;
-    const name = lanes.cut(a.table.columns[k.column.column].name, 10);
-    return (if (a.unitOf(k.column.column)) |u| ui.printZ(buf, "{s} ({s})", .{ name, lanes.cut(u, 8) }) else ui.printZ(buf, "{s}", .{name})) catch "axis";
+    if (k.choice == .path) return "rxn coord";
+    const v = k.choice.variable;
+    const a = v.source;
+    const name = lanes.cut(a.table.columns[v.column].name, 10);
+    return (if (a.unitOf(v.column)) |u| ui.printZ(buf, "{s} ({s})", .{ name, lanes.cut(u, 8) }) else ui.printZ(buf, "{s}", .{name})) catch "axis";
 }
 
 pub fn coordUnit(app: *const App) ?[]const u8 {
-    const k = (app.timeline.coord_key orelse return null).column;
+    const choice = (app.timeline.coord_key orelse return null).choice;
+    if (choice == .path) return null;
+    const k = choice.variable;
     return lanes.cut(k.source.unitOf(k.column) orelse return null, 20);
 }
 
@@ -310,15 +348,28 @@ fn axisMenu(app: *App, n: usize) void {
     c.igPushID_Str("axis menu");
     defer c.igPopID();
     if (c.igSmallButton(label.ptr)) _ = c.igOpenPopup_Str("choose", 0);
-    if (app.timeline.coord_key) |k| {
+    const chosen_now: ?data_mod.AxisChoice = if (app.timeline.coord_key) |k| k.choice else null;
+    if (chosen_now != null and chosen_now.? == .path) {
+        ui.tooltip("The reaction coordinate, as in the file: negative on the reverse path, 0 where the paths start. Click for another axis.");
+    } else if (chosen_now) |choice| {
         var tip: [400]u8 = undefined;
-        const col = k.column.source.table.columns[k.column.column].name;
-        ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames between two of its samples are spread evenly; that is only where they are, values are never estimated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(k.column.source.path), 80) }) catch "");
+        const v = choice.variable;
+        const col = v.source.table.columns[v.column].name;
+        ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames between two of its samples are spread evenly; that is only where they are, values are never estimated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(v.source.path), 80) }) catch "");
     } else ui.tooltip("The axis is the frame number. Click for another.");
     if (!c.igBeginPopup("choose", 0)) return;
     defer c.igEndPopup();
     const s = &app.data;
     if (c.igSelectable_Bool("frame", s.axis == null, 0, ui.v2(0, 0))) s.axis = null;
+    if (app.doc.?.path_of) |p| {
+        var line: [128]u8 = undefined;
+        const words = (if (p.missing == 0)
+            ui.printZ(&line, "reaction coordinate", .{})
+        else
+            ui.printZ(&line, "reaction coordinate: {d} frame{s} none", .{ p.missing, if (p.missing == 1) " has" else "s have" })) catch "";
+        const chosen = if (s.axis) |x| x == .path else false;
+        if (c.igSelectable_Bool(words.ptr, chosen, if (p.missing > 0) c.ImGuiSelectableFlags_Disabled else 0, ui.v2(0, 0))) s.axis = .path;
+    }
     for (s.sources.items, 0..) |a, i| {
         c.igPushID_Int(@intCast(i));
         defer c.igPopID();
@@ -338,9 +389,9 @@ fn axisMenu(app: *App, n: usize) void {
                 lanes.cut(unit orelse "", 20),     if (unit != null) ")" else "",
                 if (refused != null) ": " else "", if (refused) |r| r.write(&why) else "",
             }) catch continue;
-            const chosen = if (s.axis) |x| x.source == a and x.column == k else false;
+            const chosen = if (s.axis) |x| x == .variable and x.variable.source == a and x.variable.column == k else false;
             const flags: c_int = if (refused != null) c.ImGuiSelectableFlags_Disabled else 0;
-            if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) s.axis = .{ .source = a, .column = k };
+            if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) s.axis = .{ .variable = .{ .source = a, .column = k } };
         }
     }
 }
@@ -534,6 +585,12 @@ fn plot(app: *App, d: *App.Document) void {
         valueAxis(dl, scale, axis, p0.y, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(p0.x - inset, p0.y), ui.v2(p1.x + inset, p0.y + h), true);
         curve(dl, d, env, scale, axis, p0.y, h, 4, accent);
+        // The top of a path, pointed at from below.
+        if (d.path_of) |p| if (p.highest) |i| if (axis.xOf(i)) |x| if (d.stream.energy(i)) |e| {
+            const y = yOf(e, scale, p0.y, h, 4) + 3;
+            const m = markSize();
+            c.ImDrawList_AddTriangleFilled(dl, ui.v2(x, y), ui.v2(x + 0.8 * m, y + 1.6 * m), ui.v2(x - 0.8 * m, y + 1.6 * m), c.igGetColorU32_Col(c.ImGuiCol_Text, 1));
+        };
         c.ImDrawList_PopClipRect(dl);
         var buf: [64]u8 = undefined;
         const of = if (s.fitted != null) "  fitted" else "";
@@ -568,7 +625,9 @@ fn plot(app: *App, d: *App.Document) void {
     } else ticks(outer_dl, axis, n, axis_top + 2.5 * mark_size, label_col);
     if (s.coord) |*x| {
         const at = blk: {
-            const a = s.coord_key.?.column.source;
+            const choice = s.coord_key.?.choice;
+            if (choice == .path) break :blk path_alignment;
+            const a = choice.variable.source;
             a.lock();
             defer a.unlock();
             break :blk a.aligned(n);
@@ -612,6 +671,7 @@ fn plot(app: *App, d: *App.Document) void {
                 const file = std.fs.path.basename(lane.source.path);
                 if (lanes.valueAt(app, lane, at)) |v| ui.text("{s}: {s} = {d:.8}", .{ file, name, v }) else ui.text("{s}: {s} = -", .{ file, name });
             }
+            if (d.path_of) |p| if (p.highest == i) ui.text("highest point of the path", .{});
             for (marks) |m| if (m.index == i) ui.text("{s}", .{if (m.unsaved) "edited, not saved" else "edited, saved"});
             c.igEndTooltip();
         }

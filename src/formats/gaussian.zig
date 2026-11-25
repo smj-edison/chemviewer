@@ -66,8 +66,7 @@ fn isInt(s: []const u8) bool {
 /// Parse every geometry in a Gaussian output file. Prefers "Input orientation"
 /// (a consistent frame across steps) and falls back to "Standard orientation".
 /// Each frame gets the most recent "SCF Done" (or external "Recovered energy")
-/// printed after it. IRC jobs are put in reaction-coordinate order (see
-/// `Irc`): reverse endpoint, TS, forward endpoint.
+/// printed after it. IRC jobs are put in the order of the path (see `Irc`).
 pub fn parseOutput(gpa: Allocator, buf: []const u8) Error![]Frame {
     const has_input = std.mem.indexOf(u8, buf, "Input orientation:") != null or
         std.mem.indexOf(u8, buf, "Z-Matrix orientation:") != null;
@@ -109,9 +108,15 @@ pub fn parseOutput(gpa: Allocator, buf: []const u8) Error![]Frame {
                 for (0..3) |k| p[k] = @floatCast(text.parseFloat(toks[nt - 3 + k]) catch 0);
                 try b.append(gpa, if (z <= elements.max_z) z else 0, p);
             }
-            if (b.len() > 0) try frames.append(gpa, try b.finish(gpa));
+            if (b.len() > 0) {
+                try frames.ensureUnusedCapacity(gpa, 1);
+                frames.appendAssumeCapacity(try b.finish(gpa));
+                irc.geometries += 1;
+            }
         } else if (std.mem.startsWith(u8, t, "Point Number:")) {
             try irc.point(gpa, t, frames.items.len);
+        } else if (std.mem.startsWith(u8, t, "NET REACTION COORDINATE UP TO THIS POINT")) {
+            irc.net(t, frames.items.len);
         } else if (std.mem.startsWith(u8, t, "Calculation of REVERSE path")) {
             irc.reverse = true;
         } else if (std.mem.startsWith(u8, t, "Entering Link 1 ")) {
@@ -133,8 +138,10 @@ pub fn parseOutput(gpa: Allocator, buf: []const u8) Error![]Frame {
 }
 
 /// Reorders the frames of an IRC job. Gaussian prints the TS, then the forward
-/// path, then starts again from the TS for the reverse path; the convention
-/// (and Gaussian's own summary table) is reverse endpoint, TS, forward endpoint.
+/// path, then starts again from the TS for the reverse path. They go from one end over
+/// the TS to the other, with the larger drop in energy last, as is the convention;
+/// without energies, reverse endpoint first, as in Gaussian's summary table. Which
+/// path is forward is arbitrary; the coordinates keep the file's signs.
 /// Each geometry that became a point on the path is followed by "Point Number:".
 const Irc = struct {
     const Point = struct {
@@ -142,6 +149,9 @@ const Irc = struct {
         path: i32,
         /// Signed position along the path: 0 = TS, negative = reverse.
         pos: i32,
+        /// Distance from the TS along the path.
+        net: ?f64,
+        geometry: u32,
 
         fn lessThan(_: void, a: Point, b: Point) bool {
             return a.pos < b.pos;
@@ -152,6 +162,8 @@ const Irc = struct {
     job_start: usize = 0,
     /// A reverse path was calculated. It is path 2, or path 1 if it's the only one.
     reverse: bool = false,
+    /// How many there were in the file.
+    geometries: u32 = 0,
     points: std.ArrayList(Point) = .empty,
 
     /// "Point Number:  31          Path Number:   2" after `n_frames` frames.
@@ -169,7 +181,24 @@ const Irc = struct {
         const frame = n_frames - 1;
         // One point per geometry.
         if (irc.points.items.len > 0 and irc.points.items[irc.points.items.len - 1].frame == frame) return;
-        try irc.points.append(gpa, .{ .frame = frame, .path = nums[1], .pos = nums[0] });
+        try irc.points.append(gpa, .{
+            .frame = frame,
+            .path = nums[1],
+            .pos = nums[0],
+            // Nothing more is printed for the TS.
+            .net = if (nums[0] == 0) 0 else null,
+            .geometry = irc.geometries,
+        });
+    }
+
+    /// "NET REACTION COORDINATE UP TO THIS POINT =    0.25640" after a point.
+    fn net(irc: *Irc, line: []const u8, n_frames: usize) void {
+        if (irc.points.items.len == 0) return;
+        const p = &irc.points.items[irc.points.items.len - 1];
+        if (p.frame + 1 != n_frames or p.net != null) return;
+        const eq = std.mem.findScalar(u8, line, '=') orelse return;
+        const v = text.parseFloat(std.mem.trim(u8, line[eq + 1 ..], " \t")) catch return;
+        if (std.math.isFinite(v)) p.net = v;
     }
 
     /// Sort the current job's points and drop its other geometries
@@ -192,14 +221,32 @@ const Irc = struct {
             @memset(keep, false);
             for (pts, 0..) |p, i| {
                 job[i] = old[p.frame - irc.job_start];
+                const reverse = p.pos < 0;
+                job[i].path = .{
+                    .number = @abs(p.pos),
+                    .reverse = reverse,
+                    .coordinate = if (p.net) |x| (if (reverse) -x else x) else null,
+                    .geometry = p.geometry,
+                };
                 keep[p.frame - irc.job_start] = true;
             }
             for (old, keep) |*f, k| if (!k) f.deinit(gpa);
             frames.shrinkRetainingCapacity(irc.job_start + pts.len);
+            if (dropsFirst(frames.items[irc.job_start..])) std.mem.reverse(Frame, frames.items[irc.job_start..]);
         }
         irc.points.clearRetainingCapacity();
         irc.reverse = false;
         irc.job_start = frames.items.len;
+    }
+
+    /// Whether the energy drops more from the TS to the first frame than to the last.
+    fn dropsFirst(points: []const Frame) bool {
+        const ts = for (points) |f| {
+            if (f.path.?.number == 0) break f.energy orelse return false;
+        } else return false;
+        const first = points[0].energy orelse return false;
+        const last = points[points.len - 1].energy orelse return false;
+        return ts - first > ts - last;
     }
 };
 
@@ -243,6 +290,53 @@ test "gaussian IRC is in reaction-coordinate order" {
         for (cs.xs, frames) |x, f| {
             try std.testing.expectEqual(x, f.positions[0][0]);
             if (x == 1) try std.testing.expectEqual(@as(?f64, -1.1), f.energy);
+        }
+    }
+}
+
+test "gaussian IRC: coordinates, and the larger drop last" {
+    const gpa = std.testing.allocator;
+    const Step = struct { x: i32, e: ?f64, number: i32, path: i32, net: ?f64, after: []const u8 = "" };
+    const ts: Step = .{ .x = 0, .e = -1, .number = 0, .path = 1, .net = null };
+    const f1: Step = .{ .x = 1, .e = -1.1, .number = 1, .path = 1, .net = 0.25 };
+    const f2: Step = .{ .x = 2, .e = -1.3, .number = 2, .path = 1, .net = 0.5 };
+    const low: Step = .{ .x = -2, .e = -1.9, .number = 2, .path = 2, .net = 0.6 };
+    const r1: Step = .{ .x = -1, .e = -1.2, .number = 1, .path = 2, .net = 0.3 };
+    const unfinished: Step = .{ .x = -1, .e = -1.05, .number = 1, .path = 2, .net = null };
+    const only: Step = .{ .x = -1, .e = -1.2, .number = 1, .path = 1, .net = 0.3, .after = " Calculation of REVERSE path complete.\n" };
+    const Case = struct { steps: []const Step, xs: []const i32, coordinates: []const ?f64, geometries: []const u32 };
+    for ([_]Case{
+        .{ .steps = &.{ ts, f1, f2, r1 }, .xs = &.{ -1, 0, 1, 2 }, .coordinates = &.{ -0.3, 0, 0.25, 0.5 }, .geometries = &.{ 4, 1, 2, 3 } },
+        // Lower on the reverse side: that goes last, and keeps its sign.
+        .{ .steps = &.{ ts, f1, f2, r1, low }, .xs = &.{ 2, 1, 0, -1, -2 }, .coordinates = &.{ 0.5, 0.25, 0, -0.3, -0.6 }, .geometries = &.{ 3, 2, 1, 4, 5 } },
+        // Only one side: down from the TS.
+        .{ .steps = &.{ ts, only }, .xs = &.{ 0, -1 }, .coordinates = &.{ 0, -0.3 }, .geometries = &.{ 1, 2 } },
+        .{ .steps = &.{ ts, f1, f2 }, .xs = &.{ 0, 1, 2 }, .coordinates = &.{ 0, 0.25, 0.5 }, .geometries = &.{ 1, 2, 3 } },
+        // Cut off before the coordinate was printed.
+        .{ .steps = &.{ ts, f1, unfinished }, .xs = &.{ -1, 0, 1 }, .coordinates = &.{ null, 0, 0.25 }, .geometries = &.{ 3, 1, 2 } },
+    }) |case| {
+        var src: std.Io.Writer.Allocating = .init(gpa);
+        defer src.deinit();
+        const w = &src.writer;
+        for (case.steps) |s| {
+            try w.print(" Input orientation:\n ---\n h\n h\n ---\n 1 8 0 {d}.0 0.0 0.0\n -----\n", .{s.x});
+            if (s.e) |e| try w.print(" SCF Done:  E(R) =  {d}     A.U. after   10 cycles\n", .{e});
+            try w.print(" Point Number:   {d}          Path Number:   {d}\n", .{ s.number, s.path });
+            if (s.net) |x| try w.print("   CHANGE IN THE REACTION COORDINATE =    0.1\n   NET REACTION COORDINATE UP TO THIS POINT =    {d}\n", .{x});
+            try w.writeAll(s.after);
+        }
+        const frames = try parseOutput(gpa, src.written());
+        defer {
+            for (frames) |*f| f.deinit(gpa);
+            gpa.free(frames);
+        }
+        try std.testing.expectEqual(case.xs.len, frames.len);
+        for (frames, case.xs, case.coordinates, case.geometries) |f, x, coordinate, geometry| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(x)), f.positions[0][0]);
+            try std.testing.expectEqual(coordinate, f.path.?.coordinate);
+            try std.testing.expectEqual(x < 0, f.path.?.reverse);
+            try std.testing.expectEqual(@abs(x), f.path.?.number);
+            try std.testing.expectEqual(geometry, f.path.?.geometry);
         }
     }
 }

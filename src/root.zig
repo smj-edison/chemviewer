@@ -24,6 +24,7 @@ pub const diff = @import("diff.zig");
 pub const display = @import("display.zig");
 pub const edit = @import("edit.zig");
 pub const lock = @import("lock.zig");
+pub const path = @import("path.zig");
 pub const picks = @import("picks.zig");
 pub const playback = @import("playback.zig");
 pub const saving = @import("saving.zig");
