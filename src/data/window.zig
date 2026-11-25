@@ -65,11 +65,12 @@ pub const Window = struct {
         return last(n) > leastSpan(n);
     }
 
-    /// Within the trajectory; keeps the span where it can.
+    /// Within the trajectory and the data past it; keeps the span where it can.
     fn fitted(w: Window, n: usize) Window {
         const end = last(n) + w.after;
         const s = std.math.clamp(w.span(), leastSpan(n), w.total(n));
-        const lo = std.math.clamp(w.lo, -w.before, end - s);
+        // Rounding can make the room for it a little too small.
+        const lo = @max(@min(w.lo, end - s), -w.before);
         return w.to(lo, @min(lo + s, end));
     }
 
@@ -179,7 +180,8 @@ pub const Window = struct {
         return w.lo + t * w.span();
     }
 
-    /// The nearest frame in the window to x.
+    /// The nearest frame in the window to x; past the last one there are others, which
+    /// the trajectory doesn't have.
     pub fn frameAt(w: Window, x: f32, x0: f32, width: f32) usize {
         const f = @round(w.fromX(x, x0, width));
         const in = std.math.clamp(f, @ceil(w.lo), @max(@floor(w.hi), @ceil(w.lo)));
@@ -421,6 +423,19 @@ test "data past the trajectory's ends is in reach, and isn't when it goes" {
     try testing.expectEqual(0, all.frameAt(0, 0, 1000));
     try testing.expectEqual(Window.all(n), all.reaching(0, 0, n));
     try testing.expectEqual(Window{ .lo = 90, .hi = 100 }, all.atLevel(1, 125, n).panned(500, n).reaching(0, 0, n));
+}
+
+test "data that reaches a fraction of a frame past the ends" {
+    var prng: std.Random.DefaultPrng = .init(3);
+    const r = prng.random();
+    for (0..5000) |_| {
+        const n = r.uintLessThan(usize, 300);
+        var w = Window.all(n).reaching(r.float(f64) * 3, r.float(f64) * 3, n);
+        for (0..10) |_| {
+            w = w.zoomed(r.float(f64) * 300, 4 * r.float(f64) + 0.01, n).panned(r.float(f64) * 40 - 20, n);
+            try testing.expect(w.lo >= -w.before - 1e-9 and w.lo <= w.hi);
+        }
+    }
 }
 
 test "ticks are round" {

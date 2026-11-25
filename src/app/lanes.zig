@@ -56,34 +56,60 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
     c.igPushID_Int(@intCast(i));
     defer c.igPopID();
     var buf: [384]u8 = undefined;
-    const name = std.fs.path.basename(a.path);
+    const name = cut(std.fs.path.basename(a.path), 60);
+    const column = cut(col.name, 60);
     var words: [128]u8 = undefined;
     const doubt = if (al.confirmed) "" else al.evidence(&words);
+    outside(dl, al, t.rows, n, axis, top, h);
     if (whole.known()) {
         const scale: Scale = lane.fitted orelse .{ .lo = whole.lo, .hi = whole.hi };
         plot.valueAxis(dl, scale, axis, top, h);
-        outside(dl, al, t.rows, n, axis, top, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(axis.x0 - 4, top), ui.v2(axis.x0 + axis.width + 4, top + h), true);
         curve(dl, lane, values, pyramid, al, scale, axis, n, top, h, color(app, i));
         c.ImDrawList_PopClipRect(dl);
-        const label = ui.printZ(&buf, "{s}: {s}{s}{s}{s}{s}  {s}{s}", .{
-            name,                                                                                             col.name,
-            if (col.unit != null) " (" else "",                                                               col.unit orelse "",
-            if (col.unit != null) ")" else "",                                                                if (lane.fitted != null) "  fitted" else "",
-            if (al.confirmed) "" else if (al.isGuess()) "position guessed: " else "position not confirmed: ", doubt,
+        const label = ui.printZ(&buf, "{s}: {s}{s}{s}{s}{s}  {s}{s}{s}", .{
+            name,                                  column,
+            if (col.unit != null) " (" else "",    cut(col.unit orelse "", 20),
+            if (col.unit != null) ")" else "",     if (lane.fitted != null) "  fitted" else "",
+            if (al.confirmed) "" else "position ", if (al.confirmed) "" else al.standing(),
+            if (al.confirmed) "" else ": ",
         }) catch "";
-        ui.plotLabel(dl, axis.x0 + 6, top + 3, label_col, label);
-        if (!al.confirmed) {
-            c.igSetCursorScreenPos(ui.v2(axis.x0 + 6 + c.igCalcTextSize(label.ptr, null, false, -1).x + c.igGetFontSize() * 0.6, top + 3));
-            data_mod.confirmButton(a, n);
-        }
+        laneLabel(a, axis, top, label, doubt, label_col, n, al.confirmed);
     } else {
-        const label = ui.printZ(&buf, "{s}: {s}  {s}", .{ name, col.name, if (a.state == .reading) "reading..." else "no values" }) catch "";
-        ui.plotLabel(dl, axis.x0 + 6, top + 3, label_col, label);
+        const label = ui.printZ(&buf, "{s}: {s}  {s}  ", .{ name, column, if (a.state == .reading) "reading..." else "no values" }) catch "";
+        laneLabel(a, axis, top, label, doubt, label_col, n, al.confirmed);
     }
 
     // At the playhead, at the right end.
     ui.valueBox("##value", axis.x0 + axis.width - 4, top + 2, if (al.rowAt(head, t.rows)) |row| values[row] else null);
+}
+
+/// Without half a character at its end.
+fn cut(s: []const u8, most: usize) []const u8 {
+    if (s.len <= most) return s;
+    var end = most;
+    while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
+    return s[0..end];
+}
+
+/// What a lane is, why it is where it is, and Confirm, which is always in reach.
+/// Call with the source locked.
+fn laneLabel(a: *cv.attached.Attached, axis: plot.Axis, top: f32, label: []const u8, doubt: []const u8, col: u32, n: usize, confirmed: bool) void {
+    const fs = c.igGetFontSize();
+    var buf: [400]u8 = undefined;
+    const full = ui.printZ(&buf, "{s}{s}", .{ label, doubt }) catch return;
+    const button_w = c.igCalcTextSize("Confirm", null, false, -1).x + 2 * c.igGetStyle().*.FramePadding.x;
+    // Left of the value box.
+    const most = axis.x0 + axis.width - button_w - 12 * fs;
+    const wanted = axis.x0 + 6 + c.igCalcTextSize(full.ptr, null, false, -1).x + 0.6 * fs;
+    const x = @max(@min(wanted, most), axis.x0 + 6);
+    const dl = c.igGetWindowDrawList();
+    c.ImDrawList_PushClipRect(dl, ui.v2(axis.x0, top), ui.v2(if (confirmed) axis.x0 + axis.width else x - 0.3 * fs, top + 2 * fs), true);
+    ui.plotLabel(dl, axis.x0 + 6, top + 3, col, full);
+    c.ImDrawList_PopClipRect(dl);
+    if (confirmed) return;
+    c.igSetCursorScreenPos(ui.v2(x, top + 3));
+    data_mod.confirmButton(a, n);
 }
 
 /// Hatch where there are rows but no frames.
@@ -163,4 +189,11 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
         c.ImDrawList_AddLine(dl, ui.v2(x, from), ui.v2(x, to + 1), col, 1, 0);
         prev = .{ ya, yb };
     }
+    // The last row's value holds to the trajectory's end.
+    if (lane.points or end < rows or !std.math.isFinite(values[rows - 1])) return;
+    const from = @max(al.frameOf(rows - 1), axis.window.lo);
+    const until = @min(last, axis.window.hi);
+    if (until <= from) return;
+    const y = plot.yOf(values[rows - 1], scale, top, h, 4);
+    c.ImDrawList_AddLine(dl, ui.v2(axis.window.toX(from, axis.x0, axis.width), y), ui.v2(axis.window.toX(until, axis.x0, axis.width), y), col, 1, 0);
 }

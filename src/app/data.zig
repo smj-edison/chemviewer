@@ -115,20 +115,11 @@ pub const State = struct {
     }
 };
 
-/// Frames that what is plotted reaches past the trajectory's ends, at most as many
-/// as it has: a wrong number typed in shouldn't make it vanish.
+/// Frames that what is plotted reaches past the trajectory's ends.
 pub fn reach(app: *App) [2]f64 {
-    const n = app.doc.?.frameCount();
-    const most: f64 = @floatFromInt(n -| 1);
     var r: [2]f64 = .{ 0, 0 };
     for (app.data.lanes.items) |lane| {
-        const a = lane.source;
-        a.lock();
-        defer a.unlock();
-        // How far it goes isn't known yet.
-        if (a.state == .reading) continue;
-        const past = a.aligned(n).beyond(a.table.rows, n);
-        for (&r, past) |*x, p| x.* = @min(@max(x.*, p), most);
+        for (&r, lane.source.reach(app.doc.?.frameCount())) |*x, past| x.* = @max(x.*, past);
     }
     return r;
 }
@@ -463,13 +454,13 @@ fn position(a: *Attached, frames: usize) void {
     const fs = c.igGetFontSize();
     const al = a.aligned(frames);
     var words: [128]u8 = undefined;
-    ui.textWrapped("Position{s}: {s}", .{ if (al.confirmed) " (confirmed)" else if (al.isGuess()) " (guessed from the number of rows)" else " (not confirmed)", al.evidence(&words) });
+    ui.textWrapped("Position ({s}{s}): {s}", .{ al.standing(), if (al.isGuess() and !al.confirmed) " from the number of rows" else "", al.evidence(&words) });
     if (!al.confirmed) {
         confirmButton(a, frames);
         c.igSameLine(0, -1);
     }
-    c.igBeginDisabled(a.alignment == null);
-    if (c.igSmallButton("Back to the proposal")) a.alignment = null;
+    c.igBeginDisabled(a.alignment == null and a.preferred == null);
+    if (c.igSmallButton("Back to the proposal")) a.unset();
     c.igEndDisabled();
 
     c.igAlignTextToFramePadding();
@@ -477,10 +468,9 @@ fn position(a: *Attached, frames: usize) void {
     c.igSameLine(0, -1);
     c.igSetNextItemWidth(-1);
     if (c.igBeginCombo("##rule", al.rule.label().ptr, 0)) {
-        const choices = [_]?cv.alignment.Alignment{ a.by_energies, a.by_clock, .whole(a.table.rows, frames), .equalSpans(a.table.rows, frames) };
-        for (choices) |choice| {
-            const x = choice orelse continue;
-            if (c.igSelectable_Bool(x.rule.label().ptr, x.rule == al.rule, 0, ui.v2(0, 0))) a.alignment = x;
+        for (std.enums.values(cv.alignment.Rule)) |rule| {
+            if (a.byRule(rule, frames) == null) continue;
+            if (c.igSelectable_Bool(rule.label().ptr, rule == al.rule, 0, ui.v2(0, 0))) a.prefer(rule);
         }
         c.igEndCombo();
     }

@@ -193,8 +193,9 @@ pub const Axis = struct {
         return a.window.toX(@floatFromInt(frame), a.x0, a.width);
     }
 
-    fn frameAt(a: Axis, px: f32) usize {
-        return a.window.frameAt(px, a.x0, a.width);
+    /// The nearest of `n` frames.
+    fn frameAt(a: Axis, px: f32, n: usize) usize {
+        return @min(a.window.frameAt(px, a.x0, a.width), n - 1);
     }
 };
 
@@ -320,7 +321,7 @@ fn plot(app: *App, d: *App.Document) void {
     if (active and n > 0) {
         // Holding the button still isn't asking for the frame again (playback
         // may have moved on from it meanwhile).
-        const i = if (pointed) |m| m.index else @min(axis.frameAt(mouse.x), n - 1);
+        const i = if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
         if (app.plot_drag == i) app.moveTo(i) else app.setFrame(i);
         app.plot_drag = i;
     } else {
@@ -392,7 +393,7 @@ fn plot(app: *App, d: *App.Document) void {
     c.igSetCursorScreenPos(ui.v2(outer0.x, outer1.y + c.igGetStyle().*.ItemSpacing.y));
     if (hovered and n > 0 and s.pan_x == null) {
         // Scrubbing finely, the mouse stays and the playhead moves.
-        const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else @min(axis.frameAt(mouse.x), n - 1);
+        const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
         if (c.igBeginTooltip()) {
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}", .{ i + 1, e, unit orelse "" }) else ui.text("frame {d}", .{i + 1});
             for (app.data.lanes.items) |lane| {

@@ -18,13 +18,41 @@ pub const Kind = enum {
     }
 };
 
+/// What a column's values were printed with, at most.
+pub const Precision = struct {
+    /// Digits after the point, as if written without an exponent.
+    decimals: i32 = -300,
+    /// Digits from the first that isn't 0.
+    digits: i32 = 0,
+
+    fn add(p: *Precision, token: []const u8) void {
+        const e = std.mem.findAny(u8, token, "eE") orelse token.len;
+        const exponent = if (e < token.len) std.fmt.parseInt(i32, token[e + 1 ..], 10) catch 0 else 0;
+        const point = std.mem.findScalar(u8, token[0..e], '.');
+        const after: i32 = if (point) |i| @intCast(@min(e - i - 1, 300)) else 0;
+        var digits: i32 = 0;
+        for (token[0..e]) |ch| {
+            if (std.ascii.isDigit(ch) and (digits > 0 or ch != '0') and digits < 300) digits += 1;
+        }
+        p.decimals = @max(p.decimals, std.math.clamp(after -| exponent, -300, 300));
+        p.digits = @max(p.digits, digits);
+    }
+
+    /// Numbers that differ from `v` by no more are the same, printed.
+    pub fn rounding(p: Precision, v: f64) f64 {
+        var d: f64 = @floatFromInt(p.decimals);
+        // A fixed number of digits means fewer after the point of large ones.
+        if (v != 0) d = @min(d, @as(f64, @floatFromInt(p.digits)) - 1 - @floor(@log10(@abs(v))));
+        return 0.5 * std.math.pow(f64, 10, -d) * (1 + 1e-6) + 1e-12 * @abs(v);
+    }
+};
+
 pub const Column = struct {
     name: []u8,
     /// Where the header says.
     unit: ?[]u8 = null,
     values: std.ArrayList(f64) = .empty,
-    /// The most digits after the point that a value was printed with.
-    decimals: i32 = -300,
+    precision: Precision = .{},
 
     /// What PLUMED columns are grouped by: the part before the dot.
     pub fn group(c: Column) ?[]const u8 {
@@ -175,7 +203,6 @@ pub const Table = struct {
             if (n == t.columns.len) return t.skip();
             const token = std.mem.trim(u8, raw_token, " \t\"");
             const v = std.fmt.parseFloat(f64, token) catch return t.skip();
-            t.columns[n].decimals = @max(t.columns[n].decimals, decimalsOf(token));
             // There is room; it counts only once `rows` does.
             t.columns[n].values.items.ptr[t.rows] = v;
         }
@@ -187,15 +214,9 @@ pub const Table = struct {
         }
         t.rows += 1;
         for (t.columns) |*c| c.values.items.len = t.rows;
-    }
-
-    /// Digits after the point, as if written without an exponent.
-    fn decimalsOf(token: []const u8) i32 {
-        const e = std.mem.findAny(u8, token, "eE") orelse token.len;
-        const exponent = if (e < token.len) std.fmt.parseInt(i32, token[e + 1 ..], 10) catch 0 else 0;
-        const point = std.mem.findScalar(u8, token[0..e], '.');
-        const digits: i32 = if (point) |i| @intCast(@min(e - i - 1, 300)) else 0;
-        return std.math.clamp(digits -| exponent, -300, 300);
+        // Only now it is sure to be a row.
+        it = tokens(line, t.comma);
+        for (t.columns) |*c| c.precision.add(it.next().?);
     }
 
     /// What is left of the file when it ends without a line break: a row that was
@@ -367,7 +388,15 @@ test "MDLogger's stress has six columns" {
 test "how many digits a column was printed with" {
     var t = try read(testing.allocator, "a b c d\n1 -2.50 1.25e-3 1.5e+04\n2 3 1e-2 2.5e4\n");
     defer t.deinit();
-    for (t.columns, [_]i32{ 0, 2, 5, -3 }) |c, want| try expectEqual(want, c.decimals);
+    for (t.columns, [_]i32{ 0, 2, 5, -3 }) |c, want| try expectEqual(want, c.precision.decimals);
+    for (t.columns, [_]i32{ 1, 3, 3, 2 }) |c, want| try expectEqual(want, c.precision.digits);
+}
+
+test "a skipped line says nothing of the digits" {
+    var t = try read(testing.allocator, "time x\n0 1.5\n1 2.12345 7\n2 x\nnan 1.234567\n");
+    defer t.deinit();
+    try expectEqual(1, t.columns[1].precision.decimals);
+    try expectEqual(3, t.skipped);
 }
 
 test "SET lines are kept, the last of each" {

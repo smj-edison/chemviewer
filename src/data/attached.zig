@@ -7,6 +7,7 @@ const Table = @import("table.zig").Table;
 const Pyramid = @import("pyramid.zig").Pyramid;
 const Range = @import("pyramid.zig").Range;
 const Alignment = @import("align.zig").Alignment;
+const Rule = @import("align.zig").Rule;
 const Clock = @import("align.zig").Clock;
 const units = @import("units.zig");
 
@@ -32,19 +33,24 @@ pub const Attached = struct {
 
     /// Used only by the UI, one per column.
     pyramids: []Pyramid,
-    /// The user's, or confirmed (null = as proposed). Like all from here on, used
+    /// Confirmed or set by hand (null = as proposed). Like all from here on, used
     /// only by the UI.
     alignment: ?Alignment = null,
+    /// The rule the user prefers, not yet confirmed (null = the best there is).
+    preferred: ?Rule = null,
     /// What else could be proposed, best first; see `resolve`.
     by_energies: ?Alignment = null,
     by_clock: ?Alignment = null,
     energy_column: usize = 0,
     tried: Tried = .{},
+    search: ?Search = null,
     /// Of the time column.
     unit: units.Found = .{},
 
     /// How much there was when energies were compared last.
     const Tried = struct { rows: usize = 0, frames: usize = 0, all: bool = false };
+    /// Where the search has got to, and in how much.
+    const Search = struct { rows: usize, frames: usize, range: Range, column: usize = 0, anchor: usize = 0 };
 
     const chunk = 64 * 1024;
 
@@ -88,15 +94,55 @@ pub const Attached = struct {
         a.mutex.unlock(a.io);
     }
 
-    /// Call locked. While it is being read, from how many rows there will be.
+    /// Call locked. A guess, while it is being read, is from how many rows there will be.
     pub fn aligned(a: *const Attached, frames: usize) Alignment {
         if (a.alignment) |x| return x;
+        if (a.preferred) |rule| if (a.byRule(rule, frames)) |x| return x;
         return a.proposal(frames);
     }
 
     /// Call locked. What `aligned` is unless the user says otherwise.
     pub fn proposal(a: *const Attached, frames: usize) Alignment {
         return a.by_energies orelse a.by_clock orelse .propose(a.expectedRows(), frames);
+    }
+
+    /// Call locked. Null if there is none by that rule.
+    pub fn byRule(a: *const Attached, rule: Rule, frames: usize) ?Alignment {
+        return switch (rule) {
+            .energies => a.by_energies,
+            .clock => a.by_clock,
+            .whole => .whole(a.expectedRows(), frames),
+            .equal_spans => .equalSpans(a.expectedRows(), frames),
+            .user => null,
+        };
+    }
+
+    /// The user prefers a rule; not confirmed yet.
+    pub fn prefer(a: *Attached, rule: Rule) void {
+        a.alignment = null;
+        a.preferred = rule;
+    }
+
+    /// Back to what is proposed.
+    pub fn unset(a: *Attached) void {
+        a.alignment = null;
+        a.preferred = null;
+    }
+
+    /// Frames that its rows reach past the trajectory's ends. Numbers set by hand count
+    /// up to the trajectory's length: a slip shouldn't make it vanish.
+    pub fn reach(a: *Attached, frames: usize) [2]f64 {
+        a.lock();
+        defer a.unlock();
+        // How far it goes isn't known yet.
+        if (a.state == .reading) return .{ 0, 0 };
+        const al = a.aligned(frames);
+        var r = al.beyond(a.table.rows, frames);
+        const most: f64 = @floatFromInt(@max(frames, 10));
+        if (al.rule == .user) for (&r) |*x| {
+            x.* = @min(x.*, most);
+        };
+        return r;
     }
 
     /// Call locked. It is what it is from now on, whatever is found.
@@ -120,19 +166,14 @@ pub const Attached = struct {
     fn clock(a: *const Attached) ?Clock {
         const unit = a.unit.unit orelse return null;
         const column = &a.table.columns[a.table.time orelse return null];
-        return .of(column.values.items, column.decimals, unit.ps_());
+        return .of(column.values.items, column.precision.decimals, unit.picoseconds());
     }
 
     /// Call locked.
-    fn compareEnergies(a: *Attached, stream: anytype) void {
+    fn compareEnergies(a: *Attached, stream: anytype, cost: *usize) void {
         const rows = a.table.rows;
         const frames = stream.energiesScanned();
         const all = a.state != .reading and frames >= stream.frameCount();
-        const t = a.tried;
-        // It takes a while, so only when there is much more to compare.
-        const more = rows >= 2 * t.rows and rows >= 8 or frames >= 2 * t.frames and frames >= 8 or rows < t.rows;
-        if (t.all or !(more or all)) return;
-        a.tried = .{ .rows = rows, .frames = frames, .all = all };
         const Frames = struct {
             stream: @TypeOf(stream),
             len: usize,
@@ -142,19 +183,51 @@ pub const Attached = struct {
                 return f.stream.energy(i);
             }
         };
-        var energies: Frames = .{ .stream = stream, .len = frames };
-        if (a.by_energies) |al| {
-            const column = &a.table.columns[a.energy_column];
-            a.by_energies = al.still(column.values.items, column.decimals, energies);
-            if (a.by_energies != null) return;
+        // A restart took rows away.
+        if (a.search) |s| if (s.rows > rows) {
+            a.search = null;
+            a.tried = .{};
+        };
+        if (a.search == null) {
+            const t = a.tried;
+            // Only when there is much more to compare.
+            const more = rows >= 2 * t.rows and rows >= 8 or frames >= 2 * t.frames and frames >= 8 or rows < t.rows;
+            if (t.all or !(more or all)) return;
+            a.tried = .{ .rows = rows, .frames = frames, .all = all };
+            var energies: Frames = .{ .stream = stream, .len = frames };
+            if (a.by_energies) |al| {
+                const column = &a.table.columns[a.energy_column];
+                a.by_energies = al.rechecked(column.values.items, column.precision, energies);
+                if (a.by_energies != null) return;
+            }
+            for (0..frames) |i| if (energies.get(i)) |e| energies.range.add(e);
+            cost.* += frames;
+            a.search = .{ .rows = rows, .frames = frames, .range = energies.range };
         }
-        for (0..frames) |i| if (energies.get(i)) |e| energies.range.add(e);
-        for (a.table.columns, 0..) |*column, k| {
-            if (k == a.table.time) continue;
-            a.by_energies = Alignment.byEnergies(column.values.items, column.decimals, energies) orelse continue;
-            a.energy_column = k;
-            return;
+        // A little per call, so that the UI never waits long.
+        const s = &a.search.?;
+        const energies: Frames = .{ .stream = stream, .len = s.frames, .range = s.range };
+        while (s.column < a.table.columns.len) {
+            if (cost.* > most_cost) return;
+            const column = &a.table.columns[s.column];
+            var over = s.column == a.table.time;
+            if (!over) switch (Alignment.tryAnchor(column.values.items[0..s.rows], column.precision, energies, s.anchor, cost)) {
+                .found => |al| {
+                    a.by_energies = al;
+                    a.energy_column = s.column;
+                    a.search = null;
+                    return;
+                },
+                .several => over = true,
+                .none => {},
+            };
+            s.anchor += 1;
+            if (over or s.anchor == Alignment.anchors) {
+                s.anchor = 0;
+                s.column += 1;
+            }
         }
+        a.search = null;
     }
 
     /// Call locked. How many rows the whole file would have.
@@ -264,19 +337,29 @@ pub const Attached = struct {
     }
 };
 
+/// Values to go through per UI frame, for all sources together.
+const most_cost = 1_000_000;
+
 /// Look for evidence of where the rows of `sources` are among the frames of `stream`.
 /// Call once per UI frame: there is more of it while they are being read.
 pub fn resolve(sources: []const *Attached, stream: anytype) void {
     const frames = stream.frameCount();
+    var cost: usize = 0;
     // The first that is surely in its place and has a clock.
     var leader: ?struct { source: *Attached, clock: Clock, at: Alignment } = null;
-    for ([_]bool{ true, false }) |by_energies| for (sources) |a| {
+    for (sources) |a| {
         a.lock();
         defer a.unlock();
-        if (by_energies) a.compareEnergies(stream);
-        if (leader != null) continue;
+        if (cost <= most_cost) a.compareEnergies(stream, &cost);
         const at = a.aligned(frames);
-        if (!(if (by_energies) at.rule == .energies else at.confirmed)) continue;
+        if (leader != null or at.rule != .energies) continue;
+        if (a.clock()) |c| leader = .{ .source = a, .clock = c, .at = at };
+    }
+    if (leader == null) for (sources) |a| {
+        a.lock();
+        defer a.unlock();
+        const at = a.aligned(frames);
+        if (leader != null or !at.confirmed) continue;
         if (a.clock()) |c| leader = .{ .source = a, .clock = c, .at = at };
     };
     for (sources) |a| {
@@ -490,7 +573,7 @@ test "what looks like data" {
 }
 
 test "running out of memory while starting leaves nothing behind" {
-    var f: TestFile = try .init("a b\n1 2\n");
+    var f: TestFile = try .init("#! FIELDS time b\n1 2\n");
     defer f.tmp.cleanup();
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -628,4 +711,72 @@ test "an unknown time unit isn't used until the user says what it is" {
     }
     resolve(&r.sources, &stream);
     for (r.sources[0..2]) |a| try expectEqual(.clock, a.aligned(1000).rule);
+}
+
+test "a preferred rule keeps up with the evidence, and gives way to the proposal" {
+    var r: TestRun = try .init(fs_log);
+    defer r.deinit();
+    var stream: TestStream = .{ .frames = 1000, .scanned = 200 };
+    resolve(&r.sources, &stream);
+    const log = r.sources[2];
+    log.prefer(.energies);
+    const before = log.aligned(1000).matched;
+    stream.scanned = 1000;
+    resolve(&r.sources, &stream);
+    try expect(log.aligned(1000).matched > before and !log.aligned(1000).confirmed);
+    log.prefer(.equal_spans);
+    try expectEqual(.equal_spans, log.aligned(1000).rule);
+    log.unset();
+    try expectEqual(.energies, log.aligned(1000).rule);
+    // While or after reading a part, guesses are for the whole file.
+    r.sources[0].prefer(.equal_spans);
+    r.sources[0].state = .{ .failed = error.FieldsChanged };
+    r.sources[0].read = r.sources[0].size / 4;
+    try testing.expectApproxEqAbs(999.0 / 411.0, r.sources[0].aligned(1000).frames_per_row, 0.1);
+}
+
+test "energies that turn out not to match are given up" {
+    var r: TestRun = try .init(fs_log);
+    defer r.deinit();
+    var stream: TestStream = .{ .frames = 1000, .scanned = 200 };
+    resolve(&r.sources, &stream);
+    const log = r.sources[2];
+    try expectEqual(.energies, log.aligned(1000).rule);
+    for (log.table.columns[1].values.items[50..]) |*v| v.* += 1;
+    stream.scanned = 1000;
+    for (0..50) |_| resolve(&r.sources, &stream);
+    try expect(log.aligned(1000).isGuess());
+    try expect(r.sources[0].aligned(1000).isGuess());
+    // A restart takes rows away, also during a search.
+    log.search = .{ .rows = 99, .frames = 1000, .range = .{ .lo = -60, .hi = -40 } };
+    for (log.table.columns) |*column| column.values.items.len = 40;
+    log.table.rows = 40;
+    for (0..50) |_| resolve(&r.sources, &stream);
+    try expectEqual(.energies, log.aligned(1000).rule);
+}
+
+test "how far data reaches past the trajectory, and no further if set by hand" {
+    var r: TestRun = try .init(null);
+    defer r.deinit();
+    const a = r.sources[0];
+    a.alignment = .{ .rule = .clock, .offset = -20.5, .frames_per_row = 1 };
+    try expectEqual([2]f64{ 20.5, 0 }, a.reach(100));
+    a.alignment = .{ .rule = .clock, .offset = 0, .frames_per_row = 10 };
+    try expectEqual([2]f64{ 0, 921 }, a.reach(100));
+    a.alignment = .byHand(0, 1e6);
+    try expectEqual([2]f64{ 0, 100 }, a.reach(100));
+    a.state = .reading;
+    try expectEqual([2]f64{ 0, 0 }, a.reach(100));
+    a.state = .done;
+}
+
+test "the unit of a generic table's time is its header's, if that is one" {
+    for ([_][]const u8{ "time[fortnight] x\n1 2\n", "time x\n1 2\n" }, [_][]const u8{ "its header's isn't one", "its header doesn't say" }) |text, problem| {
+        var f: TestFile = try .init(text);
+        defer f.tmp.cleanup();
+        const a = try Attached.start(testing.io, testing.allocator, try f.path());
+        defer a.deinit();
+        try expectEqual(null, a.unit.unit);
+        try testing.expectEqualStrings(problem, a.unit.problem);
+    }
 }

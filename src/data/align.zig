@@ -2,6 +2,7 @@
 //! energies that match, the clock of another table, or only how many rows there are.
 const std = @import("std");
 const Range = @import("pyramid.zig").Range;
+const Precision = @import("table.zig").Precision;
 
 pub const Rule = enum {
     /// The table's energies are the frames'.
@@ -73,11 +74,6 @@ fn digit(decimals: i32) f64 {
     return std.math.pow(f64, 10, @floatFromInt(-decimals));
 }
 
-/// Values that differ by no more are the same number, printed.
-fn rounding(decimals: i32, v: f64) f64 {
-    return 0.5 * digit(decimals) * (1 + 1e-6) + 1e-12 * @abs(v);
-}
-
 pub const Alignment = struct {
     rule: Rule,
     /// Frame of row 0.
@@ -96,7 +92,7 @@ pub const Alignment = struct {
 
     pub fn whole(rows: usize, frames: usize) ?Alignment {
         if (rows < 2 or frames < 2) return null;
-        const k = @as(f64, @floatFromInt(frames - 1)) / @as(f64, @floatFromInt(rows - 1));
+        const k = equalSpans(rows, frames).frames_per_row;
         // Runs that were stopped end a little before or after the other file.
         const per = wholeNumber(k);
         return if (@abs(k - per) <= 0.01 * per) .{ .rule = .whole, .frames_per_row = per } else null;
@@ -119,7 +115,8 @@ pub const Alignment = struct {
         return if (k >= 1) @round(k) else 1 / @round(1 / k);
     }
 
-    /// `rows` rows with the clock `own`, by that of `name`, which is at `at`.
+    /// `rows` rows with the clock `own`, by the clock `other` of the file `name`,
+    /// whose rows are at `at`.
     pub fn byClock(own: Clock, rows: usize, other: Clock, at: Alignment, name: []const u8) Alignment {
         const frames_per_ps = at.frames_per_row / other.step;
         var per = own.step * frames_per_ps;
@@ -135,39 +132,62 @@ pub const Alignment = struct {
     const most_matches = 64;
     const most_ratio = 10_000;
 
-    /// By the column `values`, printed with `decimals`, being the energies of some
-    /// frames. `frames` has `len`, `get(i) ?f64` and
-    /// their `range`. Null if that isn't so, or if
-    /// it could be so in two ways.
-    pub fn byEnergies(values: []const f64, decimals: i32, frames: anytype) ?Alignment {
+    /// Places where `tryAnchor` can look.
+    pub const anchors = 33;
+
+    pub const Step = union(enum) { none, several, found: Alignment };
+
+    /// By the column `values` being the energies of some frames. `frames` has `len`,
+    /// `get(i) ?f64` and their `range`. Looks from one place, and adds how many values
+    /// it went through to `cost`.
+    pub fn tryAnchor(values: []const f64, precision: Precision, frames: anytype, anchor: usize, cost: *usize) Step {
         var rows: Values = .{ .values = values, .len = values.len };
         for (values) |v| rows.range.add(v);
-        if (search(rows, frames, 1, decimals)) |m| return .{
-            .rule = .energies,
-            .offset = @floatFromInt(m.offset),
-            .frames_per_row = @floatFromInt(m.ratio),
-            .matched = m.matched,
+        cost.* += values.len;
+        switch (search(rows, frames, 1, precision, anchor, cost)) {
+            .none => {},
+            .several => return .several,
+            .one => |m| return .{ .found = .{
+                .rule = .energies,
+                .offset = @floatFromInt(m.offset),
+                .frames_per_row = @floatFromInt(m.ratio),
+                .matched = m.matched,
+            } },
+        }
+        return switch (search(frames, rows, 2, precision, anchor, cost)) {
+            .none => .none,
+            .several => .several,
+            .one => |m| .{ .found = .{
+                .rule = .energies,
+                .offset = -@as(f64, @floatFromInt(m.offset)) / @as(f64, @floatFromInt(m.ratio)),
+                .frames_per_row = 1 / @as(f64, @floatFromInt(m.ratio)),
+                .matched = m.matched,
+            } },
         };
-        const m = search(frames, rows, 2, decimals) orelse return null;
-        const ratio: f64 = @floatFromInt(m.ratio);
-        return .{
-            .rule = .energies,
-            .offset = -@as(f64, @floatFromInt(m.offset)) / ratio,
-            .frames_per_row = 1 / ratio,
-            .matched = m.matched,
+    }
+
+    /// From everywhere. Null if it isn't so, or could be so in two ways.
+    fn byEnergies(values: []const f64, precision: Precision, frames: anytype) ?Alignment {
+        var cost: usize = 0;
+        for (0..anchors) |anchor| switch (tryAnchor(values, precision, frames, anchor, &cost)) {
+            .none => {},
+            .several => return null,
+            .found => |a| return a,
         };
+        return null;
     }
 
     /// `a`, found by energies earlier, if it holds for all there is by now. Costs
     /// much less than looking for it.
-    pub fn still(a: Alignment, values: []const f64, decimals: i32, frames: anytype) ?Alignment {
+    pub fn rechecked(a: Alignment, values: []const f64, precision: Precision, frames: anytype) ?Alignment {
         const rows: Values = .{ .values = values, .len = values.len };
         var result = a;
+        var left: usize = most_matches;
         if (a.frames_per_row >= 1) {
-            result.matched = verify(rows, frames, @intFromFloat(a.frames_per_row), @intFromFloat(a.offset), decimals) orelse return null;
+            result.matched = verify(rows, frames, @intFromFloat(a.frames_per_row), @intFromFloat(a.offset), precision, &left) orelse return null;
         } else {
             const ratio = @round(1 / a.frames_per_row);
-            result.matched = verify(frames, rows, @intFromFloat(ratio), @intFromFloat(@round(-a.offset * ratio)), decimals) orelse return null;
+            result.matched = verify(frames, rows, @intFromFloat(ratio), @intFromFloat(@round(-a.offset * ratio)), precision, &left) orelse return null;
         }
         return result;
     }
@@ -184,25 +204,20 @@ pub const Alignment = struct {
 
     const Match = struct { ratio: i64, offset: i64, matched: usize };
 
+    const Searched = union(enum) { none, several, one: Match };
+
     /// `a[i] == b[offset + ratio * i]`, for the rows there are of both. Two values
     /// next to each other in `a` are looked for in `b`, and give the candidates.
-    fn search(a: anytype, b: anytype, least_ratio: i64, decimals: i32) ?Match {
-        if (a.len < least_matches or b.len < least_matches) return null;
-        if (!b.range.known()) return null;
-        const lo = b.range.lo;
-        const hi = b.range.hi;
-        for (0..5) |anchor| {
-            const i = spread(anchor, 5, a.len - 1);
-            const first = a.get(i) orelse continue;
-            const second = a.get(i + 1) orelse continue;
-            if (@min(first, second) < lo - rounding(decimals, lo) or @max(first, second) > hi + rounding(decimals, hi)) continue;
-            switch (around(a, b, i, first, second, least_ratio, decimals)) {
-                .one => |m| return m,
-                .several => return null,
-                .none => {},
-            }
-        }
-        return null;
+    fn search(a: anytype, b: anytype, least_ratio: i64, precision: Precision, anchor: usize, cost: *usize) Searched {
+        if (a.len < least_matches or b.len < least_matches) return .none;
+        if (!b.range.known()) return .none;
+        const i = spread(anchor, anchors, a.len - 1);
+        const first = a.get(i) orelse return .none;
+        const second = a.get(i + 1) orelse return .none;
+        if (@min(first, second) < b.range.lo - precision.rounding(b.range.lo)) return .none;
+        if (@max(first, second) > b.range.hi + precision.rounding(b.range.hi)) return .none;
+        cost.* += 2 * b.len;
+        return around(a, b, i, first, second, least_ratio, precision, cost);
     }
 
     const Places = struct {
@@ -210,8 +225,8 @@ pub const Alignment = struct {
         len: usize = 0,
 
         /// False if there are too many to say anything.
-        fn find(p: *Places, b: anytype, v: f64, decimals: i32) bool {
-            const tolerance = rounding(decimals, v);
+        fn find(p: *Places, b: anytype, v: f64, precision: Precision) bool {
+            const tolerance = precision.rounding(v);
             for (0..b.len) |j| {
                 const w = b.get(j) orelse continue;
                 if (@abs(w - v) > tolerance) continue;
@@ -223,14 +238,16 @@ pub const Alignment = struct {
         }
     };
 
-    fn around(a: anytype, b: anytype, i: usize, first: f64, second: f64, least_ratio: i64, decimals: i32) union(enum) { none, several, one: Match } {
+    fn around(a: anytype, b: anytype, i: usize, first: f64, second: f64, least_ratio: i64, precision: Precision, cost: *usize) Searched {
         var p: Places = .{};
         var q: Places = .{};
-        if (!p.find(b, first, decimals) or !q.find(b, second, decimals)) return .none;
+        if (!p.find(b, first, precision) or !q.find(b, second, precision)) return .none;
         var best: ?Match = null;
         var tie = false;
-        // So that it ends soon even if nearly everything is the same.
-        var left: usize = 300_000;
+        // So that it ends soon if nearly everything is the same, and says nothing.
+        const budget = 1_000_000;
+        var left: usize = budget;
+        defer cost.* += budget - left;
         var from: usize = 0;
         for (p.buf[0..p.len]) |j| {
             while (from < q.len and q.buf[from] <= j) from += 1;
@@ -238,10 +255,10 @@ pub const Alignment = struct {
                 const ratio: i64 = @intCast(next - j);
                 if (ratio > most_ratio) break;
                 if (ratio < least_ratio) continue;
-                left -= 1;
-                if (left == 0) return .none;
+                left -|= 1;
                 const offset = @as(i64, @intCast(j)) - ratio * @as(i64, @intCast(i));
-                const matched = verify(a, b, ratio, offset, decimals) orelse continue;
+                if (left < most_matches) return .several;
+                const matched = verify(a, b, ratio, offset, precision, &left) orelse continue;
                 if (best == null or matched > best.?.matched) {
                     best = .{ .ratio = ratio, .offset = offset, .matched = matched };
                     tie = false;
@@ -253,7 +270,7 @@ pub const Alignment = struct {
     }
 
     /// How many were compared, if all match and enough of them are different.
-    fn verify(a: anytype, b: anytype, ratio: i64, offset: i64, decimals: i32) ?usize {
+    fn verify(a: anytype, b: anytype, ratio: i64, offset: i64, precision: Precision, left: *usize) ?usize {
         const start: usize = @intCast(if (offset < 0) @divFloor(-offset + ratio - 1, ratio) else 0);
         const room = @as(i64, @intCast(b.len)) - 1 - offset;
         if (room < 0) return null;
@@ -265,9 +282,11 @@ pub const Alignment = struct {
         var distinct: usize = 0;
         for (0..samples) |k| {
             const i = start + spread(k, samples, end - start);
+            left.* -= 1;
             const v = a.get(i) orelse continue;
             const w = b.get(@intCast(offset + ratio * @as(i64, @intCast(i)))) orelse continue;
-            const tolerance = rounding(decimals, v);
+            // Either may be the one that was printed.
+            const tolerance = precision.rounding(@max(@abs(v), @abs(w)));
             if (@abs(v - w) > tolerance) return null;
             matched += 1;
             for (seen[0..distinct]) |x| {
@@ -324,6 +343,10 @@ pub const Alignment = struct {
     /// Whether nothing but the number of rows speaks for it.
     pub fn isGuess(a: Alignment) bool {
         return a.rule == .whole or a.rule == .equal_spans;
+    }
+
+    pub fn standing(a: Alignment) []const u8 {
+        return if (a.confirmed) "confirmed" else if (a.isGuess()) "guessed" else "not confirmed";
     }
 
     /// Why, in words.
@@ -428,6 +451,10 @@ test "the evidence in words" {
     try testing.expectEqualStrings("same start and end as the trajectory", Alignment.propose(68, 101).evidence(&buf));
 }
 
+fn fixed(decimals: i32) Precision {
+    return .{ .decimals = decimals, .digits = 300 };
+}
+
 const TestFrames = struct {
     energies: []const f64,
     len: usize,
@@ -473,25 +500,25 @@ test "energies that match say where the rows are" {
             const f = case.offset + @as(i64, @intCast(case.per * i));
             v.* = if (f >= 0 and f < energies.len) rounded(energies[@intCast(f)], case.decimals) else -57_020.5;
         }
-        const a = Alignment.byEnergies(values[0..case.rows], case.decimals, TestFrames.of(energies)).?;
+        const a = Alignment.byEnergies(values[0..case.rows], fixed(case.decimals), TestFrames.of(energies)).?;
         try expectEqual(.energies, a.rule);
         try expectEqual(@as(f64, @floatFromInt(case.per)), a.frames_per_row);
         try expectEqual(@as(f64, @floatFromInt(case.offset)), a.offset);
         try testing.expect(a.matched >= 8 and !a.confirmed);
-        try expectEqual(a, a.still(values[0..case.rows], case.decimals, TestFrames.of(energies)).?);
+        try expectEqual(a, a.rechecked(values[0..case.rows], fixed(case.decimals), TestFrames.of(energies)).?);
         values[case.rows / 2] += 1;
-        try expectEqual(null, a.still(values[case.rows / 2 - 4 ..][0..8], case.decimals, TestFrames.of(energies)));
+        try expectEqual(null, a.rechecked(values[case.rows / 2 - 4 ..][0..8], fixed(case.decimals), TestFrames.of(energies)));
     }
     // More rows than frames.
-    const a = Alignment.byEnergies(energies, 12, TestFrames.of(blk: {
+    const a = Alignment.byEnergies(energies, fixed(12), TestFrames.of(blk: {
         for (0..100) |f| values[f] = energies[5 + 10 * f];
         break :blk values[0..100];
     })).?;
     try expectEqual(0.1, a.frames_per_row);
     try testing.expectApproxEqAbs(-0.5, a.offset, 1e-12);
     try expectEqual(0, a.frameOf(5));
-    try expectEqual(a, a.still(energies, 12, TestFrames.of(values[0..100])).?);
-    try expectEqual(null, a.still(energies, 12, TestFrames.of(values[1..101])));
+    try expectEqual(a, a.rechecked(energies, fixed(12), TestFrames.of(values[0..100])).?);
+    try expectEqual(null, a.rechecked(energies, fixed(12), TestFrames.of(values[1..101])));
 }
 
 test "energies prove nothing if one is wrong, they are too few, constant, or unknown, or fit in two ways" {
@@ -499,26 +526,48 @@ test "energies prove nothing if one is wrong, they are too few, constant, or unk
     const energies = testEnergies(&buf);
     var values: [50]f64 = undefined;
     for (&values, 0..) |*v, i| v.* = energies[10 * i];
-    try testing.expect(Alignment.byEnergies(&values, 12, TestFrames.of(energies)) != null);
-    try expectEqual(null, Alignment.byEnergies(values[0..7], 12, TestFrames.of(energies)));
-    try expectEqual(null, Alignment.byEnergies(&.{}, 12, TestFrames.of(energies)));
-    try expectEqual(null, Alignment.byEnergies(&values, 12, TestFrames.of(&.{})));
+    try testing.expect(Alignment.byEnergies(&values, fixed(12), TestFrames.of(energies)) != null);
+    try expectEqual(null, Alignment.byEnergies(values[0..7], fixed(12), TestFrames.of(energies)));
+    try expectEqual(null, Alignment.byEnergies(&.{}, fixed(12), TestFrames.of(energies)));
+    try expectEqual(null, Alignment.byEnergies(&values, fixed(12), TestFrames.of(&.{})));
     values[30] += 0.5;
-    try expectEqual(null, Alignment.byEnergies(&values, 12, TestFrames.of(energies)));
+    try expectEqual(null, Alignment.byEnergies(&values, fixed(12), TestFrames.of(energies)));
     // Unknown at the trajectory's end isn't wrong.
     values[30] -= 0.5;
     var part: [1000]f64 = buf;
     @memset(part[300..], std.math.nan(f64));
-    try expectEqual(10, Alignment.byEnergies(&values, 12, TestFrames.of(&part)).?.frames_per_row);
+    try expectEqual(10, Alignment.byEnergies(&values, fixed(12), TestFrames.of(&part)).?.frames_per_row);
     @memset(&part, std.math.nan(f64));
-    try expectEqual(null, Alignment.byEnergies(&values, 12, TestFrames.of(&part)));
+    try expectEqual(null, Alignment.byEnergies(&values, fixed(12), TestFrames.of(&part)));
     @memset(&part, -5);
     const constant: [50]f64 = @splat(-5);
-    try expectEqual(null, Alignment.byEnergies(&constant, 12, TestFrames.of(&part)));
+    try expectEqual(null, Alignment.byEnergies(&constant, fixed(12), TestFrames.of(&part)));
     // Again and again the same.
     for (&part, 0..) |*e, i| e.* = @floatFromInt(i % 20);
     for (&values, 0..) |*v, i| v.* = @floatFromInt(i % 20);
-    try expectEqual(null, Alignment.byEnergies(&values, 0, TestFrames.of(&part)));
+    try expectEqual(null, Alignment.byEnergies(&values, fixed(0), TestFrames.of(&part)));
+}
+
+test "energies match where only a stretch of the log is the trajectory" {
+    var buf: [1000]f64 = undefined;
+    const log = testEnergies(&buf);
+    const a = Alignment.byEnergies(log, fixed(12), TestFrames.of(log[300..400])).?;
+    try expectEqual(-300, a.offset);
+    try expectEqual(1, a.frames_per_row);
+}
+
+test "energies printed with a fixed number of digits, or an exponent" {
+    var frames: [200]f64 = undefined;
+    for (&frames, 0..) |*e, i| e.* = -10 + 0.05 * @sin(@as(f64, @floatFromInt(i * i)) * 0.37);
+    var values: [200]f64 = undefined;
+    // As %g has them: -10.0012, -9.98765.
+    for (&values, frames) |*v, e| v.* = rounded(e, if (e <= -10) 4 else 5);
+    const a = Alignment.byEnergies(&values, .{ .decimals = 5, .digits = 6 }, TestFrames.of(&frames)).?;
+    try expectEqual(1, a.frames_per_row);
+    try expectEqual(0, a.offset);
+    const p: Precision = .{ .decimals = 8, .digits = 5 };
+    try testing.expectApproxEqAbs(0.5, p.rounding(-57_021), 1e-5);
+    try testing.expectApproxEqAbs(0.5e-8, p.rounding(0), 1e-13);
 }
 
 test "another table's clock, in another unit" {

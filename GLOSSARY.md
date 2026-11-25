@@ -46,7 +46,10 @@ An attached data file, as read. Never changed.
 One column of a source: a value per row.
 
 **Alignment**:
-The rule that says where a source's rows are among the frames. Proposed, then confirmed by the user.
+The rule that says where a source's rows are among the frames. Proposed, then confirmed by the user, or set by hand. The UI calls it the position.
+
+**Clock**:
+A source's times, if they go up in equal steps and their unit is known. Other sources can be lined up by it.
 
 **Lane**:
 One plot of the timeline below the energy, with a series.

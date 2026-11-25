@@ -10,8 +10,8 @@ pub const TimeUnit = enum {
     ns,
     us,
 
-    /// Picoseconds in one.
-    pub fn ps_(u: TimeUnit) f64 {
+    /// In one.
+    pub fn picoseconds(u: TimeUnit) f64 {
         return switch (u) {
             .fs => 1e-3,
             .ps => 1,
@@ -25,7 +25,7 @@ pub const TimeUnit = enum {
     }
 
     fn fromPs(v: f64) ?TimeUnit {
-        for (std.enums.values(TimeUnit)) |u| if (@abs(v - u.ps_()) <= 1e-9 * u.ps_()) return u;
+        for (std.enums.values(TimeUnit)) |u| if (@abs(v - u.picoseconds()) <= 1e-9 * u.picoseconds()) return u;
         return null;
     }
 };
@@ -142,6 +142,7 @@ pub fn find(io: Io, gpa: Allocator, dir: []const u8) error{OutOfMemory}!Found {
     if (a != null and b != null and a.? != b.?) return .{ .problem = "plumed.log and plumed.dat disagree" };
     if (a) |u| return .{ .unit = u, .origin = .plumed_log };
     if (b) |u| return .{ .unit = u, .origin = .plumed_dat };
+    if (dat == .unreadable) return .{ .problem = "plumed.dat can't be read" };
     return .{ .problem = switch (log) {
         .missing => "there is no plumed.log beside it",
         .unreadable => "plumed.log can't be read",
@@ -227,10 +228,13 @@ test "the unit of a run, and why it is unknown" {
         try testing.expectEqualStrings(case.problem, got.problem);
     }
     // A folder in its place.
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDir(testing.io, "plumed.log", .default_dir);
-    var buf: [64]u8 = undefined;
-    const got = try find(testing.io, testing.allocator, try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path}));
-    try testing.expectEqualStrings("plumed.log can't be read", got.problem);
+    for ([_][]const u8{ "plumed.log", "plumed.dat" }) |name| {
+        var other = testing.tmpDir(.{});
+        defer other.cleanup();
+        try other.dir.createDir(testing.io, name, .default_dir);
+        var path: [64]u8 = undefined;
+        const got = try find(testing.io, testing.allocator, try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{&other.sub_path}));
+        try expectEqual(null, got.unit);
+        try testing.expect(std.mem.startsWith(u8, got.problem, name));
+    }
 }
