@@ -28,6 +28,7 @@ pub const lock = @import("lock.zig");
 pub const path = @import("path.zig");
 pub const frame_times = @import("frame_times.zig");
 pub const recording = @import("recording.zig");
+pub const fit_room = @import("fit_room.zig");
 pub const picks = @import("picks.zig");
 pub const playback = @import("playback.zig");
 pub const saving = @import("saving.zig");

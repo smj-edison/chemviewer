@@ -367,6 +367,7 @@ pub fn panel(app: *App, timeline_h: f32) void {
     c.igSetNextWindowSize(ui.v2(fs * 28, @min(h, vp.*.Size.y - timeline_h - 4 * fs)), cond);
     defer c.igEnd();
     if (!c.igBegin("Data", &s.show_panel, 0)) return;
+    app.cover();
     if (app.doc == null) return ui.textDisabled("Open a trajectory first, then its data.", .{});
     if (c.igButton("Attach files...", ui.v2(0, 0))) fileDialog(app);
     c.igSameLine(0, -1);

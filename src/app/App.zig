@@ -114,6 +114,9 @@ unlocked_at: ?f64 = null,
 show_help: bool = false,
 /// Frame rate, and what the frames' time goes to, at the top right.
 show_frame_times: bool = false,
+/// What the panels drawn last covered of the window, so that fitting keeps clear of it.
+covered: [8]cv.fit_room.Rect = undefined,
+covered_len: usize = 0,
 frame_times: cv.frame_times.FrameTimes = .{},
 
 /// Path delivered by the (possibly off-thread) SDL file dialog callback.
@@ -428,7 +431,7 @@ fn appendFragment(app: *App, frag: Frame) !void {
     const sp = app.screenProjector();
     for (f.positions[first..]) |p| {
         if (sp.toScreen(p)) |q| if (q.x >= 0 and q.y >= 0 and q.x <= sp.w and q.y <= sp.h) continue;
-        if (app.boundingSphere()) |s| app.camera.reframe(s.center, s.radius);
+        if (app.boundingSphere()) |s| app.camera.reframe(s.center, s.radius, app.room(), app.aspect());
         break;
     }
     app.inform("Pasted {d} atom{s} as a fragment{s}", .{
@@ -722,7 +725,29 @@ pub fn blendTime(app: *const App) f32 {
 
 pub fn fitCamera(app: *App) void {
     const s = app.boundingSphere() orelse return;
-    app.camera.fit(s.center, s.radius);
+    app.camera.fit(s.center, s.radius, app.room(), app.aspect());
+}
+
+fn aspect(app: *const App) f32 {
+    const ws = app.windowSize();
+    return ws[0] / ws[1];
+}
+
+/// What panels leave free around the window's centre, as shares of its halves.
+fn room(app: *const App) [2]f32 {
+    const ws = app.windowSize();
+    const r = cv.fit_room.of(ws[0], ws[1], app.covered[0..app.covered_len]);
+    return .{ r.x, r.y };
+}
+
+/// The window being drawn covers part of the view. Call between its Begin and End.
+pub fn cover(app: *App) void {
+    if (app.covered_len == app.covered.len) return;
+    const p = c.igGetWindowPos();
+    const s = c.igGetWindowSize();
+    const o = c.igGetMainViewport().*.Pos;
+    app.covered[app.covered_len] = .{ .x0 = p.x - o.x, .y0 = p.y - o.y, .x1 = p.x - o.x + s.x, .y1 = p.y - o.y + s.y };
+    app.covered_len += 1;
 }
 
 /// Sphere around everything drawn of the shown frame; also sets `scene_radius`.
@@ -1960,6 +1985,7 @@ pub fn layoutCond(app: *App) c_int {
 }
 
 pub fn drawUi(app: *App) void {
+    app.covered_len = 0;
     defer app.layout_font_size = c.igGetFontSize();
     app.updateHover();
     measure.atomLabels(app);
@@ -1993,6 +2019,7 @@ fn historyLabel(buf: []u8, comptime verb: []const u8, step: ?cv.edit.EditSession
 fn menuBar(app: *App) void {
     if (!c.igBeginMainMenuBar()) return;
     defer c.igEndMainMenuBar();
+    app.cover();
     if (c.igBeginMenu("File", true)) {
         if (c.igMenuItem_Bool("Open...", "Ctrl+O", false, true)) app.openDialog();
         const has_frame = app.doc != null and app.doc.?.display.real.frame != null;
@@ -2113,6 +2140,7 @@ fn inspector(app: *App, timeline_h: f32) void {
     c.igSetNextWindowSize(ui.v2(w, @max(200, vp.*.Size.y - (top - vp.*.Pos.y) - timeline_h - 8)), cond);
     defer c.igEnd();
     if (!c.igBegin("Inspector", &app.show_inspector, 0)) return;
+    app.cover();
     c.igPushItemWidth(c.igGetContentRegionAvail().x * 0.55);
     defer c.igPopItemWidth();
 
@@ -2469,6 +2497,7 @@ fn diffPanel(app: *App) void {
     c.igSetNextWindowSize(ui.v2(fs * 25, 0), cond);
     defer c.igEnd();
     if (!c.igBegin("Diff", &app.show_diff, 0)) return;
+    app.cover();
 
     if (app.doc == null) {
         ui.textDisabled("Open a file first.", .{});

@@ -20,6 +20,7 @@ pub fn draw(app: *App, h: f32) void {
         c.ImGuiWindowFlags_NoSavedSettings | c.ImGuiWindowFlags_NoBringToFrontOnFocus;
     defer c.igEnd();
     if (!c.igBegin("##timeline", null, flags)) return;
+    app.cover();
     const bar_at = c.igGetCursorScreenPos();
     const top = c.igGetWindowPos();
     plot.panelEdge(app, top.y, top.x, c.igGetWindowWidth());
