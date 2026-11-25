@@ -497,13 +497,14 @@ fn position(a: *Attached, frames: usize) void {
         c.igEndCombo();
     }
     var per = al.frames_per_row;
-    var first = al.offset + 1;
+    var offset = al.offset;
     c.igSetNextItemWidth(fs * 7);
     var edited = c.igInputDouble("frames per sample", &per, 0, 0, "%.10g", 0);
     c.igSetNextItemWidth(fs * 7);
-    edited = c.igInputDouble("frame of the first sample", &first, 0, 0, "%.10g", 0) or edited;
+    edited = c.igInputDouble("frame offset", &offset, 0, 0, "%.10g", 0) or edited;
+    ui.tooltip("How many frames after the first frame the first sample is. Negative if the data starts before the trajectory.");
     // While it is being typed it may not be a number that can be used.
-    if (edited) if (cv.alignment.Alignment.byHand(first - 1, per)) |x| {
+    if (edited) if (cv.alignment.Alignment.byHand(offset, per)) |x| {
         a.alignment = x;
     };
 }

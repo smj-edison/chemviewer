@@ -368,7 +368,7 @@ pub const Alignment = struct {
         if (a.frames_per_row < 1 and @abs(inverse * a.frames_per_row - 1) < 1e-9) {
             try w.print("{d} samples per frame", .{inverse});
         } else try w.print("{d} frame{s} per sample", .{ a.frames_per_row, if (a.frames_per_row == 1) "" else "s" });
-        if (a.offset != 0) try w.print(" from frame {d}", .{a.offset + 1});
+        if (a.offset != 0) try w.print(", offset {d} frame{s}", .{ a.offset, if (@abs(a.offset) == 1) "" else "s" });
     }
 };
 
@@ -586,7 +586,7 @@ test "another table's clock, in another unit" {
     try expectEqual(0, b.offset);
     try expectEqual(10, b.frames_per_row);
     var buf: [128]u8 = undefined;
-    try testing.expectEqualStrings("by the clock of md.log, 20 frames per sample from frame 21", a.evidence(&buf));
+    try testing.expectEqualStrings("by the clock of md.log, 20 frames per sample, offset 20 frames", a.evidence(&buf));
 }
 
 test "a clock with a gap, that stands still or is one row, is none" {
@@ -615,7 +615,7 @@ test "rows before and after the trajectory" {
     try expectEqual([2]f64{ 0, 0 }, Alignment.propose(11, 101).beyond(11, 101));
     try expectEqual([2]f64{ 0, 0 }, a.beyond(0, 100));
     var buf: [128]u8 = undefined;
-    try testing.expectEqualStrings("set by hand, 10 frames per sample from frame -19", a.evidence(&buf));
+    try testing.expectEqualStrings("set by hand, 10 frames per sample, offset -20 frames", a.evidence(&buf));
     const b: Alignment = .{ .rule = .energies, .frames_per_row = 10, .matched = 8 };
     try testing.expectEqualStrings("8 of 8 energies match, 10 frames per sample", b.evidence(&buf));
 }
