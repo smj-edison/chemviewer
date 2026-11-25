@@ -2128,8 +2128,11 @@ fn fileSection(app: *App, d: Document) void {
             if (f.path) |p| {
                 const stale = if (app.session.isEdited(d.display.real.index)) " (stale: this frame is edited)" else "";
                 if (p.coordinate) |x| ui.textWrapped("Reaction coordinate {d}{s}{s}", .{ x, if (p.mass_weighted) " " ++ cv.path.mass_weighted_unit else "", stale });
-                if (p.moved > 0) ui.textWrapped("moved {d:.3} A to match the other points", .{p.moved});
-                if (p.number == 0) {
+                // Always two lines, so that nothing below moves from frame to frame.
+                if (p.number == 0 and p.moved > 0) {
+                    ui.textWrapped("point 0, moved {d:.3} A to match the others; geometry {d} of the file", .{ p.moved, p.geometry });
+                    ui.tooltip("Gaussian prints where the path starts as it was in the input, and every other point with its centre of mass at the origin. This one was moved there as a whole; nothing within it changed.");
+                } else if (p.number == 0) {
                     ui.textWrapped("point 0, where the path starts; geometry {d} of the file", .{p.geometry});
                 } else ui.textWrapped("point {d} of the {s} path; geometry {d} of the file", .{ p.number, if (p.reverse) "reverse" else "forward", p.geometry });
             }
