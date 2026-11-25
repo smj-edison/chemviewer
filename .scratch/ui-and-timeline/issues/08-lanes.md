@@ -13,3 +13,7 @@
 - [ ] Lane heights, collapsing and the panel height; the energy lane is first and can be collapsed
 - [ ] Playhead and reference on every lane; unreadable and edited frames on the axis
 - [ ] The view's clicks and the fit follow the panel's height
+
+## Comments
+
+2026-11-25, the user: sharing a plot between variables is dropped, as too complicated for too little gain. With it go moving and splitting variables, dragging them, suggestions to share, and second y axes (the first four criteria). Left: heights, collapsing, the panel's height, marks on every plot, and the fit.

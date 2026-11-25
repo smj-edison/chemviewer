@@ -67,7 +67,7 @@ src/
   main.zig            GUI entry point: SDL + Vulkan + ImGui setup, main loop, --screenshot
   app/
     App.zig           application state, document lifecycle, inspector + diff panels, input
-    timeline.zig      bottom timeline (transport, frame number, energy envelope plot)
+    timeline.zig      bottom timeline (transport, frame number; plots in plot.zig, lanes.zig)
     measure.zig       measurement bar, selection badges, atom labels
     drag.zig, lasso.zig, occlusion.zig   Alt-drag and lasso geometry, label occlusion
     ui.zig            cimgui helpers (formatted text, gradient legend)

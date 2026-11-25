@@ -432,3 +432,9 @@ input had it and the others on their centre of mass, so point 0 is moved there w
 which the inspector says (the user; an exception to D26, as only the log's origin
 changes). It is done only if all the others are there. Only its points' own coordinates are used, so a
 log whose frames don't all have one doesn't offer it.
+
+### D31 — One variable per plot
+*Decided 2026-11-25.* A plot has one variable and one y axis. Sharing plots, with a
+second axis, was planned and dropped by the user: too complicated for too little gain.
+Plots can be resized and collapsed; the panel hangs from the window's bottom, so an
+edge is dragged by its top, and it follows the mouse.

@@ -7,7 +7,7 @@ const cv = @import("chemviewer");
 const ui = @import("ui.zig");
 const App = @import("App.zig");
 const Attached = cv.attached.Attached;
-const Scale = cv.envelope.Scale;
+const Scale = cv.scale.Scale;
 
 pub const Lane = struct {
     source: *Attached,

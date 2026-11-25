@@ -11,9 +11,8 @@ const data_mod = @import("data.zig");
 const Window = cv.window.Window;
 pub const Axis = cv.axis.Axis;
 const Coordinate = cv.axis.Coordinate;
-const Envelope = cv.envelope.Envelope;
-const Scale = cv.envelope.Scale;
-const Ticks = cv.envelope.Ticks;
+const Scale = cv.scale.Scale;
+const Ticks = cv.scale.Ticks;
 
 pub const State = struct {
     window: Window = .{ .lo = 0, .hi = 0 },
@@ -40,9 +39,11 @@ pub const State = struct {
     gutter: f32 = 0,
     /// What the user dragged the panel to.
     panel: cv.layout.Panel = .{},
-    plot_env: Envelope = .{},
-    /// Of the whole trajectory.
-    strip_env: Envelope = .{},
+    /// The energies scanned so far, in order, and their pyramid. NaN where none.
+    energies: std.ArrayList(f64) = .empty,
+    energy_pyramid: cv.pyramid.Pyramid = .{},
+    /// Whose they are (`App.documents_opened`).
+    energies_of: u64 = 0,
     /// The energy scale the user fitted (null = that of the whole trajectory).
     fitted: ?Scale = null,
     /// What the axis measures (null = frames), and what it was made from.
@@ -57,8 +58,8 @@ pub const State = struct {
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         s.dropCoord(gpa);
-        s.plot_env.deinit(gpa);
-        s.strip_env.deinit(gpa);
+        s.energies.deinit(gpa);
+        s.energy_pyramid.deinit(gpa);
     }
 
     fn dropCoord(s: *State, gpa: std.mem.Allocator) void {
@@ -182,9 +183,28 @@ pub const State = struct {
     /// always means the same.
     fn scale(s: *const State) ?Scale {
         if (s.fitted) |f| return f;
-        // The strip is drawn later; it may still be another file's.
-        const of_run = if (s.strip_env.key) |k| k.document == s.document else false;
-        return if (of_run) s.strip_env.scale() else s.plot_env.scale();
+        return asScale(s.energy_pyramid.range(s.energies.items, 0, s.energies.items.len));
+    }
+
+    /// Of what is in view.
+    fn scaleInView(s: *const State) ?Scale {
+        const rows = s.axis(0, 1).rows(each_frame, s.energies.items.len);
+        return asScale(s.energy_pyramid.range(s.energies.items, rows[0], rows[1]));
+    }
+
+    /// Takes the energies that were scanned since. Out of memory, it waits.
+    fn takeEnergies(s: *State, gpa: std.mem.Allocator, app: *const App, d: *const App.Document) void {
+        if (s.energies_of != app.documents_opened) {
+            s.energies_of = app.documents_opened;
+            s.energies.clearRetainingCapacity();
+            s.energy_pyramid.deinit(gpa);
+            s.energy_pyramid = .{};
+        }
+        const scanned = d.stream.energiesScanned();
+        if (scanned <= s.energies.items.len) return;
+        s.energies.ensureTotalCapacity(gpa, scanned) catch return;
+        for (s.energies.items.len..scanned) |i| s.energies.appendAssumeCapacity(d.stream.energy(i) orelse std.math.nan(f64));
+        s.energy_pyramid.update(gpa, s.energies.items, 0);
     }
 
     /// Keep the playhead in view. A new file starts with everything in view, or
@@ -324,31 +344,12 @@ fn gutter(app: *App) f32 {
     return app.timeline.gutter;
 }
 
-/// How much of the energies to draw. Finding the places of a variable's frames takes a
-/// while, so it isn't done for every few that are scanned.
-fn scanSteps(s: *const State, scanned: usize, n: usize) usize {
-    if (s.coord == null or scanned >= n) return scanned;
-    const step = n / 100 + 1;
-    return scanned / step * step;
+/// Energies are one to a frame.
+const each_frame: cv.alignment.Alignment = .{ .rule = .whole, .frames_per_row = 1, .confirmed = true };
+
+fn asScale(r: cv.pyramid.Range) ?Scale {
+    return if (r.known()) .{ .lo = r.lo, .hi = r.hi } else null;
 }
-
-/// Energies, where the axis has their frames.
-const Placed = struct {
-    stream: *cv.stream.FrameStream,
-    axis: Axis,
-
-    pub fn energy(p: *const Placed, i: usize) ?f64 {
-        return p.stream.energy(i);
-    }
-
-    pub fn place(p: *const Placed, i: usize) ?f64 {
-        return p.axis.place(@floatFromInt(i));
-    }
-
-    pub fn frames(p: *const Placed, _: Window, n: usize) [2]usize {
-        return p.axis.frames(n);
-    }
-};
 
 /// For the menu's button; short.
 fn axisName(app: *const App, buf: []u8) [:0]const u8 {
@@ -505,6 +506,7 @@ test "the mouse gets to the mark it is on, however many frames share a pixel" {
 
 pub fn draw(app: *App, d: *App.Document) void {
     const s = &app.timeline;
+    s.takeEnergies(app.gpa, app, d);
     s.follow(app, d);
     const reach = if (s.coord) |*x| x.beyond() else data_mod.reach(app);
     s.window = s.window.reaching(reach[0], reach[1], d.frameCount());
@@ -668,10 +670,6 @@ fn plot(app: *App, d: *App.Document) void {
     const accent = lineColor(app);
     const label_col = c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 1);
     const scanned = d.stream.energiesScanned();
-    const drawn = scanSteps(s, scanned, n);
-    const cols: usize = @intFromFloat(@max(w, 2));
-    const env = &s.plot_env;
-    env.update(app.gpa, .{ .values = drawn, .document = app.documents_opened, .n = n, .window = s.window, .cols = cols, .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = axis });
     const unit = d.format.energyUnit();
     const head = playhead(app, d);
     var lane_top = if (app.data.show_energy) p0.y + h else p0.y;
@@ -689,7 +687,7 @@ fn plot(app: *App, d: *App.Document) void {
     } else if (s.scale()) |scale| {
         valueAxis(dl, scale, axis, p0.y, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(p0.x - inset, p0.y), ui.v2(p1.x + inset, p0.y + h), true);
-        curve(dl, d, env, scale, axis, p0.y, h, 4, accent);
+        lanes.curve(dl, false, s.energies.items, &s.energy_pyramid, each_frame, scale, axis, n, p0.y, h, 4, accent);
         // The top of a path, pointed at from below.
         if (d.reaction_path) |p| if (p.highest) |i| if (axis.xOf(i)) |x| if (d.stream.energy(i)) |e| {
             const y = yOf(e, scale, p0.y, h, 4) + 3;
@@ -794,46 +792,6 @@ fn headColor(app: *const App, light: bool) u32 {
     return if (light) ui.rgba(0.85, 0.45, 0.0, 1) else ui.rgba(1, 0.85, 0.3, 1);
 }
 
-/// Steps: each frame's value until the next frame, as it is read. With more
-/// frames than pixel columns, a min/max envelope per column.
-fn curve(dl: *c.ImDrawList, d: *App.Document, env: *const Envelope, scale: Scale, axis: Axis, top: f32, h: f32, pad: f32, col: u32) void {
-    const range = axis.frames(d.frameCount());
-    if (range[1] - range[0] <= env.min.len) {
-        // Where the last step ended.
-        var prev_y: ?f32 = null;
-        for (range[0]..range[1]) |i| {
-            const e = d.stream.energy(i) orelse {
-                prev_y = null;
-                continue;
-            };
-            const x = axis.toX(@floatFromInt(i)) orelse continue;
-            const y = yOf(e, scale, top, h, pad);
-            if (prev_y) |p| c.ImDrawList_AddLine(dl, ui.v2(x, p), ui.v2(x, y), col, 1, 0);
-            if (i + 1 < d.frameCount()) c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(axis.toX(@floatFromInt(i + 1)) orelse x, y), col, 1, 0);
-            // Single frames, once there is room for them.
-            if (axis.window.span() * 8 < axis.width) c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 2, col, 0);
-            prev_y = y;
-        }
-        return;
-    }
-    // Top and bottom of the column before.
-    var prev: ?[2]f32 = null;
-    for (env.min, env.max, 0..) |lo, hi, k| {
-        if (lo > hi) {
-            prev = null;
-            continue;
-        }
-        const x = axis.x0 + @as(f32, @floatFromInt(k)) + 0.5;
-        const ya = yOf(hi, scale, top, h, pad);
-        const yb = yOf(lo, scale, top, h, pad);
-        // Up or down to where the column before ended, so that there are no gaps.
-        const from = if (prev) |p| @min(ya, p[1]) else ya;
-        const to = if (prev) |p| @max(yb, p[0]) else yb;
-        c.ImDrawList_AddLine(dl, ui.v2(x, from), ui.v2(x, to + 1), col, 1, 0);
-        prev = .{ ya, yb };
-    }
-}
-
 pub fn yOf(e: f64, scale: Scale, top: f32, h: f32, pad: f32) f32 {
     return top + pad + (1 - scale.height(e)) * (h - 2 * pad);
 }
@@ -930,9 +888,9 @@ fn strip(app: *App, d: *App.Document) void {
     const light = app.style.theme == .light;
     c.ImDrawList_AddRectFilled(dl, outer0, outer1, c.igGetColorU32_Col(c.ImGuiCol_FrameBg, 1), 3, 0);
     c.ImDrawList_PushClipRect(dl, outer0, outer1, true);
-    const env = &s.strip_env;
-    env.update(app.gpa, .{ .values = scanSteps(s, d.stream.energiesScanned(), n), .document = app.documents_opened, .n = n, .window = whole.window, .cols = @intFromFloat(@max(whole.width, 2)), .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = whole });
-    if (env.scale()) |scale| curve(dl, d, env, scale, whole, outer0.y, h, 3, lineColor(app));
+    if (asScale(s.energy_pyramid.range(s.energies.items, 0, s.energies.items.len))) |scale| {
+        lanes.curve(dl, false, s.energies.items, &s.energy_pyramid, each_frame, scale, whole, n, outer0.y, h, 3, lineColor(app));
+    }
     const cover = c.igGetColorU32_Col(c.ImGuiCol_WindowBg, 0.65);
     c.ImDrawList_AddRectFilled(dl, outer0, ui.v2(x_lo, outer1.y), cover, 0, 0);
     c.ImDrawList_AddRectFilled(dl, ui.v2(x_hi, outer0.y), outer1, cover, 0, 0);
@@ -959,7 +917,7 @@ fn strip(app: *App, d: *App.Document) void {
     c.igSameLine(0, -1);
     if (!isFitted(app)) {
         if (c.igButton("Fit scales##scale", ui.v2(fit_w, 0))) {
-            s.fitted = s.plot_env.scale();
+            s.fitted = s.scaleInView();
             for (app.data.lanes.items) |*l| l.fitted = lanes.scaleInView(app, l.*);
         }
         ui.tooltip("Fit every plot's scale to what is in view now. They stay so until you reset them.");

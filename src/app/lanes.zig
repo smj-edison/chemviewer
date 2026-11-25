@@ -7,7 +7,7 @@ const App = @import("App.zig");
 const plot = @import("plot.zig");
 const data_mod = @import("data.zig");
 const Lane = data_mod.Lane;
-const Scale = cv.envelope.Scale;
+const Scale = cv.scale.Scale;
 
 /// Told apart with any colour vision (after Okabe and Ito), on light and dark.
 fn color(app: *const App, i: usize) u32 {
@@ -67,7 +67,7 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
         const scale: Scale = lane.fitted orelse .{ .lo = whole.lo, .hi = whole.hi };
         plot.valueAxis(dl, scale, axis, top, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(axis.x0 - 4, top), ui.v2(axis.x0 + axis.width + 4, top + h), true);
-        curve(dl, lane, values, pyramid, al, scale, axis, n, top, h, color(app, i));
+        curve(dl, lane.points, values, pyramid, al, scale, axis, n, top, h, 4, color(app, i));
         c.ImDrawList_PopClipRect(dl);
         const label = ui.printZ(&buf, "{s}: {s}{s}{s}{s}{s}  {s}{s}{s}", .{
             name,                                  column,
@@ -139,7 +139,7 @@ fn outside(dl: *c.ImDrawList, al: cv.alignment.Alignment, rows: usize, n: usize,
 
 /// Steps, each value until the next row, or dots. With more rows than pixel columns,
 /// the lowest and highest per column.
-fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, col: u32) void {
+pub fn curve(dl: *c.ImDrawList, points: bool, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, pad: f32, col: u32) void {
     const rows = values.len;
     const in_view = axis.rows(al, rows);
     // The line that comes into view from the left, too.
@@ -162,13 +162,13 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
                 prev_y = null;
                 continue;
             };
-            const y = plot.yOf(v, scale, top, h, 4);
-            if (!lane.points) {
+            const y = plot.yOf(v, scale, top, h, pad);
+            if (!points) {
                 if (prev_y) |p| c.ImDrawList_AddLine(dl, ui.v2(x, p), ui.v2(x, y), col, 1, 0);
                 const until = @min(al.frameOf(row + 1), last);
                 c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(axis.toX(until) orelse x, y), col, 1, 0);
             }
-            if (lane.points or roomy) c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 2, col, 0);
+            if (points or roomy) c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 2, col, 0);
             prev_y = y;
         }
         return;
@@ -187,9 +187,9 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
             prev = null;
             continue;
         }
-        const ya = plot.yOf(r.hi, scale, top, h, 4);
-        const yb = plot.yOf(r.lo, scale, top, h, 4);
-        if (lane.points) {
+        const ya = plot.yOf(r.hi, scale, top, h, pad);
+        const yb = plot.yOf(r.lo, scale, top, h, pad);
+        if (points) {
             c.ImDrawList_AddCircleFilled(dl, ui.v2(x, ya), 1.5, col, 0);
             c.ImDrawList_AddCircleFilled(dl, ui.v2(x, yb), 1.5, col, 0);
             continue;
@@ -200,10 +200,10 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
         prev = .{ ya, yb };
     }
     // The last row's value holds to the trajectory's end.
-    if (lane.points or end < rows or !std.math.isFinite(values[rows - 1])) return;
+    if (points or end < rows or !std.math.isFinite(values[rows - 1])) return;
     const from = @max(axis.place(al.frameOf(rows - 1)) orelse return, axis.window.lo);
     const until = @min(axis.place(last) orelse return, axis.window.hi);
     if (until <= from) return;
-    const y = plot.yOf(values[rows - 1], scale, top, h, 4);
+    const y = plot.yOf(values[rows - 1], scale, top, h, pad);
     c.ImDrawList_AddLine(dl, ui.v2(axis.window.toX(from, axis.x0, axis.width), y), ui.v2(axis.window.toX(until, axis.x0, axis.width), y), col, 1, 0);
 }
