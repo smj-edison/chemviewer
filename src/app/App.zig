@@ -3959,6 +3959,31 @@ test "back from between two frames is to the first of them, and playing goes on 
     try expect(!t.app.playing);
 }
 
+test "plots from the top: the energy, if shown, then the lanes" {
+    var t: TestApp = try .init(5);
+    defer t.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "d", .data = "a b\n1 2\n3 4\n" });
+    var buf: [128]u8 = undefined;
+    const s = &t.app.data;
+    data_mod.attach(&t.app, try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/d", .{&tmp.sub_path}));
+    try expectEqual(&s.energy_slot, s.slot(0).?);
+    try expect(s.slot(1) == null);
+    try expect(try s.addLane(TestApp.gpa, "a") and try s.addLane(TestApp.gpa, "b"));
+    try expectEqual(&s.lanes.items[1].slot, s.slot(2).?);
+    s.show_energy = false;
+    try expectEqual(&s.lanes.items[0].slot, s.slot(0).?);
+    try expect(s.slot(2) == null);
+    // Heights go with their lane, and a new file starts afresh.
+    s.lanes.items[1].slot.resize(9);
+    try s.toggleLane(TestApp.gpa, s.sources.items[0], 0);
+    try expectEqual(9, s.slot(0).?.height);
+    s.energy_slot.collapsed = true;
+    try t.open(3);
+    try expect(s.show_energy and !s.energy_slot.collapsed);
+}
+
 test "a reaction path starts at its top, and offers its coordinate" {
     var t: TestApp = try .init(1);
     defer t.deinit();

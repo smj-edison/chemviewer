@@ -35,6 +35,8 @@ pub const State = struct {
     hovered: bool = false,
     /// Wheel movement over the UI since the last frame.
     wheel: cv.window.Wheel = .{},
+    /// What the user dragged the panel to.
+    panel: cv.layout.Panel = .{},
     plot_env: Envelope = .{},
     /// Of the whole trajectory.
     strip_env: Envelope = .{},
@@ -239,25 +241,36 @@ fn isFitted(app: *const App) bool {
 
 pub const hint: [:0]const u8 = "drag: scrub   right drag: finely   Ctrl+wheel: zoom   Shift+wheel or middle drag: pan   Z: show all";
 
-/// The energy and the lanes.
-fn plotCount(app: *const App) usize {
-    return @max(@intFromBool(app.data.show_energy) + app.data.lanes.items.len, 1);
-}
+/// How high the plots are, in pixels. The energy's is first.
+const Heights = struct {
+    view: f32,
+    all: f32,
+    stretched: f32,
 
-/// Of each of them.
-fn plotHeight() f32 {
-    return c.igGetFontSize() * 4.3;
-}
+    fn of(app: *App) Heights {
+        const fs = c.igGetFontSize();
+        var slots: [max_slots]cv.layout.Slot = undefined;
+        var n: usize = 0;
+        while (n < slots.len) : (n += 1) slots[n] = (app.data.slot(n) orelse break).*;
+        // Something to say that nothing is shown.
+        if (n == 0) return .{ .view = cv.layout.Slot.default_height * fs, .all = cv.layout.Slot.default_height * fs, .stretched = 1 };
+        const content = cv.layout.content(slots[0..n]);
+        const view = app.timeline.panel.view(content, c.igGetMainViewport().*.Size.y / fs);
+        const k = cv.layout.stretch(slots[0..n], view);
+        return .{ .view = @ceil(view * fs), .all = @max(content, if (k > 1) view else 0) * fs, .stretched = k };
+    }
 
-/// Of all of them together.
-fn plotsHeight(app: *const App) f32 {
-    return plotHeight() * @as(f32, @floatFromInt(plotCount(app)));
-}
+    fn slot(hs: Heights, s: cv.layout.Slot) f32 {
+        return cv.layout.drawn(s, hs.stretched) * c.igGetFontSize();
+    }
+};
 
-/// Of the part of them that is in view; the rest is scrolled to.
-fn viewHeight(app: *const App) f32 {
-    const most = @max(c.igGetMainViewport().*.Size.y * 0.5, plotHeight());
-    return @min(plotsHeight(app), most);
+/// More can't be told apart, nor scrolled through.
+const max_slots = 256;
+
+/// Of the plots that are in view.
+pub fn viewHeight(app: *App) f32 {
+    return Heights.of(app).view;
 }
 
 fn markSize() f32 {
@@ -269,13 +282,13 @@ fn axisHeight() f32 {
     return c.igGetFontSize() * 1.2 + 2.5 * markSize();
 }
 
-pub fn height(app: *const App) f32 {
-    return viewHeight(app) + axisHeight() + c.igGetStyle().*.ItemSpacing.y + c.igGetFrameHeight();
+pub fn height(app: *App) f32 {
+    return Heights.of(app).view + axisHeight() + c.igGetStyle().*.ItemSpacing.y + c.igGetFrameHeight();
 }
 
 /// How many values fit along a plot's axis.
-fn tickCount() usize {
-    return @intFromFloat(@max(plotHeight() / (c.igGetFontSize() * 1.4), 2));
+fn tickCount(h: f32) usize {
+    return @intFromFloat(@max(h / (c.igGetFontSize() * 1.4), 2));
 }
 
 fn ticksWidth(scale: Scale, most: usize) f32 {
@@ -292,17 +305,18 @@ fn ticksWidth(scale: Scale, most: usize) f32 {
 /// Room left of the plots for their values.
 fn gutter(app: *App) f32 {
     var widest: f32 = 0;
-    if (app.data.show_energy) if (app.timeline.scale()) |s| {
-        widest = ticksWidth(s, tickCount());
+    const hs: Heights = .of(app);
+    if (app.data.show_energy and !app.data.energy_slot.collapsed) if (app.timeline.scale()) |s| {
+        widest = ticksWidth(s, tickCount(hs.slot(app.data.energy_slot)));
     };
-    for (app.data.lanes.items) |l| if (lanes.scaleOf(l)) |s| {
-        widest = @max(widest, ticksWidth(s, tickCount()));
+    for (app.data.lanes.items) |l| if (!l.slot.collapsed) if (lanes.scaleOf(l)) |s| {
+        widest = @max(widest, ticksWidth(s, tickCount(hs.slot(l.slot))));
     };
     // In steps, so that it seldom moves.
     const fs = c.igGetFontSize();
     var buf: [64]u8 = undefined;
     widest = @max(widest, c.igCalcTextSize(axisName(app, &buf).ptr, null, false, -1).x);
-    return @ceil((widest + 0.8 * fs) / fs) * fs;
+    return @ceil((widest + 1.8 * fs) / fs) * fs;
 }
 
 /// How much of the energies to draw. Finding the places of a variable's frames takes a
@@ -433,7 +447,7 @@ fn valueTicks(dl: *c.ImDrawList, axis: Axis, y: f32, col: u32) void {
 /// Round values left of a plot, and faint lines across it.
 pub fn valueAxis(dl: *c.ImDrawList, scale: Scale, axis: Axis, top: f32, h: f32) void {
     const fs = c.igGetFontSize();
-    const t: Ticks = .of(scale, tickCount());
+    const t: Ticks = .of(scale, tickCount(h));
     const col = c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 1);
     const line = c.igGetColorU32_Col(c.ImGuiCol_Border, 0.7);
     for (0..t.count) |i| {
@@ -503,6 +517,63 @@ fn wheel(s: *State, axis: Axis, n: usize) void {
     s.window = s.window.wheeled(axis.window.fromX(c.igGetMousePos().x, axis.x0, axis.width), moved, n);
 }
 
+/// The buttons that collapse plots, and the edges between them, to drag.
+fn arrange(app: *App, dl: *c.ImDrawList, hs: Heights, at: c.ImVec2_c, width: f32) void {
+    const fs = c.igGetFontSize();
+    const grip = fs * 0.4;
+    var y = at.y;
+    var i: usize = 0;
+    while (i < max_slots) : (i += 1) {
+        const slot = app.data.slot(i) orelse break;
+        c.igPushID_Int(@intCast(i));
+        defer c.igPopID();
+        const h = hs.slot(slot.*);
+        c.igSetCursorScreenPos(ui.v2(at.x + 0.2 * fs, y + 0.2 * fs));
+        if (c.igInvisibleButton("##fold", ui.v2(fs, fs), 0)) slot.collapsed = !slot.collapsed;
+        const hot = c.igIsItemHovered(0);
+        ui.tooltip(if (slot.collapsed) "Open this plot" else "Collapse this plot");
+        const col = c.igGetColorU32_Col(if (hot) c.ImGuiCol_Text else c.ImGuiCol_TextDisabled, 1);
+        const m = ui.v2(at.x + 0.7 * fs, y + 0.7 * fs);
+        const r = 0.3 * fs;
+        if (slot.collapsed) {
+            c.ImDrawList_AddTriangleFilled(dl, ui.v2(m.x - 0.6 * r, m.y - r), ui.v2(m.x + r, m.y), ui.v2(m.x - 0.6 * r, m.y + r), col);
+        } else c.ImDrawList_AddTriangleFilled(dl, ui.v2(m.x - r, m.y - 0.6 * r), ui.v2(m.x + r, m.y - 0.6 * r), ui.v2(m.x, m.y + r), col);
+        y += h;
+        // The edge under it.
+        // Within it, so that the last one isn't scrolled to.
+        c.igSetCursorScreenPos(ui.v2(at.x, y - grip));
+        _ = c.igInvisibleButton("##edge", ui.v2(@max(width, 1), grip), 0);
+        if (c.igIsItemHovered(0) or c.igIsItemActive()) {
+            c.igSetMouseCursor(c.ImGuiMouseCursor_ResizeNS);
+            c.ImDrawList_AddLine(dl, ui.v2(at.x, y - 1), ui.v2(at.x + width, y - 1), c.igGetColorU32_Col(c.ImGuiCol_SeparatorHovered, 1), 2, 0);
+        }
+        if (c.igIsItemHovered(0) and c.igIsMouseDoubleClicked_Nil(c.ImGuiMouseButton_Left)) {
+            slot.* = .{};
+        } else if (c.igIsItemActive() and c.igIsMouseDragging(c.ImGuiMouseButton_Left, -1)) {
+            slot.resize((c.igGetMousePos().y - (y - h)) / fs / hs.stretched);
+        }
+    }
+}
+
+/// The edge above the timeline, to drag it higher. `bottom` is the window's; what isn't
+/// plots takes `rest`.
+pub fn panelEdge(app: *App, y: f32, x: f32, width: f32, bottom: f32, rest: f32) void {
+    const fs = c.igGetFontSize();
+    const grip = fs * 0.4;
+    c.igSetCursorScreenPos(ui.v2(x, y));
+    _ = c.igInvisibleButton("##panel edge", ui.v2(@max(width, 1), grip), 0);
+    const p = &app.timeline.panel;
+    if (c.igIsItemHovered(0) or c.igIsItemActive()) {
+        c.igSetMouseCursor(c.ImGuiMouseCursor_ResizeNS);
+        c.ImDrawList_AddLine(c.igGetWindowDrawList(), ui.v2(x, y + 1), ui.v2(x + width, y + 1), c.igGetColorU32_Col(c.ImGuiCol_SeparatorHovered, 1), 2, 0);
+    }
+    if (c.igIsItemHovered(0) and c.igIsMouseDoubleClicked_Nil(c.ImGuiMouseButton_Left)) {
+        p.height = null;
+    } else if (c.igIsItemActive() and c.igIsMouseDragging(c.ImGuiMouseButton_Left, -1)) {
+        p.resize((bottom - c.igGetMousePos().y - rest) / fs, c.igGetMainViewport().*.Size.y / fs);
+    }
+}
+
 fn plot(app: *App, d: *App.Document) void {
     const s = &app.timeline;
     const n = d.frameCount();
@@ -511,9 +582,10 @@ fn plot(app: *App, d: *App.Document) void {
     const fs = c.igGetFontSize();
     const outer0 = c.igGetCursorScreenPos();
     const outer_w = @max(c.igGetContentRegionAvail().x, 1);
-    const h = plotHeight();
-    const all_h = plotsHeight(app);
-    const view_h = viewHeight(app);
+    const hs: Heights = .of(app);
+    const all_h = hs.all;
+    const view_h = hs.view;
+    const h = hs.slot(app.data.energy_slot);
     const bar_w = if (all_h > view_h + 0.5) c.igGetStyle().*.ScrollbarSize else 0;
     // The frames keep off the edges, so that the first and last can be seen.
     const inset = fs * 0.4;
@@ -587,10 +659,18 @@ fn plot(app: *App, d: *App.Document) void {
     env.update(app.gpa, .{ .values = drawn, .document = app.documents_opened, .n = n, .window = s.window, .cols = cols, .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = axis });
     const unit = d.format.energyUnit();
     const head = playhead(app, d);
-    const lanes_top = if (app.data.show_energy) p0.y + h else p0.y;
-    for (0..app.data.lanes.items.len) |i| lanes.draw(app, dl, i, axis, lanes_top + h * @as(f32, @floatFromInt(i)), h, head);
+    var lane_top = if (app.data.show_energy) p0.y + h else p0.y;
+    for (app.data.lanes.items, 0..) |l, i| {
+        const lane_h = hs.slot(l.slot);
+        lanes.draw(app, dl, i, axis, lane_top, lane_h, head);
+        lane_top += lane_h;
+    }
+    arrange(app, dl, hs, ui.v2(outer0.x, p0.y), outer_w - bar_w);
     if (!app.data.show_energy) {
         if (app.data.lanes.items.len == 0) c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, "nothing shown (see Data)", null);
+    } else if (app.data.energy_slot.collapsed) {
+        ui.valueBox("##energy", p1.x - 4, p0.y + 2, d.stream.energy(d.current));
+        ui.plotLabel(dl, p0.x + 6, p0.y + 3, label_col, "E");
     } else if (s.scale()) |scale| {
         valueAxis(dl, scale, axis, p0.y, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(p0.x - inset, p0.y), ui.v2(p1.x + inset, p0.y + h), true);

@@ -16,6 +16,7 @@ pub const Lane = struct {
     points: bool,
     /// Scale the user fitted (null = that of the whole variable).
     fitted: ?Scale = null,
+    slot: cv.layout.Slot = .{},
 };
 
 pub const Column = struct {
@@ -34,6 +35,7 @@ pub const State = struct {
     /// From the top, under the energy.
     lanes: std.ArrayList(Lane) = .empty,
     show_energy: bool = true,
+    energy_slot: cv.layout.Slot = .{},
     /// What is the axis, or is to be once it is read (null = frames).
     axis: ?AxisChoice = null,
     show_panel: bool = false,
@@ -58,6 +60,7 @@ pub const State = struct {
         s.axis = null;
         s.clearOffered(gpa);
         s.show_energy = true;
+        s.energy_slot = .{};
     }
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
@@ -91,6 +94,13 @@ pub const State = struct {
             if (a.state == .reading) return true;
         }
         return false;
+    }
+
+    /// Of the plots that are shown, from the top; the energy's is first.
+    pub fn slot(s: *State, i: usize) ?*cv.layout.Slot {
+        if (s.show_energy and i == 0) return &s.energy_slot;
+        const k = i - @intFromBool(s.show_energy);
+        return if (k < s.lanes.items.len) &s.lanes.items[k].slot else null;
     }
 
     pub fn laneOf(s: *const State, source: *const Attached, column: usize) ?usize {
