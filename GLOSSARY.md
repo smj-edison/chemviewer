@@ -43,7 +43,7 @@ _Avoid_: Range, zoom (for the part)
 An attached data file, as read. Never changed.
 
 **Series**:
-One column of a source: a value per row.
+One column of a source: a value per row. The UI says series and points; columns and rows are the file's.
 
 **Alignment**:
 The rule that says where a source's rows are among the frames. Proposed, then confirmed by the user, or set by hand. The UI calls it the position.

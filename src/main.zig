@@ -223,7 +223,7 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     const args = parseArgs(argv) catch |e| {
         std.debug.print(
-            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane COLUMN]... [--axis COLUMN] [--screenshot OUT.png] [--size WxH]
+            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane SERIES]... [--axis SERIES] [--screenshot OUT.png] [--size WxH]
             \\                  [--ui-scale X] [--no-ui] [--light] [--dark] [--cel] [--flat] [--flat-pop] [--aero] [--glass] [--no-liquid]
             \\                  [--play] [--interpolate] [--fps N] [--atom-numbers]
             \\                  [--no-bg-pattern] [--backdrop none|cells|space] [--bg-blur K]
@@ -315,12 +315,12 @@ pub fn main(init: std.process.Init) !void {
     if (args.file) |f| app.openFile(f);
     for (args.data[0..args.data_len]) |path| data_mod.attach(&app, path);
     for (args.lanes[0..args.lanes_len]) |name| if (!try app.data.addLane(gpa, name)) {
-        std.log.err("no column {s} in the data", .{name});
+        std.log.err("no series {s} in the data", .{name});
         return error.NoSuchColumn;
     };
 
     if (args.axis) |name| if (!app.data.chooseAxis(name)) {
-        std.log.err("no column {s} in the data", .{name});
+        std.log.err("no series {s} in the data", .{name});
         return error.NoSuchColumn;
     };
 

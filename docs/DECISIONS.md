@@ -416,7 +416,7 @@ between two rows are spread evenly between their values, so that each has its ow
 (they were all at the row's for a day; the user found that worse). Only places are
 estimated, and the readout says so; plotted values are never interpolated, only atoms, to
 animate them. After a column's last row all are at its place, and before its first they
-have none. A time's unit must be known. The playhead may rest between frames, by
-Shift+drag or a number typed in: what is shown, read out and edited is the frame's, or the
+have none. A time's unit must be known. The playhead may rest between frames, at
+a number typed in: what is shown, read out and edited is the frame's, or the
 row's, before. Places run from 0 to the last frame's number, so
 zooming is the same for every axis (`data/axis.zig`).

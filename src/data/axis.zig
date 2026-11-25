@@ -21,11 +21,11 @@ pub const Refusal = union(enum) {
         return switch (r) {
             .reading => std.fmt.bufPrint(buf, "still being read", .{}),
             .no_unit => std.fmt.bufPrint(buf, "choose its time unit first", .{}),
-            .few => std.fmt.bufPrint(buf, "too few rows", .{}),
-            .not_a_number => |row| std.fmt.bufPrint(buf, "row {d} isn't a number", .{row + 1}),
-            .turns => |row| std.fmt.bufPrint(buf, "turns back at row {d}", .{row + 1}),
+            .few => std.fmt.bufPrint(buf, "too few points", .{}),
+            .not_a_number => |row| std.fmt.bufPrint(buf, "point {d} isn't a number", .{row + 1}),
+            .turns => |row| std.fmt.bufPrint(buf, "turns back at point {d}", .{row + 1}),
             .constant => std.fmt.bufPrint(buf, "the same all through the trajectory", .{}),
-            .outside => std.fmt.bufPrint(buf, "none of its rows are in the trajectory", .{}),
+            .outside => std.fmt.bufPrint(buf, "none of its points are in the trajectory", .{}),
         } catch "";
     }
 };
@@ -218,12 +218,6 @@ pub const Axis = struct {
         return @min(a.window.frameAt(px, a.x0, a.width), n - 1);
     }
 
-    /// The position among the frames at `px`.
-    pub fn positionAt(a: Axis, px: f32) f64 {
-        const p = a.window.fromX(px, a.x0, a.width);
-        return if (a.coord) |c| c.positionAt(p) else p;
-    }
-
     /// The frames in view, and those that lines going out of it lead to: [first, end).
     pub fn frames(a: Axis, n: usize) [2]usize {
         const c = a.coord orelse return a.window.frames(n);
@@ -366,7 +360,7 @@ test "columns that can't be an axis, with the first row that is wrong" {
     try expectEqual(.outside, Coordinate.refusal(&.{ 1, 2 }, .{ .rule = .user, .offset = 18.5, .frames_per_row = 1 }, 19).?);
     try expectEqual(null, Coordinate.refusal(&.{ 3, 2, 2 }, by_ten, 21));
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("turns back at row 4", (Refusal{ .turns = 3 }).write(&buf));
+    try testing.expectEqualStrings("turns back at point 4", (Refusal{ .turns = 3 }).write(&buf));
 }
 
 test "out of memory there is no coordinate" {
