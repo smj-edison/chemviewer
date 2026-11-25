@@ -29,6 +29,8 @@ pub const Frame = struct {
         geometry: u32,
         /// The coordinate is in sqrt(amu)*bohr; the file says so.
         mass_weighted: bool = false,
+        /// How far (Å) the whole structure was moved to line up with the other points.
+        moved: f32 = 0,
     };
 
     pub fn init(gpa: Allocator, n: usize) !Frame {

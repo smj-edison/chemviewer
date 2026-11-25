@@ -4,7 +4,11 @@ const Allocator = std.mem.Allocator;
 const text = @import("text.zig");
 const structure = @import("../core/structure.zig");
 const elements = @import("../core/elements.zig");
+const math = @import("../core/math.zig");
+const masses = @import("../core/masses.zig");
 const Frame = structure.Frame;
+const Vec3 = math.Vec3;
+const Vec3d = math.Vec3d;
 
 pub const Error = error{ InvalidGaussianInput, UnsupportedZMatrix, NoGeometry, OutOfMemory };
 
@@ -257,6 +261,7 @@ const Irc = struct {
             }
             for (old, keep) |*f, k| if (!k) f.deinit(gpa);
             frames.shrinkRetainingCapacity(irc.job_start + pts.len);
+            centreStart(frames.items[irc.job_start..]);
             if (dropsFirst(frames.items[irc.job_start..])) std.mem.reverse(Frame, frames.items[irc.job_start..]);
         }
         irc.points.clearRetainingCapacity();
@@ -264,6 +269,46 @@ const Irc = struct {
         irc.forward = false;
         irc.mass_weighted = false;
         irc.job_start = frames.items.len;
+    }
+
+    /// Gaussian prints point 0 where the input had it, and all others with their centre
+    /// of mass at the origin. Put it there too, if that is really how the others are.
+    fn centreStart(points: []Frame) void {
+        // As near as printed coordinates get.
+        const tolerance = 2e-3;
+        var others: usize = 0;
+        for (points) |f| {
+            if (f.path.?.number == 0) continue;
+            const at = centreOfMass(f) orelse return;
+            if (length(at) > tolerance) return;
+            others += 1;
+        }
+        // One could be there by chance.
+        if (others < 2) return;
+        for (points) |*f| {
+            if (f.path.?.number != 0) continue;
+            const at = centreOfMass(f.*) orelse return;
+            if (length(at) <= tolerance) continue;
+            for (f.positions) |*p| p.* -= @as(Vec3, @floatCast(at));
+            f.path.?.moved = @floatCast(length(at));
+        }
+    }
+
+    fn length(v: Vec3d) f64 {
+        return @sqrt(@reduce(.Add, v * v));
+    }
+
+    /// Null if a mass isn't known.
+    fn centreOfMass(f: Frame) ?Vec3d {
+        var sum: Vec3d = @splat(0);
+        var total: f64 = 0;
+        for (f.numbers, f.positions) |z, p| {
+            const m = masses.mainIsotope(z) orelse return null;
+            total += m;
+            sum += @as(Vec3d, @splat(m)) * @as(Vec3d, @floatCast(p));
+        }
+        if (total == 0) return null;
+        return sum / @as(Vec3d, @splat(total));
     }
 
     /// Whether the energy drops more towards the first frame than towards the last.
@@ -374,6 +419,38 @@ test "gaussian IRC: coordinates, and the larger drop last" {
             try std.testing.expectEqual(@abs(x), f.path.?.number);
             try std.testing.expectEqual(geometry, f.path.?.geometry);
             try std.testing.expectEqual(weighted, f.path.?.mass_weighted);
+        }
+    }
+}
+
+test "gaussian IRC: point 0 is put on its centre of mass, as the other points are" {
+    const gpa = std.testing.allocator;
+    const Point = struct { off: f32, bond: f32, number: u32, path: u32 };
+    const Case = struct { points: []const Point, moved: f32 };
+    for ([_]Case{
+        .{ .points = &.{ .{ .off = 0.06, .bond = 1, .number = 0, .path = 1 }, .{ .off = 0, .bond = 1.01, .number = 1, .path = 1 }, .{ .off = 0, .bond = 1.02, .number = 2, .path = 1 }, .{ .off = 0, .bond = 0.99, .number = 1, .path = 2 } }, .moved = 0.06 },
+        // Already there.
+        .{ .points = &.{ .{ .off = 0, .bond = 1, .number = 0, .path = 1 }, .{ .off = 0, .bond = 1.01, .number = 1, .path = 1 }, .{ .off = 0, .bond = 1.02, .number = 2, .path = 1 } }, .moved = 0 },
+        // The others aren't: other masses, or not how it is done.
+        .{ .points = &.{ .{ .off = 0.06, .bond = 1, .number = 0, .path = 1 }, .{ .off = 0.2, .bond = 1.01, .number = 1, .path = 1 }, .{ .off = 0, .bond = 1.02, .number = 2, .path = 1 } }, .moved = 0 },
+        // Too few to tell.
+        .{ .points = &.{ .{ .off = 0.06, .bond = 1, .number = 0, .path = 1 }, .{ .off = 0, .bond = 1.01, .number = 1, .path = 1 } }, .moved = 0 },
+    }) |case| {
+        var src: std.Io.Writer.Allocating = .init(gpa);
+        defer src.deinit();
+        for (case.points) |p| {
+            // Two fluorines about their centre.
+            try src.writer.print(" Input orientation:\n ---\n h\n h\n ---\n 1 9 0 {d} 0.0 0.0\n 2 9 0 {d} 0.0 0.0\n -----\n Point Number: {d} Path Number: {d}\n", .{ p.off - p.bond / 2, p.off + p.bond / 2, p.number, p.path });
+        }
+        const frames = try parseOutput(gpa, src.written());
+        defer {
+            for (frames) |*f| f.deinit(gpa);
+            gpa.free(frames);
+        }
+        for (frames) |f| {
+            const start = f.path.?.number == 0;
+            try std.testing.expectApproxEqAbs(if (start) case.moved else 0, f.path.?.moved, 1e-5);
+            if (start and case.moved > 0) try std.testing.expectApproxEqAbs(-0.5, f.positions[0][0], 1e-5);
         }
     }
 }

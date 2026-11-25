@@ -427,5 +427,8 @@ the starting point to the other, with the larger drop in energy to the right (th
 convention), and open at the highest point, which is marked and need not be point 0. The
 coordinate is the axis at once. Its unit is shown where the file says. Its values are the
 file's, with the signs of its summary (negative on the reverse path), so the axis may run
-from + to -. Only its points' own coordinates are used, so a
+from + to -. Gaussian prints point 0 as the
+input had it and the others on their centre of mass, so point 0 is moved there when read,
+which the inspector says (the user; an exception to D26, as only the log's origin
+changes). It is done only if all the others are there. Only its points' own coordinates are used, so a
 log whose frames don't all have one doesn't offer it.
