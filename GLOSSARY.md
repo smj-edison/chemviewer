@@ -55,7 +55,7 @@ The rule that says where a source's samples are among the frames. Proposed, then
 A source's times, if they go up in equal steps and their unit is known. Other sources can be lined up by it.
 
 **Lane**:
-One plot of the timeline below the energy, with a variable.
+One plot of the timeline below the energy, with a variable. It and the energy's plot can be resized and collapsed (`layout.Slot`).
 
 **Coordinate**:
 What the timeline's axis measures: the frame, a variable that only goes one way, or a reaction path's coordinate.

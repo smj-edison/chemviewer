@@ -1,6 +1,6 @@
 # 08: Arranging lanes
 
-**What to build:** Lanes with several series, resized, collapsed and reordered; the panel grows to about two thirds of the window and scrolls.
+**What to build:** Lanes with several series, resized, collapsed and reordered; the panel grows to about two thirds of the window and scrolls. *Changed by the user: one variable per plot (see Comments).*
 
 **Blocked by:** 03
 

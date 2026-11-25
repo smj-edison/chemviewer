@@ -159,11 +159,14 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | Ctrl + wheel on the timeline | zoom at the mouse |
 | Shift + wheel / middle drag on the timeline | pan |
 | Z | show every frame on the timeline |
+| Drag the top edge of a plot, or of the timeline | make it higher or lower; double-click to reset |
+| Triangle left of a plot | collapse / open it |
 | Space | play / pause |
 | ← → keys or , . | previous / next frame |
 | PgUp / PgDn | jump 5% |
 | Home / End | first / last frame |
-| F | fit to view |
+| F | fit to view, in the middle of what panels leave free |
+| F12 | frame rate and frame times |
 | Esc | cancel a fragment drag, else clear selection |
 | Ctrl+A | grow selection to whole molecules; again: select all |
 | Ctrl+C | copy selection (or whole frame) as XYZ |

@@ -723,6 +723,11 @@ pub fn blendTime(app: *const App) f32 {
     return if (app.nextReady()) app.interp_t else 0;
 }
 
+/// Fit once every panel has been drawn, so that it knows what they cover.
+pub fn requestFit(app: *App) void {
+    if (app.doc) |*d| d.needs_fit = true;
+}
+
 pub fn fitCamera(app: *App) void {
     const s = app.boundingSphere() orelse return;
     app.camera.fit(s.center, s.radius, app.room());
@@ -1032,7 +1037,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 c.SDLK_PAGEUP => app.keyFrame(d.current -| @max(1, n / 20), held),
                 c.SDLK_HOME => app.keyFrame(0, held),
                 c.SDLK_END => app.keyFrame(n - 1, held),
-                c.SDLK_F => app.fitCamera(),
+                c.SDLK_F => app.requestFit(),
                 c.SDLK_F12 => app.show_frame_times = !app.show_frame_times,
                 c.SDLK_Z => if ((ev.key.mod & c.SDL_KMOD_CTRL) == 0) {
                     plot_mod.showAll(app, n);
@@ -2062,7 +2067,7 @@ fn menuBar(app: *App) void {
         _ = c.igMenuItem_BoolPtr("Atom numbers", "N", &app.show_atom_numbers, true);
         _ = c.igMenuItem_BoolPtr("Element labels", null, &app.show_element_labels, true);
         ui.tooltip("Show element symbols on atoms whose colour could be mistaken for another element in the structure (the rarer of the two).");
-        if (c.igMenuItem_Bool("Fit to view", "F", false, app.doc != null)) app.fitCamera();
+        if (c.igMenuItem_Bool("Fit to view", "F", false, app.doc != null)) app.requestFit();
         _ = c.igMenuItem_BoolPtr("Frame times", "F12", &app.show_frame_times, true);
         ui.tooltip("Frames per second, and how long the parts of a frame take (medians of the last 60). The app draws only when something changes.");
         c.igSeparator();
@@ -2249,7 +2254,7 @@ fn displaySection(app: *App) void {
     }
     _ = c.igSliderFloat("Atom scale", &app.style.atom_scale, 0.2, 3.0, "%.2f", 0);
     _ = c.igSliderFloat("Bond radius", &app.style.bond_radius, 0.03, 0.3, "%.2f Å", 0);
-    if (c.igButton("Fit to view (F)", ui.v2(0, 0))) app.fitCamera();
+    if (c.igButton("Fit to view (F)", ui.v2(0, 0))) app.requestFit();
     c.igSameLine(0, -1);
     if (c.igButton("Reset to defaults##display", ui.v2(0, 0))) app.resetLooks(&.{
         "theme",              "shading",  "liquid",   "outline_px",      "atom_scale", "bond_radius",
@@ -2315,7 +2320,6 @@ fn helpWindow(app: *App) void {
     if (c.igBegin("Mouse & keys", &app.show_help, 0)) mouseAndKeys();
 }
 
-/// What to do when no file is open, in the middle of the view.
 /// At the top right, over the view.
 fn frameTimes(app: *App) void {
     const s = app.frame_times.summary(60);
@@ -2335,6 +2339,7 @@ fn frameTimes(app: *App) void {
     c.ImDrawList_AddText_Vec2(dl, at, c.igGetColorU32_Col(c.ImGuiCol_Text, 1), text.ptr, null);
 }
 
+/// What to do when no file is open, in the middle of the view.
 fn emptyView(app: *App, timeline_h: f32) void {
     const vp = c.igGetMainViewport();
     c.igSetNextWindowPos(ui.v2(vp.*.Pos.x + vp.*.Size.x / 2, vp.*.Pos.y + (vp.*.Size.y - timeline_h) / 2), c.ImGuiCond_Always, ui.v2(0.5, 0.5));

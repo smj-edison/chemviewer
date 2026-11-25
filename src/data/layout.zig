@@ -34,16 +34,22 @@ pub const Panel = struct {
     const default_share = 0.5;
     const most_share = 2.0 / 3.0;
 
-    /// How high it is, in a window that high, with plots that need `content`.
-    pub fn view(p: Panel, needed: f32, window: f32) f32 {
+    /// How high it is, in a window that high, with plots that need `needed`, and the
+    /// rest of the timeline (its axis and buttons) taking `rest`.
+    pub fn view(p: Panel, needed: f32, window: f32, rest: f32) f32 {
         const least = Slot.default_height;
         const h = p.height orelse return @min(needed, @max(window * default_share, least));
-        return std.math.clamp(h, @min(least, needed), @max(window * most_share, least));
+        return std.math.clamp(h, @min(least, needed), most(window, rest));
     }
 
-    pub fn resize(p: *Panel, height: f32, window: f32) void {
+    pub fn resize(p: *Panel, height: f32, window: f32, rest: f32) void {
         if (!std.math.isFinite(height)) return;
-        p.height = std.math.clamp(height, Slot.collapsed_height, @max(window * most_share, Slot.default_height));
+        p.height = std.math.clamp(height, Slot.collapsed_height, most(window, rest));
+    }
+
+    /// The whole timeline isn't higher than two thirds of the window.
+    fn most(window: f32, rest: f32) f32 {
+        return @max(window * most_share - rest, Slot.default_height);
     }
 };
 
@@ -61,21 +67,21 @@ pub const Drag = struct {
     grows: bool = false,
 
     /// The mouse is at `mouse` now. False if nothing is to be changed.
-    pub fn apply(d: *Drag, slots: []const *Slot, p: *Panel, mouse: f32, window: f32) bool {
+    pub fn apply(d: *Drag, slots: []const *Slot, p: *Panel, mouse: f32, window: f32, rest: f32) bool {
         const by = d.mouse - mouse;
         if (!d.moved and by == 0) return false;
         const i = d.slot orelse {
             d.moved = true;
-            p.resize(d.start + by, window);
+            p.resize(d.start + by, window, rest);
             return true;
         };
         if (i >= slots.len) return false;
         if (!d.moved) {
             d.moved = true;
             // What is drawn higher than it is now is so, and nothing else changes.
-            const needed = contentOf(slots);
-            const view = p.view(needed, window);
-            const k = stretchOf(slots, view);
+            const needed = content(slots);
+            const view = p.view(needed, window, rest);
+            const k = stretch(slots, view);
             for (slots) |s| if (!s.collapsed) {
                 s.height *= k;
             };
@@ -83,28 +89,13 @@ pub const Drag = struct {
             d.grows = needed <= view + 1e-3;
         }
         slots[i].resize(d.start + by);
-        if (d.grows and p.height != null) p.resize(contentOf(slots), window);
+        if (d.grows and p.height != null) p.resize(content(slots), window, rest);
         return true;
     }
 };
 
-fn contentOf(slots: []const *Slot) f32 {
-    var sum: f32 = 0;
-    for (slots) |s| sum += s.natural();
-    return sum;
-}
-
-fn stretchOf(slots: []const *Slot, view: f32) f32 {
-    var open: f32 = 0;
-    var closed: f32 = 0;
-    for (slots) |s| {
-        if (s.collapsed) closed += s.natural() else open += s.natural();
-    }
-    return if (open > 0) @max((view - closed) / open, 1) else 1;
-}
-
 /// What the plots need together.
-pub fn content(slots: []const Slot) f32 {
+pub fn content(slots: []const *Slot) f32 {
     var sum: f32 = 0;
     for (slots) |s| sum += s.natural();
     return sum;
@@ -112,7 +103,7 @@ pub fn content(slots: []const Slot) f32 {
 
 /// How much higher plots are drawn than they are, to fill a panel that is higher than
 /// they need. Collapsed ones aren't.
-pub fn stretch(slots: []const Slot, view: f32) f32 {
+pub fn stretch(slots: []const *Slot, view: f32) f32 {
     var open: f32 = 0;
     var closed: f32 = 0;
     for (slots) |s| {
@@ -129,9 +120,9 @@ const testing = std.testing;
 
 test "plots are as high as they were dragged, within reason, and dragging opens them" {
     var s: Slot = .{ .collapsed = true };
-    try testing.expectEqual(Slot.collapsed_height, content(&.{s}));
+    try testing.expectEqual(Slot.collapsed_height, content(&.{&s}));
     s.resize(10);
-    try testing.expectEqual(10, content(&.{s}));
+    try testing.expectEqual(10, content(&.{&s}));
     for ([_][2]f32{ .{ -5, Slot.least }, .{ 1e9, Slot.most } }) |x| {
         s.resize(x[0]);
         try testing.expectEqual(x[1], s.height);
@@ -142,27 +133,30 @@ test "plots are as high as they were dragged, within reason, and dragging opens 
     // It is as high as before when opened again.
     s.collapsed = true;
     s.collapsed = false;
-    try testing.expectEqual(10, content(&.{s}));
+    try testing.expectEqual(10, content(&.{&s}));
 }
 
 test "the panel has what the plots need up to half the window, or what it was dragged to up to two thirds" {
     var p: Panel = .{};
-    try testing.expectEqual(8.6, p.view(8.6, 60));
-    try testing.expectEqual(30, p.view(90, 60));
-    p.resize(38, 60);
-    try testing.expectEqual(38, p.view(90, 60));
-    p.resize(100, 60);
-    try testing.expectApproxEqAbs(40, p.view(90, 60), 1e-4);
+    try testing.expectEqual(8.6, p.view(8.6, 60, 0));
+    try testing.expectEqual(30, p.view(90, 60, 0));
+    p.resize(38, 60, 0);
+    try testing.expectEqual(38, p.view(90, 60, 0));
+    p.resize(100, 60, 0);
+    try testing.expectApproxEqAbs(40, p.view(90, 60, 0), 1e-4);
     // A smaller window later.
-    try testing.expectApproxEqAbs(20, p.view(90, 30), 1e-4);
+    try testing.expectApproxEqAbs(20, p.view(90, 30, 0), 1e-4);
     // Not smaller than a plot, but the collapsed ones may be.
-    p.resize(0, 60);
-    try testing.expectEqual(Slot.default_height, p.view(90, 60));
-    try testing.expectEqual(Slot.collapsed_height, p.view(Slot.collapsed_height, 60));
-    p.resize(std.math.inf(f32), 60);
-    try testing.expectEqual(Slot.default_height, p.view(90, 60));
+    p.resize(0, 60, 0);
+    try testing.expectEqual(Slot.default_height, p.view(90, 60, 0));
+    try testing.expectEqual(Slot.collapsed_height, p.view(Slot.collapsed_height, 60, 0));
+    p.resize(std.math.inf(f32), 60, 0);
+    try testing.expectEqual(Slot.default_height, p.view(90, 60, 0));
+    // The rest of the timeline counts towards two thirds.
+    p.resize(100, 60, 12);
+    try testing.expectApproxEqAbs(28, p.view(90, 60, 12), 1e-4);
     // Tiny windows.
-    try testing.expectEqual(Slot.default_height, (Panel{}).view(90, 1));
+    try testing.expectEqual(Slot.default_height, (Panel{}).view(90, 1, 0));
 }
 
 test "dragging an edge: what is below it stays, and a click changes nothing" {
@@ -173,19 +167,19 @@ test "dragging an edge: what is below it stays, and a click changes nothing" {
         var e: Slot = .{ .height = 6 };
         const slots = [_]*Slot{ &a, &b, &e };
         var p: Panel = .{ .height = set };
-        const before = p.view(contentOf(&slots), window);
-        const k = stretchOf(&slots, before);
+        const before = p.view(content(&slots), window, 0);
+        const k = stretch(&slots, before);
         const drawn_below = drawn(e, k);
         const drawn_first = drawn(a, k);
         var d: Drag = .{ .slot = 0, .mouse = 20, .start = 0 };
-        try testing.expect(!d.apply(&slots, &p, 20, window));
+        try testing.expect(!d.apply(&slots, &p, 20, window, 0));
         try testing.expectEqual(Slot.default_height, a.height);
         try testing.expectEqual(set, p.height);
         // Up and down, the edge goes with the mouse.
         for ([_]f32{ 19, 17.5, 18, 21, 20 }) |mouse| {
-            try testing.expect(d.apply(&slots, &p, mouse, window));
-            const view = p.view(contentOf(&slots), window);
-            const now = stretchOf(&slots, view);
+            try testing.expect(d.apply(&slots, &p, mouse, window, 0));
+            const view = p.view(content(&slots), window, 0);
+            const now = stretch(&slots, view);
             try testing.expectApproxEqAbs(drawn_first + 20 - mouse, drawn(a, now), 1e-3);
             try testing.expectApproxEqAbs(drawn_below, drawn(e, now), 1e-3);
             try testing.expectApproxEqAbs(before + 20 - mouse, view, 1e-3);
@@ -196,26 +190,30 @@ test "dragging an edge: what is below it stays, and a click changes nothing" {
     var b: Slot = .{ .height = 30 };
     var p: Panel = .{ .height = 20 };
     var d: Drag = .{ .slot = 1, .mouse = 0, .start = 0 };
-    try testing.expect(d.apply(&.{ &a, &b }, &p, -5, window));
+    try testing.expect(d.apply(&.{ &a, &b }, &p, -5, window, 0));
     try testing.expectEqual(35, b.height);
     try testing.expectEqual(20, p.height.?);
     // The panel's own, and a plot that is gone.
     d = .{ .slot = null, .mouse = 10, .start = 20 };
-    try testing.expect(d.apply(&.{ &a, &b }, &p, 7, window));
+    try testing.expect(d.apply(&.{ &a, &b }, &p, 7, window, 0));
     try testing.expectEqual(23, p.height.?);
     d = .{ .slot = 2, .mouse = 10, .start = 20 };
-    try testing.expect(!d.apply(&.{ &a, &b }, &p, 7, window));
+    try testing.expect(!d.apply(&.{ &a, &b }, &p, 7, window, 0));
 }
 
 test "plots fill a panel that is higher than they need" {
-    const slots = [_]Slot{ .{ .height = 4 }, .{ .collapsed = true }, .{ .height = 6 } };
+    var a: Slot = .{ .height = 4 };
+    var b: Slot = .{ .collapsed = true };
+    var e: Slot = .{ .height = 6 };
+    const slots = [_]*Slot{ &a, &b, &e };
     for ([_]f32{ 5, 11.5, 21.5, 40 }) |view| {
         const k = stretch(&slots, view);
         var sum: f32 = 0;
-        for (slots) |s| sum += drawn(s, k);
+        for (slots) |s| sum += drawn(s.*, k);
         try testing.expectApproxEqAbs(@max(view, 11.5), sum, 1e-4);
-        try testing.expectEqual(Slot.collapsed_height, drawn(slots[1], k));
+        try testing.expectEqual(Slot.collapsed_height, drawn(b, k));
     }
-    try testing.expectEqual(1, stretch(&.{.{ .collapsed = true }}, 50));
+    var closed: Slot = .{ .collapsed = true };
+    try testing.expectEqual(1, stretch(&.{&closed}, 50));
     try testing.expectEqual(1, stretch(&.{}, 50));
 }

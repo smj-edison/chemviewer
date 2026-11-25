@@ -12,54 +12,68 @@ pub const Part = enum {
     draw,
 };
 
+pub const parts_len = std.enums.values(Part).len;
+
+pub const Summary = struct {
+    /// Of the frames there are, which may be fewer than asked.
+    frames: usize,
+    fps: f32,
+    /// The median and slowest, in milliseconds.
+    median: [parts_len]f32,
+    slowest_interval: f32,
+};
+
+/// Of any number of frames; `buf` is as long as they are. The app only draws when
+/// something happens, so a long pause between frames isn't lag, and isn't counted.
+pub fn summarize(intervals: []const u32, parts: []const [parts_len]u32, buf: []u32) Summary {
+    const n = intervals.len;
+    var s: Summary = .{ .frames = n, .fps = 0, .median = @splat(0), .slowest_interval = 0 };
+    if (n == 0) return s;
+    for (0..parts_len) |p| {
+        for (parts, buf[0..n]) |x, *b| b.* = x[p];
+        std.mem.sort(u32, buf[0..n], {}, std.sort.asc(u32));
+        s.median[p] = @as(f32, @floatFromInt(buf[n / 2])) / 1000;
+    }
+    var total: u64 = 0;
+    var counted: usize = 0;
+    for (intervals) |us| {
+        // Idle, not slow.
+        if (us > 250_000 or us == 0) continue;
+        total += us;
+        counted += 1;
+        s.slowest_interval = @max(s.slowest_interval, @as(f32, @floatFromInt(us)) / 1000);
+    }
+    if (counted > 0 and total > 0) s.fps = @as(f32, @floatFromInt(counted)) * 1e6 / @as(f32, @floatFromInt(total));
+    return s;
+}
+
 pub const FrameTimes = struct {
     const size = 120;
 
     /// Microseconds, per frame and part; and between the starts of frames.
-    parts: [size][std.enums.values(Part).len]u32 = std.mem.zeroes([size][std.enums.values(Part).len]u32),
+    parts: [size][parts_len]u32 = std.mem.zeroes([size][parts_len]u32),
     intervals: [size]u32 = @splat(0),
     count: usize = 0,
 
-    pub fn add(t: *FrameTimes, interval_us: u32, parts: [std.enums.values(Part).len]u32) void {
+    pub fn add(t: *FrameTimes, interval_us: u32, parts: [parts_len]u32) void {
         const i = t.count % size;
         t.parts[i] = parts;
         t.intervals[i] = interval_us;
         t.count += 1;
     }
 
-    pub const Summary = struct {
-        /// Of the frames there are, which may be fewer than asked.
-        frames: usize,
-        fps: f32,
-        /// The median and slowest, in milliseconds.
-        median: [std.enums.values(Part).len]f32,
-        slowest_interval: f32,
-    };
-
-    /// Of the last `last` frames. The app only draws when something happens, so a
-    /// long pause between frames isn't lag; those count as the screen's rate.
+    /// Of the last `last` frames.
     pub fn summary(t: *const FrameTimes, last: usize) Summary {
         const n = @min(@min(last, size), t.count);
-        var s: Summary = .{ .frames = n, .fps = 0, .median = @splat(0), .slowest_interval = 0 };
-        if (n == 0) return s;
-        var buf: [size]u32 = undefined;
-        for (std.enums.values(Part), 0..) |_, p| {
-            for (0..n) |k| buf[k] = t.parts[(t.count - 1 - k) % size][p];
-            std.mem.sort(u32, buf[0..n], {}, std.sort.asc(u32));
-            s.median[p] = @as(f32, @floatFromInt(buf[n / 2])) / 1000;
-        }
-        var total: u64 = 0;
-        var counted: usize = 0;
+        var intervals: [size]u32 = undefined;
+        var parts: [size][parts_len]u32 = undefined;
         for (0..n) |k| {
-            const us = t.intervals[(t.count - 1 - k) % size];
-            // Idle, not slow.
-            if (us > 250_000) continue;
-            total += us;
-            counted += 1;
-            s.slowest_interval = @max(s.slowest_interval, @as(f32, @floatFromInt(us)) / 1000);
+            const i = (t.count - 1 - k) % size;
+            intervals[k] = t.intervals[i];
+            parts[k] = t.parts[i];
         }
-        if (counted > 0 and total > 0) s.fps = @as(f32, @floatFromInt(counted)) * 1e6 / @as(f32, @floatFromInt(total));
-        return s;
+        var buf: [size]u32 = undefined;
+        return summarize(intervals[0..n], parts[0..n], &buf);
     }
 };
 

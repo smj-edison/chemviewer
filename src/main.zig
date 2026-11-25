@@ -371,7 +371,8 @@ pub fn main(init: std.process.Init) !void {
     var replay_from: ?Io.Timestamp = null;
     var replay_done: ?Io.Timestamp = null;
     var reported = false;
-    var replayed: cv.frame_times.FrameTimes = .{};
+    var replayed: Frames = .{};
+    defer replayed.deinit(gpa);
     var last_start: ?Io.Timestamp = null;
     while (!app.quit_requested) {
         var ev: c.SDL_Event = undefined;
@@ -390,12 +391,17 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         if (replay_done) |t| if (!reported and t.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds > std.time.ns_per_s) {
-            reportReplay(replay.?, &replayed);
+            reportReplay(gpa, replay.?, &replayed);
             reported = true;
             if (args.screenshot == null) break;
         };
-        const idle = player == null and !app.playing and app.saving == null and !app.data.reading() and app.isSettled() and startup.phase == .done;
-        const wait_ms: i32 = if (app.messages.fading(app.seconds())) 16 else 100;
+        const idle = !app.playing and app.saving == null and !app.data.reading() and app.isSettled() and startup.phase == .done;
+        var wait_ms: i32 = if (app.messages.fading(app.seconds())) 16 else 100;
+        // Not past the next event of a replay, as the user's wasn't.
+        if (player) |*p| if (replay_from) |from| {
+            const until = p.untilNext(@intCast(@max(@divTrunc(from.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds, 1000), 0)));
+            wait_ms = @intCast(@min(@as(u64, @intCast(wait_ms)), (until orelse 0) / 1000));
+        };
         if (idle and c.SDL_WaitEventTimeout(&ev, wait_ms)) {
             recorder.event(io, &ev);
             handleEvent(&app, &ev);
@@ -452,7 +458,7 @@ pub fn main(init: std.process.Init) !void {
         if (!args.no_ui) c.cvImGuiVulkanRender(@ptrCast(frame.cmd.handle));
         gpu.endUiPass(frame);
 
-        startup.replaying = player != null and !reported;
+        startup.replaying = replay_from != null and !reported;
         var action = try startup.step(&app, io, w, h);
         // A screenshot of how the replay ends.
         if (action == .screenshot and player != null and !reported) action = .none;
@@ -461,7 +467,7 @@ pub fn main(init: std.process.Init) !void {
         const parts = [_]u32{ micros(t_start, t_ui), micros(t_ui, t_scene), micros(t_scene, t_wait), micros(t_wait, t_end) };
         const interval = if (last_start) |l| micros(l, t_start) else 0;
         app.frame_times.add(interval, parts);
-        if (replay_from != null and replay_done == null) replayed.add(interval, parts);
+        if (replay_from != null and replay_done == null) replayed.add(gpa, interval, parts);
         recorder.frame(io, interval, parts);
         switch (action) {
             .none => {},
@@ -551,6 +557,8 @@ fn pushRecorded(window: *c.SDL_Window, e: cv.recording.Event) void {
             ev.wheel = .{ .type = ev.type, .windowID = id, .x = m.x, .y = m.y, .mouse_x = m.mouse_x, .mouse_y = m.mouse_y, .direction = c.SDL_MOUSEWHEEL_NORMAL };
         },
         .key => |k| {
+            // The app asks SDL which are held, as for the user's keys.
+            c.SDL_SetModState(k.mod);
             ev.type = if (k.down) c.SDL_EVENT_KEY_DOWN else c.SDL_EVENT_KEY_UP;
             ev.key = .{ .type = ev.type, .windowID = id, .key = k.key, .scancode = k.scancode, .mod = k.mod, .down = k.down, .repeat = k.repeat };
         },
@@ -573,18 +581,41 @@ fn pushRecorded(window: *c.SDL_Window, e: cv.recording.Event) void {
     _ = c.SDL_PushEvent(&ev);
 }
 
+/// The frames of a replay, all of them.
+const Frames = struct {
+    intervals: std.ArrayList(u32) = .empty,
+    parts: std.ArrayList([cv.frame_times.parts_len]u32) = .empty,
+
+    fn add(f: *Frames, gpa: std.mem.Allocator, interval: u32, parts: [cv.frame_times.parts_len]u32) void {
+        f.intervals.append(gpa, interval) catch return;
+        f.parts.append(gpa, parts) catch {
+            _ = f.intervals.pop();
+        };
+    }
+
+    fn deinit(f: *Frames, gpa: std.mem.Allocator) void {
+        f.intervals.deinit(gpa);
+        f.parts.deinit(gpa);
+    }
+
+    fn summary(f: *const Frames, gpa: std.mem.Allocator) ?cv.frame_times.Summary {
+        const buf = gpa.alloc(u32, f.intervals.items.len) catch return null;
+        defer gpa.free(buf);
+        return cv.frame_times.summarize(f.intervals.items, f.parts.items, buf);
+    }
+};
+
 /// How long frames took when recorded, and now.
-fn reportReplay(r: cv.recording.Recording, now: *const cv.frame_times.FrameTimes) void {
-    var then: cv.frame_times.FrameTimes = .{};
-    var recorded: usize = 0;
+fn reportReplay(gpa: std.mem.Allocator, r: cv.recording.Recording, now: *const Frames) void {
+    var then: Frames = .{};
+    defer then.deinit(gpa);
     for (r.events) |e| if (e.event == .frame) {
         const f = e.event.frame;
-        then.add(f.interval, .{ f.ui, f.scene, f.wait, f.draw });
-        recorded += 1;
+        then.add(gpa, f.interval, .{ f.ui, f.scene, f.wait, f.draw });
     };
-    for ([_]struct { []const u8, *const cv.frame_times.FrameTimes, usize }{ .{ "recorded", &then, recorded }, .{ "replayed", now, now.count } }) |x| {
-        const s = x[1].summary(1000);
-        std.debug.print("{s}: {d} frames, last {d}: {d:.0} fps, slowest {d:.1} ms; medians ui {d:.2} scene {d:.2} wait {d:.2} draw {d:.2} ms\n", .{ x[0], x[2], s.frames, s.fps, s.slowest_interval, s.median[0], s.median[1], s.median[2], s.median[3] });
+    for ([_]struct { []const u8, *const Frames }{ .{ "recorded", &then }, .{ "replayed", now } }) |x| {
+        const s = x[1].summary(gpa) orelse continue;
+        std.debug.print("{s}: {d} frames, {d:.0} fps, slowest {d:.1} ms; medians ui {d:.2} scene {d:.2} wait {d:.2} draw {d:.2} ms\n", .{ x[0], s.frames, s.fps, s.slowest_interval, s.median[0], s.median[1], s.median[2], s.median[3] });
     }
 }
 

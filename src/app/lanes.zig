@@ -62,8 +62,13 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
     if (lane.slot.collapsed) {
         const label = ui.printZ(&buf, "{s}: {s}  {s}", .{ name, column, if (al.confirmed) "" else al.standing() }) catch "";
         ui.plotLabel(dl, axis.x0 + 6, top + 3, label_col, label);
-    } else outside(dl, al, t.rows, n, axis, top, h);
-    if (lane.slot.collapsed) {} else if (whole.known()) {
+    } else draw: {
+        outside(dl, al, t.rows, n, axis, top, h);
+        if (!whole.known()) {
+            const label = ui.printZ(&buf, "{s}: {s}  {s}  ", .{ name, column, if (a.state == .reading) "reading..." else "no values" }) catch "";
+            laneLabel(a, axis, top, label, doubt, label_col, n, al.confirmed);
+            break :draw;
+        }
         const scale: Scale = lane.fitted orelse .{ .lo = whole.lo, .hi = whole.hi };
         plot.valueAxis(dl, scale, axis, top, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(axis.x0 - 4, top), ui.v2(axis.x0 + axis.width + 4, top + h), true);
@@ -76,9 +81,6 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
             if (al.confirmed) "" else "position ", if (al.confirmed) "" else al.standing(),
             if (al.confirmed) "" else ": ",
         }) catch "";
-        laneLabel(a, axis, top, label, doubt, label_col, n, al.confirmed);
-    } else {
-        const label = ui.printZ(&buf, "{s}: {s}  {s}  ", .{ name, column, if (a.state == .reading) "reading..." else "no values" }) catch "";
         laneLabel(a, axis, top, label, doubt, label_col, n, al.confirmed);
     }
 

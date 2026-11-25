@@ -36,6 +36,9 @@ pub const State = struct {
     wheel: cv.window.Wheel = .{},
     /// The edge being dragged, and the gutter meanwhile.
     drag: ?cv.layout.Drag = null,
+    /// What it began with.
+    drag_document: u64 = 0,
+    drag_slots: usize = 0,
     gutter: f32 = 0,
     /// What the user dragged the panel to.
     panel: cv.layout.Panel = .{},
@@ -272,14 +275,13 @@ const Heights = struct {
 
     fn of(app: *App) Heights {
         const fs = c.igGetFontSize();
-        var slots: [max_slots]cv.layout.Slot = undefined;
-        var n: usize = 0;
-        while (n < slots.len) : (n += 1) slots[n] = (app.data.slot(n) orelse break).*;
+        var buf: [max_slots]*cv.layout.Slot = undefined;
+        const slots = slotsOf(app, &buf);
         // Something to say that nothing is shown.
-        if (n == 0) return .{ .view = cv.layout.Slot.default_height * fs, .all = cv.layout.Slot.default_height * fs, .stretched = 1 };
-        const content = cv.layout.content(slots[0..n]);
-        const view = app.timeline.panel.view(content, c.igGetMainViewport().*.Size.y / fs);
-        const k = cv.layout.stretch(slots[0..n], view);
+        if (slots.len == 0) return .{ .view = cv.layout.Slot.default_height * fs, .all = cv.layout.Slot.default_height * fs, .stretched = 1 };
+        const content = cv.layout.content(slots);
+        const view = app.timeline.panel.view(content, windowHeight(), rest());
+        const k = cv.layout.stretch(slots, view);
         return .{ .view = @ceil(view * fs), .all = @max(content, if (k > 1) view else 0) * fs, .stretched = k };
     }
 
@@ -290,6 +292,27 @@ const Heights = struct {
 
 /// More can't be told apart, nor scrolled through.
 const max_slots = 256;
+
+/// The plots shown, from the top.
+fn slotsOf(app: *App, buf: *[max_slots]*cv.layout.Slot) []const *cv.layout.Slot {
+    var n: usize = 0;
+    while (n < buf.len) : (n += 1) buf[n] = app.data.slot(n) orelse break;
+    return buf[0..n];
+}
+
+/// In font sizes.
+fn windowHeight() f32 {
+    return c.igGetMainViewport().*.Size.y / c.igGetFontSize();
+}
+
+/// What the timeline has besides its plots, in font sizes: the bar, the buttons, the
+/// axis and the strip (see `timeline.height`).
+fn rest() f32 {
+    const style = c.igGetStyle();
+    const px = 2 * c.igGetFrameHeightWithSpacing() + style.*.WindowPadding.y * 2 + style.*.ItemSpacing.y +
+        axisHeight() + style.*.ItemSpacing.y + c.igGetFrameHeight();
+    return px / c.igGetFontSize();
+}
 
 fn mouseY() f32 {
     return c.igGetMousePos().y;
@@ -529,9 +552,8 @@ fn arrange(app: *App, dl: *c.ImDrawList, hs: Heights, at: c.ImVec2_c, width: f32
     const fs = c.igGetFontSize();
     const grip = fs * 0.4;
     var y = at.y;
-    var i: usize = 0;
-    while (i < max_slots) : (i += 1) {
-        const slot = app.data.slot(i) orelse break;
+    var buf: [max_slots]*cv.layout.Slot = undefined;
+    for (slotsOf(app, &buf), 0..) |slot, i| {
         c.igPushID_Int(@intCast(i));
         defer c.igPopID();
         const h = hs.slot(slot.*);
@@ -559,7 +581,12 @@ fn dragEdge(app: *App, slot: ?usize, start: f32, x: f32, y: f32, width: f32) voi
     if (!c.igIsItemHovered(0) and !c.igIsItemActive()) return;
     c.igSetMouseCursor(c.ImGuiMouseCursor_ResizeNS);
     c.ImDrawList_AddLine(c.igGetWindowDrawList(), ui.v2(x, y + 1), ui.v2(x + width, y + 1), c.igGetColorU32_Col(c.ImGuiCol_SeparatorHovered, 1), 2, 0);
-    if (c.igIsItemActivated()) app.timeline.drag = .{ .slot = slot, .mouse = c.igGetMousePos().y / c.igGetFontSize(), .start = start };
+    if (c.igIsItemActivated()) {
+        var buf: [max_slots]*cv.layout.Slot = undefined;
+        app.timeline.drag = .{ .slot = slot, .mouse = c.igGetMousePos().y / c.igGetFontSize(), .start = start };
+        app.timeline.drag_document = app.documents_opened;
+        app.timeline.drag_slots = slotsOf(app, &buf).len;
+    }
 }
 
 /// The edge above the timeline, to drag it higher.
@@ -574,15 +601,14 @@ pub fn panelEdge(app: *App, y: f32, x: f32, width: f32) void {
 pub fn applyDrag(app: *App) void {
     const s = &app.timeline;
     const d = &(s.drag orelse return);
-    if (!c.igIsMouseDown_Nil(c.ImGuiMouseButton_Left)) {
+    var buf: [max_slots]*cv.layout.Slot = undefined;
+    const slots = slotsOf(app, &buf);
+    // Let go, or what it was dragging isn't there any more.
+    if (!c.igIsMouseDown_Nil(c.ImGuiMouseButton_Left) or s.drag_document != app.documents_opened or s.drag_slots != slots.len) {
         s.drag = null;
         return;
     }
-    const fs = c.igGetFontSize();
-    var slots: [max_slots]*cv.layout.Slot = undefined;
-    var n: usize = 0;
-    while (n < slots.len) : (n += 1) slots[n] = app.data.slot(n) orelse break;
-    _ = d.apply(slots[0..n], &s.panel, c.igGetMousePos().y / fs, c.igGetMainViewport().*.Size.y / fs);
+    _ = d.apply(slots, &s.panel, c.igGetMousePos().y / c.igGetFontSize(), windowHeight(), rest());
 }
 
 fn plot(app: *App, d: *App.Document) void {
@@ -620,7 +646,8 @@ fn plot(app: *App, d: *App.Document) void {
     if (s.drag) |drag| if (drag.moved and drag.slot != null and all_h > view_h) {
         // Scrolled so that the edge is at the mouse.
         var edge_y: f32 = 0;
-        for (0..drag.slot.?) |i| edge_y += hs.slot((app.data.slot(i) orelse break).*);
+        var buf: [max_slots]*cv.layout.Slot = undefined;
+        for (slotsOf(app, &buf)[0..@min(drag.slot.?, app.timeline.drag_slots)]) |slot| edge_y += hs.slot(slot.*);
         c.igSetNextWindowScroll(ui.v2(-1, std.math.clamp(edge_y - (mouseY() - outer0.y), 0, all_h - view_h)));
     };
     _ = c.igBeginChild_Str("##plots", ui.v2(outer_w, view_h), 0, 0);
@@ -683,7 +710,8 @@ fn plot(app: *App, d: *App.Document) void {
         if (app.data.lanes.items.len == 0) c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, "nothing shown (see Data)", null);
     } else if (app.data.energy_slot.collapsed) {
         ui.valueBox("##energy", p1.x - 4, p0.y + 2, d.stream.energy(d.current));
-        ui.plotLabel(dl, p0.x + 6, p0.y + 3, label_col, "E");
+        var buf: [64]u8 = undefined;
+        ui.plotLabel(dl, p0.x + 6, p0.y + 3, label_col, energyLabel(app, d, &buf));
     } else if (s.scale()) |scale| {
         valueAxis(dl, scale, axis, p0.y, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(p0.x - inset, p0.y), ui.v2(p1.x + inset, p0.y + h), true);
@@ -695,13 +723,11 @@ fn plot(app: *App, d: *App.Document) void {
             c.ImDrawList_AddTriangleFilled(dl, ui.v2(x, y), ui.v2(x + 0.8 * m, y + 1.6 * m), ui.v2(x - 0.8 * m, y + 1.6 * m), c.igGetColorU32_Col(c.ImGuiCol_Text, 1));
         };
         c.ImDrawList_PopClipRect(dl);
+        // Frames loaded ahead of the scan have energies the curve hasn't got yet.
+        if (s.energies.items.len < n) aheadOfScan(dl, d, s.energies.items.len, scale, axis, p0.y, h, accent);
         var buf: [64]u8 = undefined;
-        const of = if (s.fitted != null) "  fitted" else "";
-        // The energy at the playhead is the file's; an edited frame has none.
-        const stale = if (app.session.isEdited(d.current)) "  stale: this frame is edited" else "";
-        const label = (if (unit) |u| ui.printZ(&buf, "E ({s}){s}{s}", .{ u, of, stale }) else ui.printZ(&buf, "E{s}{s}", .{ of, stale })) catch "";
         ui.valueBox("##energy", p1.x - 4, p0.y + 2, d.stream.energy(d.current));
-        ui.plotLabel(dl, p0.x + 6, p0.y + 3, label_col, label);
+        ui.plotLabel(dl, p0.x + 6, p0.y + 3, label_col, energyLabel(app, d, &buf));
     } else {
         const msg: [:0]const u8 = if (scanned < n) "scanning energies..." else "no energies in this file";
         c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, msg.ptr, null);
@@ -778,6 +804,27 @@ fn plot(app: *App, d: *App.Document) void {
             for (marks) |m| if (m.index == i) ui.text("{s}", .{if (m.unsaved) "edited, not saved" else "edited, saved"});
             c.igEndTooltip();
         }
+    }
+}
+
+/// The energy's unit, whether it is fitted, and whether the playhead's is stale.
+fn energyLabel(app: *const App, d: *const App.Document, buf: []u8) [:0]const u8 {
+    const of = if (app.timeline.fitted != null) "  fitted" else "";
+    // The energy at the playhead is the file's; an edited frame has none.
+    const stale = if (app.session.isEdited(d.current)) "  stale: this frame is edited" else "";
+    const unit = d.format.energyUnit();
+    return (if (unit) |u| ui.printZ(buf, "E ({s}){s}{s}", .{ u, of, stale }) else ui.printZ(buf, "E{s}{s}", .{ of, stale })) catch "E";
+}
+
+/// Dots for the energies of frames in view past `scanned`, if there are few enough.
+fn aheadOfScan(dl: *c.ImDrawList, d: *const App.Document, scanned: usize, scale: Scale, axis: Axis, top: f32, h: f32, col: u32) void {
+    const range = axis.frames(d.frameCount());
+    const first = @max(range[0], scanned);
+    if (range[1] <= first or range[1] - first > @as(usize, @intFromFloat(axis.width))) return;
+    for (first..range[1]) |i| {
+        const e = d.stream.energy(i) orelse continue;
+        const x = axis.xOf(i) orelse continue;
+        c.ImDrawList_AddCircleFilled(dl, ui.v2(x, yOf(e, scale, top, h, 4)), 2, col, 0);
     }
 }
 

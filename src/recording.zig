@@ -131,6 +131,12 @@ pub const Player = struct {
         return p.events[from..p.next];
     }
 
+    /// Microseconds from `t` to the next event, or null if there is none.
+    pub fn untilNext(p: *const Player, t: u64) ?u64 {
+        if (p.next == p.events.len) return null;
+        return p.events[p.next].t -| t;
+    }
+
     pub fn done(p: *const Player) bool {
         return p.next == p.events.len;
     }
@@ -193,4 +199,20 @@ test "events are handed out as their time comes" {
     try testing.expect(!p.done());
     try testing.expectEqual(1, p.due(1000).len);
     try testing.expect(p.done());
+    try testing.expectEqual(null, p.untilNext(0));
+    var q: Player = .{ .events = &events };
+    try testing.expectEqual(0, q.untilNext(5));
+    _ = q.due(5);
+    try testing.expectEqual(5, q.untilNext(5));
+    try testing.expectEqual(0, q.untilNext(70));
+}
+
+test "running out of memory while reading one leaks nothing" {
+    const run = struct {
+        fn run(gpa: Allocator) !void {
+            var r = parse(gpa, magic ++ "\n5 text 6869\n6 motion 1 2\n") catch |e| return if (e == error.OutOfMemory) e else error.TestUnexpectedResult;
+            r.deinit();
+        }
+    }.run;
+    try testing.checkAllAllocationFailures(testing.allocator, run, .{});
 }
