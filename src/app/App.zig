@@ -3777,7 +3777,7 @@ test "attaching that fails says why and leaves everything as it was" {
     }
     data_mod.update(&t.app);
     try expectEqual(.failure, t.app.messages.last.?.kind);
-    try std.testing.expectEqualStrings("half: its series change halfway (1 points read)", t.app.messages.last.?.text());
+    try std.testing.expectEqualStrings("half: its variables change halfway (1 sample read)", t.app.messages.last.?.text());
     t.app.messages = .{};
     data_mod.update(&t.app);
     try expect(t.app.messages.last == null);
@@ -3934,8 +3934,8 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     try expectEqual(Window.all(41), s.window);
     // 10 frames per row: frame 25 is at row 2.
     var text: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("4.5, estimated between the points at frames 21 and 31", plot_mod.coordText(&t.app, &s.coord.?, 25, &text));
-    try std.testing.expectEqualStrings("4, of the point at frame 21", plot_mod.coordText(&t.app, &s.coord.?, 20, &text));
+    try std.testing.expectEqualStrings("4.5, estimated between the samples at frames 21 and 31", plot_mod.coordText(&t.app, &s.coord.?, 25, &text));
+    try std.testing.expectEqualStrings("4, of the sample at frame 21", plot_mod.coordText(&t.app, &s.coord.?, 20, &text));
     const changes = s.coord_changes;
     s.updateCoord(&t.app, d);
     try expectEqual(changes, s.coord_changes);
@@ -3954,7 +3954,7 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     try expect(data.chooseAxis("up_down"));
     s.updateCoord(&t.app, d);
     try expect(s.coord == null and data.axis == null);
-    try std.testing.expectEqualStrings("up_down can't be the axis: turns back at point 3", t.app.messages.last.?.text());
+    try std.testing.expectEqualStrings("up_down can't be the axis: turns back at sample 3", t.app.messages.last.?.text());
     // Out of memory.
     try expect(data.chooseAxis("s"));
     var failing: std.testing.FailingAllocator = .init(TestApp.gpa, .{ .fail_index = 0 });

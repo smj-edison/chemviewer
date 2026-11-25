@@ -42,20 +42,23 @@ _Avoid_: Range, zoom (for the part)
 **Source**:
 An attached data file, as read. Never changed.
 
-**Series**:
-One column of a source: a value per row. The UI says series and points; columns and rows are the file's.
+**Variable**:
+One column of a source: a value per sample. _Avoid_ in the UI: column, series, quantity
+
+**Sample**:
+All of a source's variables at one moment: one row of the file. _Avoid_ in the UI: row, point
 
 **Alignment**:
-The rule that says where a source's rows are among the frames. Proposed, then confirmed by the user, or set by hand. The UI calls it the position.
+The rule that says where a source's samples are among the frames. Proposed, then confirmed by the user, or set by hand. The UI calls it the position.
 
 **Clock**:
 A source's times, if they go up in equal steps and their unit is known. Other sources can be lined up by it.
 
 **Lane**:
-One plot of the timeline below the energy, with a series.
+One plot of the timeline below the energy, with a variable.
 
 **Coordinate**:
-What the timeline's axis measures: the frame, or a series that only goes one way.
+What the timeline's axis measures: the frame, or a variable that only goes one way.
 
 **Transaction**:
 One edit of one frame in the making. Nothing changes until it is committed as a geometry step, or it is aborted.

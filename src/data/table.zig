@@ -13,7 +13,7 @@ pub const Kind = enum {
         return switch (k) {
             .plumed => "PLUMED",
             .md_logger => "ASE MDLogger",
-            .generic => "named series",
+            .generic => "named variables",
         };
     }
 };

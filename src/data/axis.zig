@@ -21,11 +21,11 @@ pub const Refusal = union(enum) {
         return switch (r) {
             .reading => std.fmt.bufPrint(buf, "still being read", .{}),
             .no_unit => std.fmt.bufPrint(buf, "choose its time unit first", .{}),
-            .few => std.fmt.bufPrint(buf, "too few points", .{}),
-            .not_a_number => |row| std.fmt.bufPrint(buf, "point {d} isn't a number", .{row + 1}),
-            .turns => |row| std.fmt.bufPrint(buf, "turns back at point {d}", .{row + 1}),
+            .few => std.fmt.bufPrint(buf, "too few samples", .{}),
+            .not_a_number => |row| std.fmt.bufPrint(buf, "sample {d} isn't a number", .{row + 1}),
+            .turns => |row| std.fmt.bufPrint(buf, "turns back at sample {d}", .{row + 1}),
             .constant => std.fmt.bufPrint(buf, "the same all through the trajectory", .{}),
-            .outside => std.fmt.bufPrint(buf, "none of its points are in the trajectory", .{}),
+            .outside => std.fmt.bufPrint(buf, "none of its samples are in the trajectory", .{}),
         } catch "";
     }
 };
@@ -360,7 +360,7 @@ test "columns that can't be an axis, with the first row that is wrong" {
     try expectEqual(.outside, Coordinate.refusal(&.{ 1, 2 }, .{ .rule = .user, .offset = 18.5, .frames_per_row = 1 }, 19).?);
     try expectEqual(null, Coordinate.refusal(&.{ 3, 2, 2 }, by_ten, 21));
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("turns back at point 4", (Refusal{ .turns = 3 }).write(&buf));
+    try testing.expectEqualStrings("turns back at sample 4", (Refusal{ .turns = 3 }).write(&buf));
 }
 
 test "out of memory there is no coordinate" {

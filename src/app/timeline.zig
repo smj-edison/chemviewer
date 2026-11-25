@@ -78,10 +78,10 @@ pub fn draw(app: *App, h: f32) void {
         // Never mistaken for a value in the file. It keeps its room, so that nothing moves.
         const left = c.igGetCursorScreenPos();
         const doubt: [:0]const u8 = if (x.row(at)) |row|
-            (if (x.isRow(at)) "" else if (row + 1 == x.values.len) "last point" else "estimated")
+            (if (x.isRow(at)) "" else if (row + 1 == x.values.len) "last sample" else "estimated")
         else
             "";
-        c.igDummy(ui.v2(c.igCalcTextSize("last point", null, false, -1).x, c.igGetFrameHeight()));
+        c.igDummy(ui.v2(c.igCalcTextSize("last sample", null, false, -1).x, c.igGetFrameHeight()));
         c.ImDrawList_AddText_Vec2(c.igGetWindowDrawList(), ui.v2(left.x, left.y + c.igGetStyle().*.FramePadding.y), c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 1), doubt.ptr, null);
         c.igSameLine(0, -1);
     }
@@ -109,7 +109,7 @@ pub fn draw(app: *App, h: f32) void {
     c.igEndDisabled();
     c.igSameLine(0, -1);
     if (c.igButton("+ Data", ui.v2(0, 0))) app.data.show_panel = !app.data.show_panel;
-    ui.tooltip("Plot data from other files: PLUMED, MD logs, or any file with named series of numbers. Files can be dropped on the window, too.");
+    ui.tooltip("Plot data from other files: PLUMED, MD logs, or any file with named variables. Files can be dropped on the window, too.");
 
     plot.draw(app, d);
 }

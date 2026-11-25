@@ -276,16 +276,16 @@ pub fn coordUnit(app: *const App) ?[]const u8 {
 
 /// What the axis is at a position, and where that is from.
 pub fn coordText(app: *const App, x: *const Coordinate, position: f64, buf: []u8) []const u8 {
-    const value = x.valueAt(position) orelse return "nothing before its first point";
+    const value = x.valueAt(position) orelse return "nothing before its first sample";
     const row = x.row(position).?;
     var w: std.Io.Writer = .fixed(buf);
     const unit = coordUnit(app);
     const at = x.at.frameOf(row) + 1;
     (blk: {
         w.print("{d}{s}{s}, ", .{ value, if (unit != null) " " else "", unit orelse "" }) catch |e| break :blk e;
-        if (x.isRow(position)) break :blk w.print("of the point at frame {d}", .{at});
-        if (row + 1 == x.values.len) break :blk w.print("of its last point, at frame {d}", .{at});
-        break :blk w.print("estimated between the points at frames {d} and {d}", .{ at, at + x.at.frames_per_row });
+        if (x.isRow(position)) break :blk w.print("of the sample at frame {d}", .{at});
+        if (row + 1 == x.values.len) break :blk w.print("of its last sample, at frame {d}", .{at});
+        break :blk w.print("estimated between the samples at frames {d} and {d}", .{ at, at + x.at.frames_per_row });
     }) catch {};
     return w.buffered();
 }
@@ -300,7 +300,7 @@ fn axisMenu(app: *App, n: usize) void {
     if (app.timeline.coord_key) |k| {
         var tip: [400]u8 = undefined;
         const col = k.column.source.table.columns[k.column.column].name;
-        ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames between two of its points are spread evenly; that is only where they are, values are never estimated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(k.column.source.path), 80) }) catch "");
+        ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames between two of its samples are spread evenly; that is only where they are, values are never estimated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(k.column.source.path), 80) }) catch "");
     } else ui.tooltip("The axis is the frame number. Click for another.");
     if (!c.igBeginPopup("choose", 0)) return;
     defer c.igEndPopup();
@@ -562,7 +562,7 @@ fn plot(app: *App, d: *App.Document) void {
         var buf: [128]u8 = undefined;
         var notes: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);
         if (!at.confirmed) notes.print("axis position {s}  ", .{at.standing()}) catch {};
-        if (x.first > 0) notes.print("{d} frame{s} before its first point not shown", .{ x.first, if (x.first == 1) "" else "s" }) catch {};
+        if (x.first > 0) notes.print("{d} frame{s} before its first sample not shown", .{ x.first, if (x.first == 1) "" else "s" }) catch {};
         buf[notes.end] = 0;
         c.ImDrawList_AddText_Vec2(outer_dl, ui.v2(p1.x - c.igCalcTextSize(&buf, null, false, -1).x, axis_top), label_col, &buf, null);
     }

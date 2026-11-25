@@ -156,7 +156,7 @@ pub fn attach(app: *App, path: []const u8) void {
         return app.refuse("{s} is attached already", .{name});
     };
     const a = Attached.start(app.io, app.gpa, path) catch |e| return switch (e) {
-        error.NotATable => app.refuse("{s} has no named series of numbers", .{name}),
+        error.NotATable => app.refuse("{s} has no named variables", .{name}),
         error.NotAFile => app.refuse("{s} isn't a file", .{name}),
         else => app.fail("Could not attach {s}: {t}", .{ name, e }),
     };
@@ -328,13 +328,13 @@ fn tellFailure(app: *App, a: *Attached) void {
         };
     };
     a.told = true;
-    app.fail("{s}: {s} ({d} points read)", .{ std.fs.path.basename(a.path), reason(err), rows });
+    app.fail("{s}: {s} ({d} sample{s} read)", .{ std.fs.path.basename(a.path), reason(err), rows, if (rows == 1) "" else "s" });
 }
 
 fn reason(err: anyerror) []const u8 {
     return switch (err) {
-        error.NotATable => "no line of it has numbers for every series",
-        error.FieldsChanged => "its series change halfway",
+        error.NotATable => "no line of it has numbers for every variable",
+        error.FieldsChanged => "its variables change halfway",
         else => @errorName(err),
     };
 }
@@ -415,19 +415,19 @@ fn sourceTree(app: *App, a: *Attached) bool {
     const t = &a.table;
     switch (a.state) {
         .reading => ui.textDisabled("{s}, reading: {d} %", .{ t.kind.label(), if (a.size > 0) a.read * 100 / a.size else 0 }),
-        .done => ui.textDisabled("{s}, {d} points", .{ t.kind.label(), t.rows }),
-        .failed => |e| ui.textWrapped("{s}, {d} points, then: {s}", .{ t.kind.label(), t.rows, reason(e) }),
+        .done => ui.textDisabled("{s}, {d} samples", .{ t.kind.label(), t.rows }),
+        .failed => |e| ui.textWrapped("{s}, {d} samples, then: {s}", .{ t.kind.label(), t.rows, reason(e) }),
     }
-    if (t.skipped > 0) ui.textWrapped("{d} line{s} skipped: not numbers for every series, or cut short", .{ t.skipped, if (t.skipped == 1) "" else "s" });
-    if (t.rewinds > 0) ui.textWrapped("Time went back {d} time{s}: later points were kept", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
+    if (t.skipped > 0) ui.textWrapped("{d} line{s} skipped: not numbers for every variable, or cut short", .{ t.skipped, if (t.skipped == 1) "" else "s" });
+    if (t.rewinds > 0) ui.textWrapped("Time went back {d} time{s}: later samples were kept", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
     const frames = app.doc.?.frameCount();
     if (t.time != null) unitChoice(a);
     position(a, frames);
     const al = a.aligned(frames);
     const before = al.rowsBefore(t.rows);
-    if (before > 0 and a.state != .reading) ui.textDisabled("{d} point{s} before the first frame", .{ before, if (before == 1) "" else "s" });
+    if (before > 0 and a.state != .reading) ui.textDisabled("{d} sample{s} before the first frame", .{ before, if (before == 1) "" else "s" });
     const after = al.rowsAfter(t.rows, frames);
-    if (after > 0 and a.state != .reading) ui.textDisabled("{d} point{s} after the last frame", .{ after, if (after == 1) "" else "s" });
+    if (after > 0 and a.state != .reading) ui.textDisabled("{d} sample{s} after the last frame", .{ after, if (after == 1) "" else "s" });
 
     for (t.columns, 0..) |col, k| if (col.group() == null) columnBox(app, a, k, col.name);
     // Groups, each where its first column is.
@@ -476,7 +476,7 @@ fn position(a: *Attached, frames: usize) void {
     const fs = c.igGetFontSize();
     const al = a.aligned(frames);
     var words: [128]u8 = undefined;
-    ui.textWrapped("Position ({s}{s}): {s}", .{ al.standing(), if (al.isGuess() and !al.confirmed) " from the number of points" else "", al.evidence(&words) });
+    ui.textWrapped("Position ({s}{s}): {s}", .{ al.standing(), if (al.isGuess() and !al.confirmed) " from the number of samples" else "", al.evidence(&words) });
     if (!al.confirmed) {
         confirmButton(a, frames);
         c.igSameLine(0, -1);
@@ -499,9 +499,9 @@ fn position(a: *Attached, frames: usize) void {
     var per = al.frames_per_row;
     var first = al.offset + 1;
     c.igSetNextItemWidth(fs * 7);
-    var edited = c.igInputDouble("frames per point", &per, 0, 0, "%.10g", 0);
+    var edited = c.igInputDouble("frames per sample", &per, 0, 0, "%.10g", 0);
     c.igSetNextItemWidth(fs * 7);
-    edited = c.igInputDouble("frame of the first point", &first, 0, 0, "%.10g", 0) or edited;
+    edited = c.igInputDouble("frame of the first sample", &first, 0, 0, "%.10g", 0) or edited;
     // While it is being typed it may not be a number that can be used.
     if (edited) if (cv.alignment.Alignment.byHand(first - 1, per)) |x| {
         a.alignment = x;
@@ -513,7 +513,7 @@ pub fn confirmButton(a: *Attached, frames: usize) void {
     c.igBeginDisabled(a.state == .reading);
     defer c.igEndDisabled();
     if (c.igSmallButton("Confirm")) a.confirm(frames);
-    ui.tooltip("Its points are where they should be. Nothing found later changes that.");
+    ui.tooltip("Its samples are where they should be. Nothing found later changes that.");
 }
 
 /// Call with the source locked.
