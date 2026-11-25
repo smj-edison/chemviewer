@@ -27,6 +27,8 @@ pub const Frame = struct {
         coordinate: ?f64,
         /// Which of the file's geometries it is, from 1.
         geometry: u32,
+        /// The coordinate is in sqrt(amu)*bohr; the file says so.
+        mass_weighted: bool = false,
     };
 
     pub fn init(gpa: Allocator, n: usize) !Frame {

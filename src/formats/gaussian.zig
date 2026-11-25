@@ -115,6 +115,8 @@ pub fn parseOutput(gpa: Allocator, buf: []const u8) Error![]Frame {
             }
         } else if (std.mem.startsWith(u8, t, "Point Number:")) {
             try irc.point(gpa, t, frames.items.len);
+        } else if (std.mem.startsWith(u8, t, "Integration on MW PES will use step size") and std.mem.endsWith(u8, t, "sqrt(amu)*bohr.")) {
+            irc.mass_weighted = true;
         } else if (std.mem.startsWith(u8, t, "NET REACTION COORDINATE UP TO THIS POINT")) {
             irc.net(t, frames.items.len);
         } else if (std.mem.startsWith(u8, t, "Calculation of REVERSE path")) {
@@ -162,6 +164,7 @@ const Irc = struct {
     job_start: usize = 0,
     /// A reverse path was calculated. It is path 2, or path 1 if it's the only one.
     reverse: bool = false,
+    mass_weighted: bool = false,
     /// How many there were in the file.
     geometries: u32 = 0,
     points: std.ArrayList(Point) = .empty,
@@ -227,6 +230,7 @@ const Irc = struct {
                     .reverse = reverse,
                     .coordinate = if (p.net) |x| (if (reverse) -x else x) else null,
                     .geometry = p.geometry,
+                    .mass_weighted = irc.mass_weighted,
                 };
                 keep[p.frame - irc.job_start] = true;
             }
@@ -236,6 +240,7 @@ const Irc = struct {
         }
         irc.points.clearRetainingCapacity();
         irc.reverse = false;
+        irc.mass_weighted = false;
         irc.job_start = frames.items.len;
     }
 
@@ -318,6 +323,8 @@ test "gaussian IRC: coordinates, and the larger drop last" {
         var src: std.Io.Writer.Allocating = .init(gpa);
         defer src.deinit();
         const w = &src.writer;
+        const weighted = case.xs.len == 4;
+        if (weighted) try w.writeAll("    Integration on MW PES will use step size of   0.2564 sqrt(amu)*bohr.\n");
         for (case.steps) |s| {
             try w.print(" Input orientation:\n ---\n h\n h\n ---\n 1 8 0 {d}.0 0.0 0.0\n -----\n", .{s.x});
             if (s.e) |e| try w.print(" SCF Done:  E(R) =  {d}     A.U. after   10 cycles\n", .{e});
@@ -337,6 +344,7 @@ test "gaussian IRC: coordinates, and the larger drop last" {
             try std.testing.expectEqual(x < 0, f.path.?.reverse);
             try std.testing.expectEqual(@abs(x), f.path.?.number);
             try std.testing.expectEqual(geometry, f.path.?.geometry);
+            try std.testing.expectEqual(weighted, f.path.?.mass_weighted);
         }
     }
 }

@@ -16,7 +16,7 @@ const Scale = cv.envelope.Scale;
 const Ticks = cv.envelope.Ticks;
 
 /// Of a path's coordinates among its frames.
-const path_alignment: cv.alignment.Alignment = .{ .rule = .whole, .frames_per_row = 1, .confirmed = true };
+pub const path_alignment: cv.alignment.Alignment = .{ .rule = .whole, .frames_per_row = 1, .confirmed = true };
 
 pub const State = struct {
     window: Window = .{ .lo = 0, .hi = 0 },
@@ -336,7 +336,7 @@ fn axisName(app: *const App, buf: []u8) [:0]const u8 {
 
 pub fn coordUnit(app: *const App) ?[]const u8 {
     const choice = (app.timeline.coord_key orelse return null).choice;
-    if (choice == .path) return null;
+    if (choice == .path) return app.doc.?.path_of.?.unit;
     const k = choice.variable;
     return lanes.cut(k.source.unitOf(k.column) orelse return null, 20);
 }
@@ -350,7 +350,7 @@ fn axisMenu(app: *App, n: usize) void {
     if (c.igSmallButton(label.ptr)) _ = c.igOpenPopup_Str("choose", 0);
     const chosen_now: ?data_mod.AxisChoice = if (app.timeline.coord_key) |k| k.choice else null;
     if (chosen_now != null and chosen_now.? == .path) {
-        ui.tooltip("The reaction coordinate, as in the file: negative on the reverse path, 0 where the paths start. Click for another axis.");
+        ui.tooltip("The reaction coordinate: the distance along the path, as in the file. 0 where the paths start, negative on the reverse one. Click for another axis.");
     } else if (chosen_now) |choice| {
         var tip: [400]u8 = undefined;
         const v = choice.variable;

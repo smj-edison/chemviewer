@@ -263,7 +263,11 @@ fn install(app: *App, opened: cv.source.Opened, path: []const u8) !void {
     app.documents_opened += 1;
     app.doc = .{ .path = owned_path, .format = opened.format, .source = src, .stream = stream, .path_of = path_of };
     // A path is looked at from its top.
-    if (path_of) |p| app.doc.?.current = p.highest orelse 0;
+    if (path_of) |p| {
+        app.doc.?.current = p.highest orelse 0;
+        const n = src.frameCount();
+        if (p.missing == 0 and cv.axis.Coordinate.refusal(p.coordinates, plot_mod.path_alignment, n) == null) app.data.axis = .path;
+    }
     app.inform("Opened {s} ({s}, {d} frame{s})", .{
         std.fs.path.basename(path),             opened.format.label(), src.frameCount(),
         if (src.frameCount() == 1) "" else "s",
@@ -2123,7 +2127,7 @@ fn fileSection(app: *App, d: Document) void {
         if (d.display.real.frame) |f| {
             ui.text("Frame {d} / {d}{s}", .{ d.display.real.index + 1, d.frameCount(), if (app.session.isEdited(d.display.real.index)) "  (edited)" else "" });
             if (f.path) |p| {
-                if (p.coordinate) |x| ui.text("Reaction coordinate {d}", .{x});
+                if (p.coordinate) |x| ui.text("Reaction coordinate {d} {s}", .{ x, if (p.mass_weighted) "sqrt(amu)*bohr" else "" });
                 if (p.number == 0) {
                     ui.textWrapped("point 0, where the path starts; geometry {d} of the file", .{p.geometry});
                 } else ui.textWrapped("point {d} of the {s} path; geometry {d} of the file", .{ p.number, if (p.reverse) "reverse" else "forward", p.geometry });
@@ -3974,6 +3978,8 @@ test "a reaction path starts at its top, and offers its coordinate" {
         try expectEqual(1, d.current); // -0.3, 0, 0.25, 0.5
         try t.settle();
         s.follow(&t.app, d);
+        // At once, if it can be.
+        try expectEqual(whole, t.app.data.axis != null);
         t.app.data.axis = .path;
         s.updateCoord(&t.app, d);
         if (!whole) {

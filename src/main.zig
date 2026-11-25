@@ -321,6 +321,8 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.axis) |name| if (std.mem.eql(u8, name, "path")) {
         app.data.axis = .path;
+    } else if (std.mem.eql(u8, name, "frame")) {
+        app.data.axis = null;
     } else if (!app.data.chooseAxis(name)) {
         std.log.err("no variable {s} in the data", .{name});
         return error.NoSuchVariable;

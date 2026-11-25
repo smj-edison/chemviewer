@@ -425,6 +425,6 @@ zooming is the same for every axis (`data/axis.zig`).
 *Decided and implemented 2026-11-25.* The frames of a Gaussian IRC go from one end over
 the starting point to the other, with the larger drop in energy to the right (the user's
 convention), and open at the highest point, which is marked and need not be point 0. The
-coordinate is offered as an axis, not chosen by itself. Its values and signs are the
+coordinate is the axis at once. Its unit is shown where the file says. Its values and signs are the
 file's, so the axis may run from + to -. Only its points' own coordinates are used, so a
 log whose frames don't all have one doesn't offer it.

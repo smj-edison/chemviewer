@@ -10,19 +10,22 @@ pub const Path = struct {
     missing: usize,
     /// The frame with the highest energy of the path, if any has one.
     highest: ?usize,
+    /// Of the coordinates, where the file says, for all of them.
+    unit: ?[]const u8,
 
     /// Null if no frame is on a path.
     pub fn of(gpa: Allocator, frames: []const Frame) error{OutOfMemory}!?Path {
         for (frames) |f| {
             if (f.path != null) break;
         } else return null;
-        var p: Path = .{ .coordinates = try gpa.alloc(f64, frames.len), .missing = 0, .highest = null };
+        var p: Path = .{ .coordinates = try gpa.alloc(f64, frames.len), .missing = 0, .highest = null, .unit = "sqrt(amu)*bohr" };
         for (frames, p.coordinates, 0..) |f, *x, i| {
             const point = f.path orelse {
                 x.* = std.math.nan(f64);
                 p.missing += 1;
                 continue;
             };
+            if (!point.mass_weighted) p.unit = null;
             x.* = point.coordinate orelse std.math.nan(f64);
             p.missing += @intFromBool(point.coordinate == null);
             const e = f.energy orelse continue;
@@ -53,7 +56,7 @@ test "a path's coordinates and its highest point" {
     const gpa = testing.allocator;
     const at = struct {
         fn at(x: ?f64) ?Frame.PathPoint {
-            return .{ .number = 1, .reverse = false, .coordinate = x, .geometry = 1 };
+            return .{ .number = 1, .reverse = false, .coordinate = x, .geometry = 1, .mass_weighted = x != null };
         }
     }.at;
     const Case = struct { points: []const ?Frame.PathPoint, energies: []const ?f64, missing: usize, highest: ?usize };
@@ -72,6 +75,7 @@ test "a path's coordinates and its highest point" {
         defer p.deinit(gpa);
         try testing.expectEqual(case.missing, p.missing);
         try testing.expectEqual(case.highest, p.highest);
+        try testing.expectEqual(case.missing == 0 or case.points[0] == null, p.unit != null);
         for (case.points, p.coordinates) |point, x| {
             const want = if (point) |q| q.coordinate else null;
             if (want) |w| try testing.expectEqual(w, x) else try testing.expect(std.math.isNan(x));
