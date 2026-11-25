@@ -43,6 +43,7 @@ pub const Table = struct {
     /// The column that only goes up, if there is one.
     time: ?usize,
     comma: bool,
+    settings: std.StringHashMapUnmanaged([]u8) = .empty,
 
     pub const Error = error{ NotATable, FieldsChanged, OutOfMemory };
 
@@ -62,31 +63,69 @@ pub const Table = struct {
             columns.deinit(gpa);
         }
         var numbers: usize = 0;
-        var it = tokens(names, comma);
+        // "---- stress [GPa] ----" heads six columns, in Voigt order.
+        const ruled = if (kind == .md_logger) std.mem.find(u8, names, "----") else null;
+        var it = tokens(if (ruled) |i| names[0..i] else names, comma);
         while (it.next()) |raw| {
             const token = std.mem.trim(u8, raw, " \t\"");
             if (token.len == 0) return error.NotATable;
             numbers += @intFromBool(std.meta.isError(std.fmt.parseFloat(f64, token)) == false);
-            const open = std.mem.findScalar(u8, token, '[');
-            const has_unit = open != null and open.? > 0 and token[token.len - 1] == ']';
-            try columns.ensureUnusedCapacity(gpa, 1);
-            var c: Column = .{ .name = try gpa.dupe(u8, if (has_unit) token[0..open.?] else token) };
-            if (has_unit) c.unit = gpa.dupe(u8, token[open.? + 1 .. token.len - 1]) catch |e| {
-                gpa.free(c.name);
-                return e;
-            };
-            columns.appendAssumeCapacity(c);
+            try addColumn(gpa, &columns, token);
         }
+        if (ruled != null) for ([_][]const u8{ "xx", "yy", "zz", "yz", "xz", "xy" }) |part| {
+            var buf: [24]u8 = undefined;
+            try addColumn(gpa, &columns, std.fmt.bufPrint(&buf, "stress.{s}[GPa]", .{part}) catch unreachable);
+        };
         // A line of numbers isn't a header, nor is a lone word.
         if (columns.items.len < 2 or numbers > 0) return error.NotATable;
         const time: ?usize = if (std.ascii.eqlIgnoreCase(columns.items[0].name, "time")) 0 else null;
         return .{ .gpa = gpa, .kind = kind, .columns = try columns.toOwnedSlice(gpa), .time = time, .comma = comma };
     }
 
+    /// From "name" or "name[unit]".
+    fn addColumn(gpa: Allocator, columns: *std.ArrayList(Column), token: []const u8) Error!void {
+        const open = std.mem.findScalar(u8, token, '[');
+        const has_unit = open != null and open.? > 0 and token[token.len - 1] == ']';
+        try columns.ensureUnusedCapacity(gpa, 1);
+        var c: Column = .{ .name = try gpa.dupe(u8, if (has_unit) token[0..open.?] else token) };
+        if (has_unit) c.unit = gpa.dupe(u8, token[open.? + 1 .. token.len - 1]) catch |e| {
+            gpa.free(c.name);
+            return e;
+        };
+        columns.appendAssumeCapacity(c);
+    }
+
     pub fn deinit(t: *Table) void {
         for (t.columns) |*c| freeColumn(t.gpa, c);
         t.gpa.free(t.columns);
+        var it = t.settings.iterator();
+        while (it.next()) |entry| {
+            t.gpa.free(entry.key_ptr.*);
+            t.gpa.free(entry.value_ptr.*);
+        }
+        t.settings.deinit(t.gpa);
         t.* = undefined;
+    }
+
+    /// What a PLUMED `#! SET` line said last.
+    pub fn setting(t: *const Table, name: []const u8) ?[]const u8 {
+        return t.settings.get(name);
+    }
+
+    fn addSetting(t: *Table, words: []const u8) Error!void {
+        var it = tokens(words, false);
+        const name = it.next() orelse return;
+        const value = it.next() orelse return;
+        const own_value = try t.gpa.dupe(u8, value);
+        errdefer t.gpa.free(own_value);
+        if (t.settings.getPtr(name)) |old| {
+            t.gpa.free(old.*);
+            old.* = own_value;
+            return;
+        }
+        const own_name = try t.gpa.dupe(u8, name);
+        errdefer t.gpa.free(own_name);
+        try t.settings.put(t.gpa, own_name, own_value);
     }
 
     fn freeColumn(gpa: Allocator, c: *Column) void {
@@ -122,7 +161,8 @@ pub const Table = struct {
         const line = std.mem.trim(u8, raw, " \t\r\n");
         if (line.len == 0) return;
         if (fields(line)) |names| return t.sameFields(names);
-        if (line[0] == '#') return; // `#! SET`, comments
+        if (std.mem.startsWith(u8, line, "#! SET")) return t.addSetting(line["#! SET".len..]);
+        if (line[0] == '#') return;
         // MDLogger writes its header again after a restart.
         if (t.kind == .md_logger and std.mem.startsWith(u8, line, "Time[")) return;
 
@@ -136,7 +176,11 @@ pub const Table = struct {
             t.columns[n].values.items.ptr[t.rows] = v;
         }
         if (n != t.columns.len) return t.skip();
-        if (t.time) |k| t.rewind(t.columns[k].values.items.ptr[t.rows]);
+        if (t.time) |k| {
+            const now = t.columns[k].values.items.ptr[t.rows];
+            if (!std.math.isFinite(now)) return t.skip();
+            t.rewind(now);
+        }
         t.rows += 1;
         for (t.columns) |*c| c.values.items.len = t.rows;
     }
@@ -285,6 +329,36 @@ test "after a rewind later rows win, and the header may be repeated" {
     try expectColumn(other, "x", &.{ 1, 2 });
 }
 
+test "a time that isn't a number is a bad row, and doesn't hide a rewind" {
+    var t = try read(testing.allocator, "time x\n0 0\n10 1\n20 2\nnan 3\n10 4\n20 5\n");
+    defer t.deinit();
+    try expectColumn(t, "time", &.{ 0, 10, 20 });
+    try expectColumn(t, "x", &.{ 0, 4, 5 });
+    try expectEqual(1, t.skipped);
+    try expectEqual(1, t.rewinds);
+}
+
+test "MDLogger's stress has six columns" {
+    var t = try read(testing.allocator, "Time[ps]      Etot[eV]    T[K]      ---------------------- stress [GPa] -----------------------\n0.0 -1 300    1 2 3 4 5 6\n");
+    defer t.deinit();
+    try expectEqual(9, t.columns.len);
+    try expectColumn(t, "T", &.{300});
+    for ([_][]const u8{ "xx", "yy", "zz", "yz", "xz", "xy" }, 1..) |part, v| {
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "stress.{s}", .{part});
+        try expectColumn(t, name, &.{@floatFromInt(v)});
+        try testing.expectEqualStrings("GPa", t.column(name).?.unit.?);
+    }
+}
+
+test "SET lines are kept, the last of each" {
+    var t = try read(testing.allocator, "#! FIELDS time x\n#! SET min_x -pi\n#! SET max_x pi\n0 1\n#! SET min_x 0\n#! SET\n");
+    defer t.deinit();
+    try testing.expectEqualStrings("0", t.setting("min_x").?);
+    try testing.expectEqualStrings("pi", t.setting("max_x").?);
+    try expectEqual(null, t.setting("x"));
+}
+
 test "MDLogger's header after a restart" {
     var t = try read(testing.allocator, "Time[ps] T[K]\n0.0 1\n0.1 2\nTime[ps] T[K]\n0.1 3\n");
     defer t.deinit();
@@ -303,8 +377,12 @@ test "other fields halfway are an error, and leave the table as it was" {
 test "running out of memory leaves the table as it was" {
     const run = struct {
         fn run(gpa: Allocator) !void {
+            var log: Table = try .init(gpa, "Time[ps] T[K] ---- stress [GPa] ----");
+            log.deinit();
             var t: Table = try .init(gpa, "#! FIELDS time x.a[nm] y");
             defer t.deinit();
+            try t.add("#! SET a 1");
+            try t.add("#! SET a 2");
             for (0..40) |i| {
                 var buf: [32]u8 = undefined;
                 const line = try std.fmt.bufPrint(&buf, "{d} {d} 0", .{ i, 2 * i });

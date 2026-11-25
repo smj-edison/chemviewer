@@ -38,6 +38,11 @@ pub const Alignment = struct {
         return @intFromFloat(@min(r, @as(f64, @floatFromInt(rows - 1))));
     }
 
+    /// How many of `rows` rows are at or before `frame`.
+    pub fn rowsTo(a: Alignment, frame: f64, rows: usize) usize {
+        return if (a.rowAt(frame, rows)) |row| row + 1 else 0;
+    }
+
     /// The first row at or after `frame`; `rows` if there is none.
     pub fn rowFrom(a: Alignment, frame: f64, rows: usize) usize {
         if (frame <= a.offset) return 0;
@@ -106,6 +111,15 @@ test "rows floor: the last at or before a frame, none before the first" {
     try expectEqual(1, a.rowFrom(20.1, 5));
     try expectEqual(1, a.rowFrom(30, 5));
     try expectEqual(5, a.rowFrom(61, 5));
+}
+
+test "rows up to a frame include the one at it" {
+    const a: Alignment = .{ .rule = .whole, .frames_per_row = 10 };
+    try expectEqual(11, a.rowsTo(100, 20));
+    try expectEqual(10, a.rowsTo(99.9, 20));
+    try expectEqual(5, a.rowsTo(100, 5));
+    try expectEqual(0, a.rowsTo(-1, 5));
+    try expectEqual(0, a.rowsTo(100, 0));
 }
 
 test "every row is found at its own frame" {

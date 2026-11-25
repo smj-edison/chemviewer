@@ -30,10 +30,14 @@ pub const State = struct {
     /// Paths from a file dialog, each ended by a 0.
     dialog_paths: [64 * 1024]u8 = undefined,
     dialog_len: usize = 0,
+    /// Chosen files there was no room for.
+    dialog_left_out: usize = 0,
+    /// What it was opened for (`App.documents_opened`).
+    dialog_document: u64 = 0,
     dialog_ready: std.atomic.Value(bool) = .init(false),
     dialog_open: std.atomic.Value(bool) = .init(false),
 
-    /// Back to nothing attached.
+    /// Back to nothing attached. The panel stays as it is.
     pub fn clear(s: *State, gpa: std.mem.Allocator) void {
         for (s.sources.items) |a| a.deinit();
         s.sources.clearRetainingCapacity();
@@ -92,7 +96,7 @@ pub const State = struct {
 
     /// A lane for the first column of that name. False if there is none.
     pub fn addLane(s: *State, gpa: std.mem.Allocator, name: []const u8) !bool {
-        for (s.sources.items) |a| for (a.table.columns, 0..) |col, k| {
+        for (s.sources.items) |a| for (a.table.columns, 0..) |*col, k| {
             if (!std.mem.eql(u8, col.name, name)) continue;
             if (s.laneOf(a, k) == null) try s.toggleLane(gpa, a, k);
             return true;
@@ -123,6 +127,7 @@ pub fn attach(app: *App, path: []const u8) void {
     };
     const a = Attached.start(app.io, app.gpa, path) catch |e| return switch (e) {
         error.NotATable => app.refuse("{s} isn't a table with named columns", .{name}),
+        error.NotAFile => app.refuse("{s} isn't a file", .{name}),
         else => app.fail("Could not attach {s}: {t}", .{ name, e }),
     };
     s.sources.append(app.gpa, a) catch |e| {
@@ -145,15 +150,16 @@ fn sameFile(app: *App, a: []const u8, b: []const u8) bool {
 /// A file or folder was dropped on the window.
 pub fn drop(app: *App, path: []const u8) void {
     if (offerFolder(app, path)) return;
-    if (isData(app, path)) attach(app, path) else app.leaveToOpen(path);
+    const data = isData(app, path) catch |e| return app.fail("Could not open {s}: {t}", .{ std.fs.path.basename(path), e });
+    if (data) attach(app, path) else app.leaveToOpen(path);
 }
 
 /// Whether the file is data rather than a structure.
-fn isData(app: *App, path: []const u8) bool {
-    const buf = app.gpa.alloc(u8, 16 * 1024) catch return false;
+fn isData(app: *App, path: []const u8) error{OutOfMemory}!bool {
+    const buf = try app.gpa.alloc(u8, 16 * 1024);
     defer app.gpa.free(buf);
     const head = headOf(app, path, buf) orelse return false;
-    return switch (cv.attached.likeness(app.gpa, head)) {
+    return switch (try cv.attached.likeness(app.gpa, head)) {
         .sure => true,
         .maybe => cv.source.detect(path, head) == null,
         .no => false,
@@ -161,6 +167,9 @@ fn isData(app: *App, path: []const u8) bool {
 }
 
 fn headOf(app: *App, path: []const u8, buf: []u8) ?[]u8 {
+    // Opening a pipe could wait for ever.
+    const stat = Io.Dir.cwd().statFile(app.io, path, .{}) catch return null;
+    if (stat.kind != .file) return null;
     const file = Io.Dir.cwd().openFile(app.io, path, .{}) catch return null;
     defer file.close(app.io);
     const got = file.readPositionalAll(app.io, buf, 0) catch return null;
@@ -176,48 +185,66 @@ fn offerFolder(app: *App, path: []const u8) bool {
         return true;
     }
     const s = &app.data;
+    const name = std.fs.path.basename(path);
+    var found: std.ArrayList([]u8) = .empty;
+    const all = findData(app, dir, path, &found) catch |e| {
+        // What was offered before still is.
+        for (found.items) |p| app.gpa.free(p);
+        found.deinit(app.gpa);
+        app.fail("Could not look through {s}: {t}", .{ name, e });
+        return true;
+    };
     s.clearOffered(app.gpa);
-    findData(app, dir, path) catch |e| app.fail("Could not look through {s}: {t}", .{ std.fs.path.basename(path), e });
-    if (s.offered.items.len == 0) {
-        app.refuse("No data files in {s}", .{std.fs.path.basename(path)});
-    } else s.show_panel = true;
+    s.offered.deinit(app.gpa);
+    s.offered = found;
+    if (!all) {
+        app.refuse("{s} has more than {d} files: only the first were looked at", .{ name, most_files });
+    } else if (found.items.len == 0) app.refuse("No data files in {s}", .{name});
+    if (found.items.len > 0) s.show_panel = true;
     return true;
 }
 
-fn findData(app: *App, dir: Io.Dir, path: []const u8) !void {
+/// Not a whole disk, if someone drops that.
+const most_files = 5000;
+
+/// Adds the data files in a folder that aren't attached. False if there were too
+/// many files to look at all.
+fn findData(app: *App, dir: Io.Dir, path: []const u8, found: *std.ArrayList([]u8)) !bool {
     const s = &app.data;
     var it = dir.iterate();
-    // Not a whole disk, if someone drops that.
-    var left: usize = 500;
-    while (try it.next(app.io)) |entry| {
-        if (entry.kind == .directory) continue;
-        left -= 1;
-        if (left == 0) break;
+    var looked: usize = 0;
+    const all = while (try it.next(app.io)) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link and entry.kind != .unknown) continue;
+        if (looked == most_files) break false;
+        looked += 1;
         const full = try std.fs.path.join(app.gpa, &.{ path, entry.name });
         errdefer app.gpa.free(full);
         const attached = for (s.sources.items) |a| {
             if (sameFile(app, a.path, full)) break true;
         } else false;
-        if (attached or !isData(app, full)) {
+        if (attached or !try isData(app, full)) {
             app.gpa.free(full);
             continue;
         }
-        try s.offered.append(app.gpa, full);
-    }
-    std.mem.sort([]u8, s.offered.items, {}, struct {
+        try found.append(app.gpa, full);
+    } else true;
+    std.mem.sort([]u8, found.items, {}, struct {
         fn lt(_: void, a: []u8, b: []u8) bool {
             return std.mem.lessThan(u8, a, b);
         }
     }.lt);
+    return all;
 }
 
 pub fn fileDialog(app: *App) void {
     if (app.data.dialog_open.swap(true, .acq_rel)) return;
+    app.data.dialog_document = app.documents_opened;
     c.SDL_ShowOpenFileDialog(dialogCallback, app, app.window, null, 0, null, true);
 }
 
 pub fn folderDialog(app: *App) void {
     if (app.data.dialog_open.swap(true, .acq_rel)) return;
+    app.data.dialog_document = app.documents_opened;
     c.SDL_ShowOpenFolderDialog(dialogCallback, app, app.window, null, false);
 }
 
@@ -226,11 +253,15 @@ fn dialogCallback(userdata: ?*anyopaque, filelist: [*c]const [*c]const u8, filte
     const app: *App = @ptrCast(@alignCast(userdata));
     const s = &app.data;
     s.dialog_len = 0;
+    s.dialog_left_out = 0;
     if (filelist != null) {
         var i: usize = 0;
         while (filelist[i] != null) : (i += 1) {
             const p = std.mem.span(filelist[i]);
-            if (s.dialog_len + p.len + 1 > s.dialog_paths.len) break;
+            if (s.dialog_len + p.len + 1 > s.dialog_paths.len) {
+                s.dialog_left_out += 1;
+                continue;
+            }
             @memcpy(s.dialog_paths[s.dialog_len..][0..p.len], p);
             s.dialog_paths[s.dialog_len + p.len] = 0;
             s.dialog_len += p.len + 1;
@@ -239,14 +270,42 @@ fn dialogCallback(userdata: ?*anyopaque, filelist: [*c]const [*c]const u8, filte
     if (s.dialog_len > 0) s.dialog_ready.store(true, .release) else s.dialog_open.store(false, .release);
 }
 
-/// What a dialog answered. Call once per UI frame.
+/// What a dialog answered, and files that failed. Call once per UI frame.
 pub fn update(app: *App) void {
     const s = &app.data;
+    for (s.sources.items) |a| tellFailure(app, a);
     if (!s.dialog_ready.load(.acquire)) return;
-    var it = std.mem.tokenizeScalar(u8, s.dialog_paths[0..s.dialog_len], 0);
-    while (it.next()) |path| if (!offerFolder(app, path)) attach(app, path);
+    // Another file may have been opened meanwhile.
+    if (s.dialog_document == app.documents_opened) {
+        var it = std.mem.tokenizeScalar(u8, s.dialog_paths[0..s.dialog_len], 0);
+        while (it.next()) |path| if (!offerFolder(app, path)) attach(app, path);
+        if (s.dialog_left_out > 0) app.fail("Too many files at once: {d} not attached", .{s.dialog_left_out});
+    }
     s.dialog_ready.store(false, .release);
     s.dialog_open.store(false, .release);
+}
+
+/// Once.
+fn tellFailure(app: *App, a: *Attached) void {
+    if (a.told) return;
+    const err, const rows = blk: {
+        a.lock();
+        defer a.unlock();
+        break :blk switch (a.state) {
+            .failed => |e| .{ e, a.table.rows },
+            else => return,
+        };
+    };
+    a.told = true;
+    app.fail("{s}: {s} ({d} rows read)", .{ std.fs.path.basename(a.path), reason(err), rows });
+}
+
+fn reason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NotATable => "no line of it is a row",
+        error.FieldsChanged => "its columns change halfway",
+        else => @errorName(err),
+    };
 }
 
 // ------------------------------------------------------------ panel
@@ -326,7 +385,7 @@ fn sourceTree(app: *App, a: *Attached) bool {
     switch (a.state) {
         .reading => ui.textDisabled("{s}, reading: {d} %", .{ t.kind.label(), if (a.size > 0) a.read * 100 / a.size else 0 }),
         .done => ui.textDisabled("{s}, {d} rows", .{ t.kind.label(), t.rows }),
-        .failed => |e| ui.textWrapped("{s}, {d} rows, then: {t}", .{ t.kind.label(), t.rows, e }),
+        .failed => |e| ui.textWrapped("{s}, {d} rows, then: {s}", .{ t.kind.label(), t.rows, reason(e) }),
     }
     if (t.skipped > 0) ui.textWrapped("{d} line{s} skipped: not rows, or cut short", .{ t.skipped, if (t.skipped == 1) "" else "s" });
     if (t.rewinds > 0) ui.textWrapped("Time went back {d} time{s}: later rows were kept", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
@@ -367,6 +426,6 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
     if (c.igCheckbox(label.ptr, &on)) s.toggleLane(app.gpa, a, k) catch |e| app.fail("Could not show {s}: {t}", .{ name, e });
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());
-        _ = c.igCheckbox("points", &s.lanes.items[i].points);
+        _ = c.igCheckbox("points##switch", &s.lanes.items[i].points);
     }
 }

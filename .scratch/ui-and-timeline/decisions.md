@@ -88,7 +88,7 @@ Lanes
   with the same unit and source.
 - At most a left and a right y axis, coloured like their series.
 - The panel resizes (up to about two thirds of the window) and scrolls; lanes have
-  their own height and collapse. The energy plot is the first lane.
+  their own height and collapse. The energy is above the lanes.
 - Ctrl+wheel zooms at the cursor, up is in; the wheel alone scrolls the plots (the
   wheel alone zoomed for a while, until there were several plots). While
   playing, the plot moves steadily under the playhead. Shift+wheel and middle drag pan, an

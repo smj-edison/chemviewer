@@ -382,8 +382,8 @@ file positions.
 Shift, a sideways swipe or a middle drag pans; the wheel alone scrolls through the
 plots. (For a while the wheel alone zoomed, as in Blender; with several plots it is
 needed for scrolling.) The frame axis and its marks stay in view. Zooming, there and in the 3D view, goes by the hand (up is in) even
-if scrolling is set to be natural; panning follows the setting. A strip, a slider and
-a button do everything without modifiers. While playing, the playhead runs to
+if scrolling is set to be natural; panning follows the setting. A strip and
+a slider do everything without modifiers. While playing, the playhead runs to
 the middle and the plot then moves steadily under it, unless the user panned away.
 By hand, the plot moves only as far as needed.
 Only atom positions are ever interpolated, to make trajectories easier to watch;
@@ -391,3 +391,12 @@ values aren't, and are drawn as steps: each until the next frame. At least ten
 frames are in view. A value scale is that of the whole run and changes only when the user
 fits it, so a height always means the same value. The window's arithmetic, including
 the wheel, is in `data/window.zig`.
+
+### D28 — Attached data
+*Decided and implemented 2026-11-24.* Sources are read in the background, under a lock
+held for a few lines at a time, and never changed. A file that fails halfway keeps what
+was read, where it was. After a rewind later rows win. Which frame a row belongs to is
+guessed from the number of rows, and said to be a guess, until there is better evidence.
+Folders only offer files; the user picks. Data goes with the trajectory it was
+attached to, and so does an open dialog's answer. Parsing, alignment and reading
+values are in `data/`.

@@ -205,7 +205,7 @@ fn expectSound(w: Window, n: usize) !void {
     try testing.expect(seen >= @as(f64, @floatFromInt(@min(n, 10))));
 }
 
-test "whatever is done to a window, it stays within the trajectory and shows two frames" {
+test "whatever is done to a window, it stays within the trajectory and shows ten frames" {
     var prng: std.Random.DefaultPrng = .init(1);
     const r = prng.random();
     for (sizes) |n| {

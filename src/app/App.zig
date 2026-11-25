@@ -54,7 +54,7 @@ loop_playback: bool = true,
 /// Right-drag scrubbing on the timeline (null = not scrubbing): pixels moved
 /// that don't add up to a whole frame yet.
 fine_scrub: ?f32 = null,
-/// Frame last scrubbed to by the current drag on the energy plot.
+/// Frame last scrubbed to by the current drag on the timeline.
 plot_drag: ?usize = null,
 timeline: plot_mod.State = .{},
 data: data_mod.State = .{},
@@ -3727,6 +3727,99 @@ test "data is attached, given lanes, removed, and goes with the file" {
     t.app.closeDocument();
     data_mod.attach(&t.app, mol);
     try expectEqual(.refusal, t.app.messages.last.?.kind);
+}
+
+test "attaching that fails says why and leaves everything as it was" {
+    var t: TestApp = try .init(11);
+    defer t.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "good", .data = "a b\n1 2\n3 4\n" });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "notes.txt", .data = "Some words here.\nAnd some more.\n" });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "half", .data = "#! FIELDS time x\n0 1\n#! FIELDS time y\n" });
+    var buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var path_buf: [160]u8 = undefined;
+    const s = &t.app.data;
+
+    data_mod.attach(&t.app, try std.fmt.bufPrint(&path_buf, "{s}/notes.txt", .{dir}));
+    try expectEqual(.refusal, t.app.messages.last.?.kind);
+    data_mod.attach(&t.app, dir);
+    try expectEqual(.refusal, t.app.messages.last.?.kind);
+    data_mod.attach(&t.app, "no/such/file");
+    try expectEqual(.failure, t.app.messages.last.?.kind);
+    try expectEqual(0, s.sources.items.len);
+
+    // A file that fails later is named, once.
+    data_mod.attach(&t.app, try std.fmt.bufPrint(&path_buf, "{s}/half", .{dir}));
+    for (0..5000) |_| {
+        if (!s.reading()) break;
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    data_mod.update(&t.app);
+    try expectEqual(.failure, t.app.messages.last.?.kind);
+    try std.testing.expectEqualStrings("half: its columns change halfway (1 rows read)", t.app.messages.last.?.text());
+    t.app.messages = .{};
+    data_mod.update(&t.app);
+    try expect(t.app.messages.last == null);
+    s.detach(0);
+
+    // Running out of memory anywhere.
+    const good = try std.fmt.bufPrint(&path_buf, "{s}/good", .{dir});
+    data_mod.drop(&t.app, dir);
+    const offered = s.offered.items.len;
+    try expect(offered > 0);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(TestApp.gpa, .{ .fail_index = fail_index });
+        t.app.gpa = failing.allocator();
+        data_mod.drop(&t.app, dir);
+        t.app.gpa = TestApp.gpa;
+        try expectEqual(offered, s.offered.items.len);
+        if (!failing.has_induced_failure) break;
+    }
+    var attached = false;
+    for (0..20) |i| {
+        var failing: std.testing.FailingAllocator = .init(TestApp.gpa, .{ .fail_index = i });
+        t.app.gpa = failing.allocator();
+        data_mod.attach(&t.app, good);
+        if (s.sources.items.len > 0) {
+            for (0..5000) |_| {
+                if (!s.reading()) break;
+                try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            s.detach(0);
+            attached = true;
+        } else try expectEqual(.failure, t.app.messages.last.?.kind);
+        t.app.gpa = TestApp.gpa;
+    }
+    try expect(attached);
+
+    data_mod.attach(&t.app, good);
+    var failing: std.testing.FailingAllocator = .init(TestApp.gpa, .{ .fail_index = 0 });
+    s.lanes.clearAndFree(TestApp.gpa);
+    try std.testing.expectError(error.OutOfMemory, s.toggleLane(failing.allocator(), s.sources.items[0], 1));
+    try expectEqual(0, s.lanes.items.len);
+}
+
+test "a data dialog's answer isn't for a file opened meanwhile" {
+    var t: TestApp = try .init(11);
+    defer t.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "good", .data = "a b\n1 2\n" });
+    const s = &t.app.data;
+    for ([_]bool{ false, true }) |reopened| {
+        s.dialog_document = t.app.documents_opened;
+        const path = try std.fmt.bufPrint(&s.dialog_paths, ".zig-cache/tmp/{s}/good\x00", .{&tmp.sub_path});
+        s.dialog_len = path.len;
+        s.dialog_open.store(true, .release);
+        s.dialog_ready.store(true, .release);
+        if (reopened) try t.open(5);
+        data_mod.update(&t.app);
+        try expectEqual(@as(usize, if (reopened) 0 else 1), s.sources.items.len);
+        try expect(!s.dialog_open.load(.acquire));
+    }
 }
 
 test "the timeline's window: a new file's, following, and pans that hold" {

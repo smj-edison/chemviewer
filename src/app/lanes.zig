@@ -19,33 +19,22 @@ fn color(app: *const App, i: usize) u32 {
 /// What the lane's height stands for. Null if no value is known.
 pub fn scaleOf(lane: Lane) ?Scale {
     if (lane.fitted) |s| return s;
-    const a = lane.source;
-    a.lock();
-    defer a.unlock();
-    const r = a.pyramid(lane.column).range(a.table.columns[lane.column].values.items, 0, a.table.rows);
+    return asScale(lane.source.rangeOf(lane.column));
+}
+
+fn asScale(r: cv.pyramid.Range) ?Scale {
     return if (r.known()) .{ .lo = r.lo, .hi = r.hi } else null;
 }
 
 /// What is in view, as a scale. Null if nothing is known there.
 pub fn scaleInView(app: *App, lane: Lane) ?Scale {
-    const a = lane.source;
-    a.lock();
-    defer a.unlock();
-    const al = a.aligned(app.doc.?.frameCount());
     const w = app.timeline.window;
-    const first = al.rowAt(w.lo, a.table.rows) orelse 0;
-    const end = al.rowFrom(w.hi, a.table.rows);
-    const r = a.pyramid(lane.column).range(a.table.columns[lane.column].values.items, first, @max(end, first));
-    return if (r.known()) .{ .lo = r.lo, .hi = r.hi } else null;
+    return asScale(lane.source.rangeIn(lane.column, w.lo, w.hi, app.doc.?.frameCount()));
 }
 
 /// The value at `frame`: that of the last row at or before it.
 pub fn valueAt(app: *App, lane: Lane, frame: f64) ?f64 {
-    const a = lane.source;
-    a.lock();
-    defer a.unlock();
-    const row = a.aligned(app.doc.?.frameCount()).rowAt(frame, a.table.rows) orelse return null;
-    return a.table.columns[lane.column].values.items[row];
+    return lane.source.valueAt(lane.column, frame, app.doc.?.frameCount());
 }
 
 pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h: f32, head: f64) void {
@@ -96,7 +85,7 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
 fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, col: u32) void {
     const rows = values.len;
     const first = al.rowAt(axis.window.lo, rows) orelse 0;
-    const end = @min(al.rowFrom(axis.window.hi, rows) + 1, rows);
+    const end = al.rowsTo(axis.window.hi, rows);
     if (end <= first) return;
     const last: f64 = @floatFromInt(n -| 1);
     if (end - first <= @as(usize, @intFromFloat(@max(axis.width, 1)))) {
@@ -124,9 +113,11 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
     }
     var prev: ?[2]f32 = null;
     var row = first;
-    for (0..@intFromFloat(axis.width)) |k| {
+    const cols: usize = @intFromFloat(axis.width);
+    for (0..cols) |k| {
         const x = axis.x0 + @as(f32, @floatFromInt(k)) + 0.5;
-        const next = al.rowFrom(axis.window.fromX(x + 0.5, axis.x0, axis.width), rows);
+        // The last column has what is at the very end, too.
+        const next = if (k + 1 == cols) end else al.rowFrom(axis.window.fromX(x + 0.5, axis.x0, axis.width), end);
         defer row = @max(row, next);
         if (next <= row) continue;
         const r = pyramid.range(values, row, next);

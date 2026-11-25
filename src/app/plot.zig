@@ -1,4 +1,4 @@
-//! The timeline's plot: energies over the visible window of frames, the playhead
+//! The timeline's plots: the energy and the lanes over the visible window of frames, the playhead
 //! and marks, the strip under it that shows where the window is, and the zoom
 //! controls. Everything that takes a modifier key also works on the strip.
 const std = @import("std");
@@ -292,8 +292,11 @@ fn plot(app: *App, d: *App.Document) void {
     const active = c.igIsItemActive() or axis_active;
     const mouse = c.igGetMousePos();
 
+    // Also over the value boxes, but not the scroll bar.
+    const over = hovered or (c.igIsWindowHovered(0) and mouse.x < outer0.x + outer_w - bar_w);
+
     // Pan and zoom first, so that everything below is drawn where it ends up.
-    if (hovered) {
+    if (over) {
         s.hovered = true;
         wheel(s, .{ .window = s.window, .x0 = p0.x, .width = w }, n);
         if (c.igIsMouseClicked_Bool(c.ImGuiMouseButton_Middle, false)) s.pan_x = mouse.x;
@@ -390,8 +393,10 @@ fn plot(app: *App, d: *App.Document) void {
         if (c.igBeginTooltip()) {
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}", .{ i + 1, e, unit orelse "" }) else ui.text("frame {d}", .{i + 1});
             for (app.data.lanes.items) |lane| {
+                // Names never change, so it needn't be locked for them.
                 const name = lane.source.table.columns[lane.column].name;
-                if (lanes.valueAt(app, lane, @floatFromInt(i))) |v| ui.text("{s} = {d:.8}", .{ name, v }) else ui.text("{s} = -", .{name});
+                const file = std.fs.path.basename(lane.source.path);
+                if (lanes.valueAt(app, lane, @floatFromInt(i))) |v| ui.text("{s}: {s} = {d:.8}", .{ file, name, v }) else ui.text("{s}: {s} = -", .{ file, name });
             }
             for (marks) |m| if (m.index == i) ui.text("{s}", .{if (m.unsaved) "edited, not saved" else "edited, saved"});
             c.igEndTooltip();
