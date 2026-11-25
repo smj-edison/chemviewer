@@ -24,6 +24,7 @@ pub fn draw(app: *App, h: f32) void {
 
     const d = &(app.doc orelse return);
     const n = d.frameCount();
+    app.timeline.updateCoord(app, d);
 
     // Transport controls, greyed out when there is nothing to step through.
     c.igBeginDisabled(n < 2);
@@ -51,6 +52,22 @@ pub fn draw(app: *App, h: f32) void {
     c.igSameLine(0, -1);
     ui.text("/ {d}", .{n});
     c.igSameLine(0, -1);
+    if (app.timeline.coord) |*x| {
+        // As it is in the file, and where.
+        var buf: [128]u8 = undefined;
+        const s = plot.coordValue(app, x, @floatFromInt(d.current), &buf);
+        var text: [129]u8 = undefined;
+        @memcpy(text[0..s.len], s);
+        text[s.len] = 0;
+        c.igSetNextItemWidth(c.igGetFontSize() * 9);
+        _ = c.igInputText("##coordinate", &text, s.len + 1, c.ImGuiInputTextFlags_ReadOnly | c.ImGuiInputTextFlags_AutoSelectAll, null, null);
+        if (c.igBeginItemTooltip()) {
+            ui.text("Where this frame is on the axis, from the last row at or before it:", .{});
+            ui.text("{s}", .{plot.coordText(app, x, @floatFromInt(d.current), &buf)});
+            c.igEndTooltip();
+        }
+        c.igSameLine(0, -1);
+    }
     c.igSetNextItemWidth(c.igGetFontSize() * 10);
     _ = c.igSliderFloat("##fps", &app.fps, 1, 240, "%.0f fps", c.ImGuiSliderFlags_Logarithmic);
     c.igSameLine(0, -1);

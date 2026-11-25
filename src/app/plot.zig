@@ -9,6 +9,8 @@ const App = @import("App.zig");
 const lanes = @import("lanes.zig");
 const data_mod = @import("data.zig");
 const Window = cv.window.Window;
+pub const Axis = cv.axis.Axis;
+const Coordinate = cv.axis.Coordinate;
 const Envelope = cv.envelope.Envelope;
 const Scale = cv.envelope.Scale;
 const Ticks = cv.envelope.Ticks;
@@ -36,12 +38,82 @@ pub const State = struct {
     strip_env: Envelope = .{},
     /// The energy scale the user fitted (null = that of the whole trajectory).
     fitted: ?Scale = null,
+    /// What the axis measures (null = frames), and what it was made from.
+    coord: ?Coordinate = null,
+    coord_key: ?CoordKey = null,
+    /// Counts its changes.
+    coord_changes: u64 = 0,
+
+    const CoordKey = struct { column: data_mod.Column, rows: usize, rewinds: usize, offset: f64, per: f64, document: u64 };
 
     const Part = enum { lo, hi, window };
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+        s.dropCoord(gpa);
         s.plot_env.deinit(gpa);
         s.strip_env.deinit(gpa);
+    }
+
+    fn dropCoord(s: *State, gpa: std.mem.Allocator) void {
+        if (s.coord) |*x| x.deinit(gpa) else return;
+        s.coord = null;
+        s.coord_key = null;
+        s.coord_changes += 1;
+    }
+
+    pub fn axis(s: *const State, x0: f32, width: f32) Axis {
+        return .{ .window = s.window, .x0 = x0, .width = width, .coord = if (s.coord) |*x| x else null };
+    }
+
+    /// Where a position among the frames is on the axis, if it is.
+    fn place(s: *const State, position: f64) ?f64 {
+        return s.axis(0, 1).place(position);
+    }
+
+    /// Make the axis what `app.data.axis` says, if it can be; or it says why not. Call
+    /// before anything is drawn: the source may be gone.
+    pub fn updateCoord(s: *State, app: *App, d: *const App.Document) void {
+        const n = d.frameCount();
+        const old = if (s.coord_key) |k| k.column else null;
+        s.remake(app, n);
+        const new = if (s.coord_key) |k| k.column else null;
+        if (std.meta.eql(old, new)) return;
+        // Other places: everything in view, to begin with.
+        s.window = .all(n);
+        s.grab = null;
+        s.pan_x = null;
+        s.last_head = s.place(playhead(app, d)) orelse 0;
+    }
+
+    fn remake(s: *State, app: *App, n: usize) void {
+        const want = app.data.axis orelse return if (s.coord != null) s.dropCoord(app.gpa);
+        const a = want.source;
+        a.lock();
+        defer a.unlock();
+        const at = a.aligned(n);
+        const key: CoordKey = .{ .column = want, .rows = a.table.rows, .rewinds = a.table.rewinds, .offset = at.offset, .per = at.frames_per_row, .document = app.documents_opened };
+        const has_unit = a.table.time != want.column or a.unit.unit != null;
+        if (has_unit) if (s.coord_key) |k| if (std.meta.eql(k, key)) return;
+        const name = a.table.columns[want.column].name;
+        const made = a.coordinate(app.gpa, want.column, n) catch |e| {
+            app.data.axis = null;
+            s.dropCoord(app.gpa);
+            return app.fail("Could not make {s} the axis: {t}", .{ name, e });
+        };
+        s.dropCoord(app.gpa);
+        switch (made) {
+            .ok => |x| {
+                s.coord = x;
+                s.coord_key = key;
+                s.coord_changes += 1;
+            },
+            // Later, then.
+            .refused => |r| if (r != .reading) {
+                app.data.axis = null;
+                var buf: [64]u8 = undefined;
+                app.refuse("{s} can't be the axis: {s}", .{ name, r.write(&buf) });
+            },
+        }
     }
 
     /// The energy scale changes only when the user fits it, so that a height
@@ -67,10 +139,12 @@ pub const State = struct {
         } else if (app.plot_drag == null and s.grab == null) {
             // Not while dragging: it would run away under the mouse. Pausing
             // moves the playhead too, as part of playing.
-            s.window = s.window.following(s.last_head, playhead(app, d), app.playing or s.was_playing, n);
+            if (s.place(playhead(app, d))) |now| {
+                s.window = s.window.following(s.last_head, now, app.playing or s.was_playing, n);
+            }
         }
         s.was_playing = app.playing;
-        s.last_head = playhead(app, d);
+        s.last_head = s.place(playhead(app, d)) orelse s.last_head;
     }
 };
 
@@ -141,8 +215,8 @@ fn tickCount() usize {
     return @intFromFloat(@max(plotHeight() / (c.igGetFontSize() * 1.4), 2));
 }
 
-fn ticksWidth(scale: Scale) f32 {
-    const t: Ticks = .of(scale, tickCount());
+fn ticksWidth(scale: Scale, most: usize) f32 {
+    const t: Ticks = .of(scale, most);
     var widest: f32 = 0;
     for (0..t.count) |i| {
         var buf: [64]u8 = undefined;
@@ -156,14 +230,122 @@ fn ticksWidth(scale: Scale) f32 {
 fn gutter(app: *App) f32 {
     var widest: f32 = 0;
     if (app.data.show_energy) if (app.timeline.scale()) |s| {
-        widest = ticksWidth(s);
+        widest = ticksWidth(s, tickCount());
     };
     for (app.data.lanes.items) |l| if (lanes.scaleOf(l)) |s| {
-        widest = @max(widest, ticksWidth(s));
+        widest = @max(widest, ticksWidth(s, tickCount()));
     };
     // In steps, so that it seldom moves.
     const fs = c.igGetFontSize();
+    var buf: [64]u8 = undefined;
+    widest = @max(widest, c.igCalcTextSize(axisName(app, &buf).ptr, null, false, -1).x);
     return @ceil((widest + 0.8 * fs) / fs) * fs;
+}
+
+/// Energies, where the axis has their frames.
+const Placed = struct {
+    stream: *cv.stream.FrameStream,
+    axis: Axis,
+
+    pub fn energy(p: *const Placed, i: usize) ?f64 {
+        return p.stream.energy(i);
+    }
+
+    pub fn place(p: *const Placed, i: usize) ?f64 {
+        return p.axis.place(@floatFromInt(i));
+    }
+
+    pub fn frames(p: *const Placed, _: Window, n: usize) [2]usize {
+        return p.axis.frames(n);
+    }
+};
+
+/// For the menu's button; short.
+fn axisName(app: *const App, buf: []u8) [:0]const u8 {
+    const k = app.timeline.coord_key orelse return "frame";
+    const a = k.column.source;
+    const name = lanes.cut(a.table.columns[k.column.column].name, 10);
+    return (if (a.unitOf(k.column.column)) |u| ui.printZ(buf, "{s} ({s})", .{ name, lanes.cut(u, 8) }) else ui.printZ(buf, "{s}", .{name})) catch "axis";
+}
+
+/// What the axis is at a position, exactly as in the file.
+pub fn coordValue(app: *const App, x: *const Coordinate, position: f64, buf: []u8) []const u8 {
+    const k = app.timeline.coord_key.?.column;
+    const row = x.row(position) orelse return "-";
+    return std.fmt.bufPrint(buf, "{d} {s}", .{ x.values[row], lanes.cut(k.source.unitOf(k.column) orelse "", 20) }) catch "";
+}
+
+/// The same, and which row's.
+pub fn coordText(app: *const App, x: *const Coordinate, position: f64, buf: []u8) []const u8 {
+    const row = x.row(position) orelse return "none before the first row";
+    var value: [128]u8 = undefined;
+    return std.fmt.bufPrint(buf, "{s} (row at frame {d})", .{ coordValue(app, x, position, &value), x.at.frameOf(row) + 1 }) catch "";
+}
+
+/// What the axis can be, and what it can't and why.
+fn axisMenu(app: *App, n: usize) void {
+    var buf: [64]u8 = undefined;
+    const label = axisName(app, &buf);
+    c.igPushID_Str("axis menu");
+    defer c.igPopID();
+    if (c.igSmallButton(label.ptr)) _ = c.igOpenPopup_Str("choose", 0);
+    if (app.timeline.coord_key) |k| {
+        var tip: [400]u8 = undefined;
+        const col = k.column.source.table.columns[k.column.column].name;
+        ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames are at the value of the last row at or before them; nothing is interpolated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(k.column.source.path), 80) }) catch "");
+    } else ui.tooltip("The axis is the frame number. Click for another.");
+    if (!c.igBeginPopup("choose", 0)) return;
+    defer c.igEndPopup();
+    const s = &app.data;
+    if (c.igSelectable_Bool("frame", s.axis == null, 0, ui.v2(0, 0))) s.axis = null;
+    for (s.sources.items, 0..) |a, i| {
+        c.igPushID_Int(@intCast(i));
+        defer c.igPopID();
+        a.lock();
+        defer a.unlock();
+        c.igSeparator();
+        ui.textDisabled("{s}", .{std.fs.path.basename(a.path)});
+        for (a.table.columns, 0..) |col, k| {
+            c.igPushID_Int(@intCast(k));
+            defer c.igPopID();
+            const refused = a.refusal(k, n);
+            var why: [64]u8 = undefined;
+            var line: [256]u8 = undefined;
+            const unit = a.unitOf(k);
+            const words = ui.printZ(&line, "{s}{s}{s}{s}{s}{s}", .{
+                lanes.cut(col.name, 80),           if (unit != null) " (" else "",
+                lanes.cut(unit orelse "", 20),     if (unit != null) ")" else "",
+                if (refused != null) ": " else "", if (refused) |r| r.write(&why) else "",
+            }) catch continue;
+            const chosen = if (s.axis) |x| x.source == a and x.column == k else false;
+            const flags: c_int = if (refused != null) c.ImGuiSelectableFlags_Disabled else 0;
+            if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) s.axis = .{ .source = a, .column = k };
+        }
+    }
+}
+
+/// Round values along the axis.
+fn valueTicks(dl: *c.ImDrawList, axis: Axis, y: f32, col: u32) void {
+    const x = axis.coord.?;
+    const fs = c.igGetFontSize();
+    const ends = [_]f64{ x.valueOf(axis.window.lo), x.valueOf(axis.window.hi) };
+    const scale: Scale = .{ .lo = @min(ends[0], ends[1]), .hi = @max(ends[0], ends[1]) };
+    var most: usize = @intFromFloat(@max(axis.width / (6 * fs), 2));
+    var t: Ticks = .of(scale, most);
+    // Fewer, if their labels are long.
+    while (most > 2 and (ticksWidth(scale, most) + fs) * @as(f32, @floatFromInt(t.count)) > axis.width) {
+        most = @max(most / 2, 2);
+        t = .of(scale, most);
+    }
+    for (0..t.count) |i| {
+        var buf: [64]u8 = undefined;
+        const label = t.print(&buf, i) catch continue;
+        const px = axis.window.toX(x.placeOf(t.value(i)), axis.x0, axis.width);
+        c.ImDrawList_AddLine(dl, ui.v2(px, y), ui.v2(px, y + fs * 0.25), col, 1, 0);
+        const lw = c.igCalcTextSize(label.ptr, null, false, -1).x;
+        const lx = std.math.clamp(px - lw / 2, axis.x0, @max(axis.x0 + axis.width - lw, axis.x0));
+        c.ImDrawList_AddText_Vec2(dl, ui.v2(lx, y + fs * 0.2), col, label.ptr, null);
+    }
 }
 
 /// Round values left of a plot, and faint lines across it.
@@ -183,22 +365,6 @@ pub fn valueAxis(dl: *c.ImDrawList, scale: Scale, axis: Axis, top: f32, h: f32) 
     }
 }
 
-/// Where the frames are on screen.
-pub const Axis = struct {
-    window: Window,
-    x0: f32,
-    width: f32,
-
-    fn x(a: Axis, frame: usize) f32 {
-        return a.window.toX(@floatFromInt(frame), a.x0, a.width);
-    }
-
-    /// The nearest of `n` frames.
-    fn frameAt(a: Axis, px: f32, n: usize) usize {
-        return @min(a.window.frameAt(px, a.x0, a.width), n - 1);
-    }
-};
-
 const Mark = cv.edit.EditSession.Mark;
 
 /// The mark within `reach` of x, the nearest one. Many frames can share a pixel,
@@ -207,8 +373,7 @@ fn markAt(marks: []const Mark, x: f32, reach: f32, axis: Axis) ?Mark {
     var best: ?Mark = null;
     var best_d = reach;
     for (marks) |m| {
-        if (!axis.window.contains(m.index)) continue;
-        const dist = @abs(axis.x(m.index) - x);
+        const dist = @abs((axis.xOf(m.index) orelse continue) - x);
         if (dist < best_d or (best == null and dist == best_d)) {
             best = m;
             best_d = dist;
@@ -221,7 +386,7 @@ test "the mouse gets to the mark it is on, however many frames share a pixel" {
     const marks = [_]Mark{ .{ .index = 0, .unsaved = true }, .{ .index = 250_123, .unsaved = true }, .{ .index = 250_125, .unsaved = true }, .{ .index = 499_999, .unsaved = false } };
     const n = 500_000;
     const axis: Axis = .{ .window = .all(n), .x0 = 10, .width = 1000 };
-    const x = axis.x(250_123);
+    const x = axis.xOf(250_123).?;
     try std.testing.expectEqual(250_123, markAt(marks[0..2], x + 4, 5, axis).?.index);
     try std.testing.expectEqual(null, markAt(&marks, x + 6, 5, axis));
     try std.testing.expectEqual(0, markAt(&marks, 8, 5, axis).?.index);
@@ -229,8 +394,8 @@ test "the mouse gets to the mark it is on, however many frames share a pixel" {
     try std.testing.expectEqual(null, markAt(&.{}, x, 5, axis));
     // Zoomed in, ones that shared a pixel are apart, and others out of reach.
     const near: Axis = .{ .window = .between(250_100, 250_150, n), .x0 = 10, .width = 1000 };
-    try std.testing.expectEqual(250_123, markAt(&marks, near.x(250_123), 5, near).?.index);
-    try std.testing.expectEqual(250_125, markAt(&marks, near.x(250_125), 5, near).?.index);
+    try std.testing.expectEqual(250_123, markAt(&marks, near.xOf(250_123).?, 5, near).?.index);
+    try std.testing.expectEqual(250_125, markAt(&marks, near.xOf(250_125).?, 5, near).?.index);
     try std.testing.expectEqual(null, markAt(&marks, 10, 5, near));
     // A single frame.
     const one: Axis = .{ .window = .all(1), .x0 = 10, .width = 1000 };
@@ -240,7 +405,7 @@ test "the mouse gets to the mark it is on, however many frames share a pixel" {
 pub fn draw(app: *App, d: *App.Document) void {
     const s = &app.timeline;
     s.follow(app, d);
-    const reach = data_mod.reach(app);
+    const reach = if (s.coord) |*x| x.beyond() else data_mod.reach(app);
     s.window = s.window.reaching(reach[0], reach[1], d.frameCount());
     s.hovered = false;
     plot(app, d);
@@ -279,6 +444,8 @@ fn plot(app: *App, d: *App.Document) void {
     // The frame axis, which stays in view, then the plots, which scroll.
     const axis_top = outer0.y + view_h;
     c.igSetCursorScreenPos(ui.v2(outer0.x, axis_top));
+    // The menu is on it.
+    c.igSetNextItemAllowOverlap();
     _ = c.igInvisibleButton("##axis", ui.v2(outer_w, axisHeight()), 0);
     const on_axis = c.igIsItemHovered(0);
     const axis_active = c.igIsItemActive();
@@ -312,7 +479,7 @@ fn plot(app: *App, d: *App.Document) void {
             s.pan_x = mouse.x;
         } else s.pan_x = null;
     }
-    const axis: Axis = .{ .window = s.window, .x0 = p0.x, .width = w };
+    const axis = s.axis(p0.x, w);
 
     // Marks of edited frames are at the top of the axis.
     const mark_size = markSize();
@@ -334,7 +501,7 @@ fn plot(app: *App, d: *App.Document) void {
     const scanned = d.stream.energiesScanned();
     const cols: usize = @intFromFloat(@max(w, 2));
     const env = &s.plot_env;
-    env.update(app.gpa, .{ .values = scanned, .document = app.documents_opened, .n = n, .window = s.window, .cols = cols }, d.stream);
+    env.update(app.gpa, .{ .values = scanned, .document = app.documents_opened, .n = n, .window = s.window, .cols = cols, .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = axis });
     const unit = d.format.energyUnit();
     const head = playhead(app, d);
     const lanes_top = if (app.data.show_energy) p0.y + h else p0.y;
@@ -360,26 +527,40 @@ fn plot(app: *App, d: *App.Document) void {
 
     // Diff reference marker and playhead.
     if (n > 1) {
-        if (app.diff) |df| if (s.window.contains(df.reference.index)) {
-            const x = axis.x(df.reference.index);
+        if (app.diff) |df| if (axis.xOf(df.reference.index)) |x| {
             const rc = App.reference_color;
             c.ImDrawList_AddLine(dl, ui.v2(x, p0.y), ui.v2(x, p1.y), ui.rgba(rc[0], rc[1], rc[2], 1), 2, 0);
             const label_w = c.igCalcTextSize("ref", null, false, -1).x;
             const label_x = if (x + label_w + 8 > p1.x) x - label_w - 4 else x + 4;
             c.ImDrawList_AddText_Vec2(dl, ui.v2(label_x, outer0.y + view_h - fs - 2), c.igGetColorU32_Col(c.ImGuiCol_Text, 1), "ref", null);
         };
-        if (s.window.containsAt(head)) {
-            const x = s.window.toX(head, axis.x0, axis.width);
+        if (axis.place(head)) |at| if (s.window.containsAt(at)) {
+            const x = s.window.toX(at, axis.x0, axis.width);
             c.ImDrawList_AddLine(dl, ui.v2(x, p0.y), ui.v2(x, p1.y), headColor(app, light), 2, 0);
-        }
+        };
     }
     c.igEndChild();
 
-    ticks(outer_dl, axis, n, axis_top + 2.5 * mark_size, label_col);
+    if (s.coord != null) {
+        valueTicks(outer_dl, axis, axis_top + 2.5 * mark_size, label_col);
+    } else ticks(outer_dl, axis, n, axis_top + 2.5 * mark_size, label_col);
+    if (s.coord) |*x| {
+        const at = blk: {
+            const a = s.coord_key.?.column.source;
+            a.lock();
+            defer a.unlock();
+            break :blk a.aligned(n);
+        };
+        var buf: [128]u8 = undefined;
+        var notes: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);
+        if (!at.confirmed) notes.print("axis position {s}  ", .{at.standing()}) catch {};
+        if (x.first > 0) notes.print("{d} frame{s} before its first row not shown", .{ x.first, if (x.first == 1) "" else "s" }) catch {};
+        buf[notes.end] = 0;
+        c.ImDrawList_AddText_Vec2(outer_dl, ui.v2(p1.x - c.igCalcTextSize(&buf, null, false, -1).x, axis_top), label_col, &buf, null);
+    }
     const mark_col = c.igGetColorU32_Col(c.ImGuiCol_Text, 1);
     for (marks) |m| {
-        if (!s.window.contains(m.index)) continue;
-        const x = axis.x(m.index);
+        const x = axis.xOf(m.index) orelse continue;
         const base = axis_top + 2.2 * mark_size;
         const top = ui.v2(x, base - 2 * mark_size);
         const base_l = ui.v2(x - mark_size, base);
@@ -389,6 +570,8 @@ fn plot(app: *App, d: *App.Document) void {
             c.ImDrawList_AddTriangleFilled(outer_dl, top, base_l, base_r, mark_col);
         } else c.ImDrawList_AddTriangle(outer_dl, top, base_l, base_r, mark_col, 1.5, 0);
     }
+    c.igSetCursorScreenPos(ui.v2(outer0.x, axis_top + 0.2 * fs));
+    axisMenu(app, n);
     // On to what is below, wherever the items above left off.
     c.igSetCursorScreenPos(ui.v2(outer0.x, outer1.y + c.igGetStyle().*.ItemSpacing.y));
     if (hovered and n > 0 and s.pan_x == null) {
@@ -396,6 +579,10 @@ fn plot(app: *App, d: *App.Document) void {
         const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
         if (c.igBeginTooltip()) {
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}", .{ i + 1, e, unit orelse "" }) else ui.text("frame {d}", .{i + 1});
+            if (s.coord) |*x| {
+                var buf: [128]u8 = undefined;
+                ui.text("axis: {s}", .{coordText(app, x, @floatFromInt(i), &buf)});
+            }
             for (app.data.lanes.items) |lane| {
                 // Names never change, so it needn't be locked for them.
                 const name = lane.source.table.columns[lane.column].name;
@@ -422,7 +609,7 @@ fn headColor(app: *const App, light: bool) u32 {
 /// Steps: each frame's value until the next frame, as it is read. With more
 /// frames than pixel columns, a min/max envelope per column.
 fn curve(dl: *c.ImDrawList, d: *App.Document, env: *const Envelope, scale: Scale, axis: Axis, top: f32, h: f32, pad: f32, col: u32) void {
-    const range = axis.window.frames(d.frameCount());
+    const range = axis.frames(d.frameCount());
     if (range[1] - range[0] <= env.min.len) {
         // Where the last step ended.
         var prev_y: ?f32 = null;
@@ -431,10 +618,10 @@ fn curve(dl: *c.ImDrawList, d: *App.Document, env: *const Envelope, scale: Scale
                 prev_y = null;
                 continue;
             };
-            const x = axis.x(i);
+            const x = axis.toX(@floatFromInt(i)) orelse continue;
             const y = yOf(e, scale, top, h, pad);
             if (prev_y) |p| c.ImDrawList_AddLine(dl, ui.v2(x, p), ui.v2(x, y), col, 1, 0);
-            if (i + 1 < d.frameCount()) c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(axis.x(i + 1), y), col, 1, 0);
+            if (i + 1 < d.frameCount()) c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(axis.toX(@floatFromInt(i + 1)) orelse x, y), col, 1, 0);
             // Single frames, once there is room for them.
             if (axis.window.span() * 8 < axis.width) c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 2, col, 0);
             prev_y = y;
@@ -476,7 +663,7 @@ fn ticks(dl: *c.ImDrawList, axis: Axis, n: usize, y: f32, col: u32) void {
     while (number <= n) : (number += step) {
         const i: usize = @intCast(number - 1);
         if (!axis.window.contains(i)) break;
-        const x = axis.x(i);
+        const x = axis.xOf(i) orelse break;
         c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(x, y + fs * 0.25), col, 1, 0);
         const label = ui.printZ(&buf, "{d}", .{number}) catch return;
         const lw = c.igCalcTextSize(label.ptr, null, false, -1).x;
@@ -503,7 +690,8 @@ fn strip(app: *App, d: *App.Document) void {
     _ = c.igInvisibleButton("##strip", ui.v2(outer_w, h), 0);
     const hovered = c.igIsItemHovered(0);
     const mouse = c.igGetMousePos();
-    const whole: Axis = .{ .window = s.window.whole(n), .x0 = outer0.x + inset, .width = @max(outer_w - 2 * inset, 1) };
+    var whole = s.axis(outer0.x + inset, @max(outer_w - 2 * inset, 1));
+    whole.window = s.window.whole(n);
     // At least wide enough to see and grab.
     var x_lo = whole.window.toX(s.window.lo, whole.x0, whole.width);
     var x_hi = whole.window.toX(s.window.hi, whole.x0, whole.width);
@@ -555,15 +743,14 @@ fn strip(app: *App, d: *App.Document) void {
     c.ImDrawList_AddRectFilled(dl, outer0, outer1, c.igGetColorU32_Col(c.ImGuiCol_FrameBg, 1), 3, 0);
     c.ImDrawList_PushClipRect(dl, outer0, outer1, true);
     const env = &s.strip_env;
-    env.update(app.gpa, .{ .values = d.stream.energiesScanned(), .document = app.documents_opened, .n = n, .window = whole.window, .cols = @intFromFloat(@max(whole.width, 2)) }, d.stream);
+    env.update(app.gpa, .{ .values = d.stream.energiesScanned(), .document = app.documents_opened, .n = n, .window = whole.window, .cols = @intFromFloat(@max(whole.width, 2)), .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = whole });
     if (env.scale()) |scale| curve(dl, d, env, scale, whole, outer0.y, h, 3, lineColor(app));
     const cover = c.igGetColorU32_Col(c.ImGuiCol_WindowBg, 0.65);
     c.ImDrawList_AddRectFilled(dl, outer0, ui.v2(x_lo, outer1.y), cover, 0, 0);
     c.ImDrawList_AddRectFilled(dl, ui.v2(x_hi, outer0.y), outer1, cover, 0, 0);
-    if (n > 1) {
-        const x = whole.x(d.current);
+    if (n > 1) if (whole.xOf(d.current)) |x| {
         c.ImDrawList_AddLine(dl, ui.v2(x, outer0.y), ui.v2(x, outer1.y), headColor(app, light), 2, 0);
-    }
+    };
     const edge = c.igGetColorU32_Col(c.ImGuiCol_Text, 0.8);
     c.ImDrawList_AddRect(dl, ui.v2(x_lo, outer0.y + 1), ui.v2(x_hi, outer1.y - 1), edge, 2, 1, 0);
     // Handles, to be seen as such.
@@ -576,8 +763,8 @@ fn strip(app: *App, d: *App.Document) void {
     var level: f32 = @floatCast(s.window.zoomLevel(n));
     if (c.igSliderFloat("##zoom", &level, 0, 1, "zoom", c.ImGuiSliderFlags_NoInput)) {
         // Around the playhead if it is in view.
-        const current: f64 = @floatFromInt(d.current);
-        const at = if (s.window.contains(d.current)) current else s.window.middle();
+        const current = s.place(@floatFromInt(d.current)) orelse s.window.lo - 1;
+        const at = if (s.window.containsAt(current)) current else s.window.middle();
         s.window = s.window.atLevel(level, at, n);
     }
     ui.tooltip("Zoom in around the playhead, or the middle if it is out of view.");

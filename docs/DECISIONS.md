@@ -408,3 +408,13 @@ go past the trajectory, the axis goes with them and is hatched; numbers set by h
 Folders only offer files; the user picks. Data goes with the trajectory it was
 attached to, and so does an open dialog's answer. Parsing, alignment and reading
 values are in `data/`.
+
+### D29 — The timeline's axis
+*Decided and implemented 2026-11-25.* It is the frame, or any column of a source that only
+goes one way, chosen in a menu at its left end, where the others say why not. Nothing is
+interpolated (the user: it gives a false sense of security; only atoms are animated): a
+frame is at the value of the last row at or before it, so frames without a row of their
+own share a place, and those before the first row have none. That holds for time, too,
+whose unit must be known. The mouse goes to the first frame at the nearest place; the
+other frames there are reached by steps. Places run from 0 to the last frame's number, so
+zooming is the same for every axis (`data/axis.zig`).

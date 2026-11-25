@@ -76,6 +76,8 @@ pub const Envelope = struct {
         n: usize,
         window: Window,
         cols: usize,
+        /// Counts whatever changes where frames are.
+        axis: u64 = 0,
     };
 
     pub fn deinit(e: *Envelope, gpa: Allocator) void {
@@ -93,7 +95,8 @@ pub const Envelope = struct {
         return if (e.known()) .{ .lo = e.lo, .hi = e.hi } else null;
     }
 
-    /// Out of memory, it is empty.
+    /// Out of memory, it is empty. `values` may have `place`, where a frame is on the
+    /// axis, and `frames`, those that can be in the window.
     pub fn update(e: *Envelope, gpa: Allocator, key: Key, values: anytype) void {
         if (e.key) |k| if (std.meta.eql(k, key)) return;
         if (e.min.len != key.cols) {
@@ -110,11 +113,13 @@ pub const Envelope = struct {
         if (key.cols == 0) return;
         const w = key.window;
         const top: f64 = @floatFromInt(key.cols - 1);
-        const range = w.frames(key.n);
+        const placed = @hasDecl(std.meta.Child(@TypeOf(values)), "place");
+        const range = if (placed) values.frames(w, key.n) else w.frames(key.n);
         for (range[0]..range[1]) |i| {
-            if (!w.contains(i)) continue;
+            const at: f64 = if (placed) values.place(i) orelse continue else @floatFromInt(i);
+            if (!w.containsAt(at)) continue;
             const v = values.energy(i) orelse continue;
-            const t = if (w.span() > 0) (@as(f64, @floatFromInt(i)) - w.lo) / w.span() else 0;
+            const t = if (w.span() > 0) (at - w.lo) / w.span() else 0;
             const col: usize = @intFromFloat(@floor(std.math.clamp(t, 0, 1) * top));
             e.min[col] = @min(e.min[col], v);
             e.max[col] = @max(e.max[col], v);

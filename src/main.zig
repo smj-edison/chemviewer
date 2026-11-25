@@ -42,6 +42,8 @@ const Args = struct {
     data_len: usize = 0,
     lanes: [16][]const u8 = undefined,
     lanes_len: usize = 0,
+    /// Column that is the axis.
+    axis: ?[]const u8 = null,
     /// First and last visible frame of the timeline, 0-based.
     window: ?[2]f64 = null,
     light: bool = false,
@@ -95,7 +97,7 @@ fn parseArgs(argv: []const []const u8) !Args {
             eql(u8, arg, "--cut") or eql(u8, arg, "--add") or eql(u8, arg, "--fps") or
             eql(u8, arg, "--orbit") or eql(u8, arg, "--zoom") or eql(u8, arg, "--pan") or
             eql(u8, arg, "--backdrop") or eql(u8, arg, "--bg-blur") or eql(u8, arg, "--profile") or
-            eql(u8, arg, "--window") or eql(u8, arg, "--data") or eql(u8, arg, "--lane"))
+            eql(u8, arg, "--window") or eql(u8, arg, "--data") or eql(u8, arg, "--lane") or eql(u8, arg, "--axis"))
         {
             i += 1;
             if (i >= argv.len) return error.MissingArgumentValue;
@@ -115,6 +117,8 @@ fn parseArgs(argv: []const []const u8) !Args {
                 if (len.* == list.len) return error.TooManyDataArguments;
                 list[len.*] = v;
                 len.* += 1;
+            } else if (eql(u8, arg, "--axis")) {
+                a.axis = v;
             } else if (eql(u8, arg, "--window")) {
                 var it = std.mem.splitScalar(u8, v, ',');
                 var ends: [2]f64 = undefined;
@@ -219,7 +223,7 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     const args = parseArgs(argv) catch |e| {
         std.debug.print(
-            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane COLUMN]... [--screenshot OUT.png] [--size WxH]
+            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane COLUMN]... [--axis COLUMN] [--screenshot OUT.png] [--size WxH]
             \\                  [--ui-scale X] [--no-ui] [--light] [--dark] [--cel] [--flat] [--flat-pop] [--aero] [--glass] [--no-liquid]
             \\                  [--play] [--interpolate] [--fps N] [--atom-numbers]
             \\                  [--no-bg-pattern] [--backdrop none|cells|space] [--bg-blur K]
@@ -311,6 +315,11 @@ pub fn main(init: std.process.Init) !void {
     if (args.file) |f| app.openFile(f);
     for (args.data[0..args.data_len]) |path| data_mod.attach(&app, path);
     for (args.lanes[0..args.lanes_len]) |name| if (!try app.data.addLane(gpa, name)) {
+        std.log.err("no column {s} in the data", .{name});
+        return error.NoSuchColumn;
+    };
+
+    if (args.axis) |name| if (!app.data.chooseAxis(name)) {
         std.log.err("no column {s} in the data", .{name});
         return error.NoSuchColumn;
     };

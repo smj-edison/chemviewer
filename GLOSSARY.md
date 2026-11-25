@@ -54,6 +54,9 @@ A source's times, if they go up in equal steps and their unit is known. Other so
 **Lane**:
 One plot of the timeline below the energy, with a series.
 
+**Coordinate**:
+What the timeline's axis measures: the frame, or a series that only goes one way.
+
 **Transaction**:
 One edit of one frame in the making. Nothing changes until it is committed as a geometry step, or it is aborted.
 

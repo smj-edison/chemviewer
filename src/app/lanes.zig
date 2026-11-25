@@ -29,8 +29,7 @@ fn asScale(r: cv.pyramid.Range) ?Scale {
 
 /// What is in view, as a scale. Null if nothing is known there.
 pub fn scaleInView(app: *App, lane: Lane) ?Scale {
-    const w = app.timeline.window;
-    return asScale(lane.source.rangeIn(lane.column, w.lo, w.hi, app.doc.?.frameCount()));
+    return asScale(lane.source.rangeIn(lane.column, app.timeline.axis(0, 1), app.doc.?.frameCount()));
 }
 
 /// The value at `frame`: that of the last row at or before it.
@@ -85,7 +84,7 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
 }
 
 /// Without half a character at its end.
-fn cut(s: []const u8, most: usize) []const u8 {
+pub fn cut(s: []const u8, most: usize) []const u8 {
     if (s.len <= most) return s;
     var end = most;
     while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
@@ -117,7 +116,10 @@ fn outside(dl: *c.ImDrawList, al: cv.alignment.Alignment, rows: usize, n: usize,
     const past = al.beyond(rows, n);
     const last: f64 = @floatFromInt(n -| 1);
     const col = c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 0.35);
-    for ([_][2]f64{ .{ -past[0], 0 }, .{ last, last + past[1] } }) |stretch| {
+    // Rows before the axis has any are nowhere.
+    const before = if (past[0] > 0) axis.place(-past[0]) orelse -axis.window.before else 0;
+    const after = if (past[1] > 0) axis.place(last + past[1]) orelse last else last;
+    for ([_][2]f64{ .{ before, 0 }, .{ last, after } }) |stretch| {
         const lo = @max(stretch[0], axis.window.lo);
         const hi = @min(stretch[1], axis.window.hi);
         if (hi <= lo) continue;
@@ -136,8 +138,10 @@ fn outside(dl: *c.ImDrawList, al: cv.alignment.Alignment, rows: usize, n: usize,
 /// the lowest and highest per column.
 fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, col: u32) void {
     const rows = values.len;
-    const first = al.rowAt(axis.window.lo, rows) orelse 0;
-    const end = al.rowsTo(axis.window.hi, rows);
+    const in_view = axis.rows(al, rows);
+    // The line that comes into view from the left, too.
+    const first = if (axis.coord != null) in_view[0] -| 1 else in_view[0];
+    const end = in_view[1];
     if (end <= first) return;
     // The last row's value holds to the trajectory's end.
     const last = @max(@as(f64, @floatFromInt(n -| 1)), al.frameOf(rows - 1));
@@ -151,12 +155,15 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
                 prev_y = null;
                 continue;
             }
-            const x = axis.window.toX(frame, axis.x0, axis.width);
+            const x = axis.toX(frame) orelse {
+                prev_y = null;
+                continue;
+            };
             const y = plot.yOf(v, scale, top, h, 4);
             if (!lane.points) {
                 if (prev_y) |p| c.ImDrawList_AddLine(dl, ui.v2(x, p), ui.v2(x, y), col, 1, 0);
                 const until = @min(al.frameOf(row + 1), last);
-                c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(axis.window.toX(until, axis.x0, axis.width), y), col, 1, 0);
+                c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(axis.toX(until) orelse x, y), col, 1, 0);
             }
             if (lane.points or roomy) c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 2, col, 0);
             prev_y = y;
@@ -169,7 +176,7 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
     for (0..cols) |k| {
         const x = axis.x0 + @as(f32, @floatFromInt(k)) + 0.5;
         // The last column has what is at the very end, too.
-        const next = if (k + 1 == cols) end else al.rowFrom(axis.window.fromX(x + 0.5, axis.x0, axis.width), end);
+        const next = if (k + 1 == cols) end else @min(axis.rowFrom(x + 0.5, al, rows), end);
         defer row = @max(row, next);
         if (next <= row) continue;
         const r = pyramid.range(values, row, next);
@@ -191,8 +198,8 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
     }
     // The last row's value holds to the trajectory's end.
     if (lane.points or end < rows or !std.math.isFinite(values[rows - 1])) return;
-    const from = @max(al.frameOf(rows - 1), axis.window.lo);
-    const until = @min(last, axis.window.hi);
+    const from = @max(axis.place(al.frameOf(rows - 1)) orelse return, axis.window.lo);
+    const until = @min(axis.place(last) orelse return, axis.window.hi);
     if (until <= from) return;
     const y = plot.yOf(values[rows - 1], scale, top, h, 4);
     c.ImDrawList_AddLine(dl, ui.v2(axis.window.toX(from, axis.x0, axis.width), y), ui.v2(axis.window.toX(until, axis.x0, axis.width), y), col, 1, 0);

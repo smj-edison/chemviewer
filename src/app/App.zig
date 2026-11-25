@@ -3858,6 +3858,68 @@ test "the timeline's window: a new file's, following, and pans that hold" {
     try expectEqual(Window.all(50), s.window);
 }
 
+test "a column as the axis: chosen, kept up, refused, and gone with its file" {
+    const Window = cv.window.Window;
+    var t: TestApp = try .init(41);
+    defer t.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "rc", .data = "s up_down\n0 1\n1 2\n4 1\n5 3\n6 1\n" });
+    var buf: [128]u8 = undefined;
+    const s = &t.app.timeline;
+    const data = &t.app.data;
+    const d = &t.app.doc.?;
+    try t.show(0);
+    s.follow(&t.app, d);
+    data_mod.attach(&t.app, try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/rc", .{&tmp.sub_path}));
+    try expect(data.chooseAxis("s") and !data.chooseAxis("nothing"));
+    for (0..5000) |_| {
+        if (!data.reading()) break;
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    s.window = .between(5, 20, 41);
+    s.updateCoord(&t.app, d);
+    try expectEqual(Window.all(41), s.window);
+    // 10 frames per row: frame 25 is at row 2.
+    var text: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("4  (row at frame 21)", plot_mod.coordText(&t.app, &s.coord.?, 25, &text));
+    const changes = s.coord_changes;
+    s.updateCoord(&t.app, d);
+    try expectEqual(changes, s.coord_changes);
+    // Zoomed in, it stays so when the alignment changes, and follows the playhead.
+    s.window = .between(0, 11, 41);
+    data.sources.items[0].alignment = .byHand(5, 8);
+    s.updateCoord(&t.app, d);
+    try expectEqual(Window{ .lo = 0, .hi = 11 }, s.window);
+    try expectEqual(5, s.coord.?.first);
+    s.follow(&t.app, d); // frame 0 has no place
+    try expectEqual(Window{ .lo = 0, .hi = 11 }, s.window);
+    try t.show(40);
+    s.follow(&t.app, d);
+    try expect(s.window.containsAt(s.coord.?.place(40).?));
+    // What can't be: frames again, and it says why.
+    try expect(data.chooseAxis("up_down"));
+    s.updateCoord(&t.app, d);
+    try expect(s.coord == null and data.axis == null);
+    try std.testing.expectEqualStrings("up_down can't be the axis: turns back at row 3", t.app.messages.last.?.text());
+    // Out of memory.
+    try expect(data.chooseAxis("s"));
+    var failing: std.testing.FailingAllocator = .init(TestApp.gpa, .{ .fail_index = 0 });
+    t.app.gpa = failing.allocator();
+    s.updateCoord(&t.app, d);
+    t.app.gpa = TestApp.gpa;
+    try expect(s.coord == null and data.axis == null);
+    try expectEqual(.failure, t.app.messages.last.?.kind);
+    // Removed.
+    try expect(data.chooseAxis("s"));
+    s.updateCoord(&t.app, d);
+    try expect(s.coord != null);
+    data.detach(0);
+    s.updateCoord(&t.app, d);
+    try expect(s.coord == null);
+    try expectEqual(Window.all(41), s.window);
+}
+
 test "saving during a blend saves the step it plays from" {
     var t: TestApp = try .init(1);
     defer t.deinit();

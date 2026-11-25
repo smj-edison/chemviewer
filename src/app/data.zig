@@ -18,11 +18,18 @@ pub const Lane = struct {
     fitted: ?Scale = null,
 };
 
+pub const Column = struct {
+    source: *Attached,
+    column: usize,
+};
+
 pub const State = struct {
     sources: std.ArrayList(*Attached) = .empty,
     /// From the top, under the energy.
     lanes: std.ArrayList(Lane) = .empty,
     show_energy: bool = true,
+    /// The column that is the axis, or is to be once it is read (null = frames).
+    axis: ?Column = null,
     show_panel: bool = false,
     /// Recognised files of a folder, to choose from. Owned paths.
     offered: std.ArrayList([]u8) = .empty,
@@ -42,6 +49,7 @@ pub const State = struct {
         for (s.sources.items) |a| a.deinit();
         s.sources.clearRetainingCapacity();
         s.lanes.clearRetainingCapacity();
+        s.axis = null;
         s.clearOffered(gpa);
         s.show_energy = true;
     }
@@ -104,8 +112,21 @@ pub const State = struct {
         return false;
     }
 
+    /// The first column of that name as the axis. False if there is none.
+    pub fn chooseAxis(s: *State, name: []const u8) bool {
+        for (s.sources.items) |a| for (a.table.columns, 0..) |*col, k| {
+            if (!std.mem.eql(u8, col.name, name)) continue;
+            s.axis = .{ .source = a, .column = k };
+            return true;
+        };
+        return false;
+    }
+
     pub fn detach(s: *State, i: usize) void {
         const a = s.sources.orderedRemove(i);
+        if (s.axis) |x| if (x.source == a) {
+            s.axis = null;
+        };
         var k = s.lanes.items.len;
         while (k > 0) {
             k -= 1;

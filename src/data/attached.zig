@@ -10,6 +10,9 @@ const Alignment = @import("align.zig").Alignment;
 const Rule = @import("align.zig").Rule;
 const Clock = @import("align.zig").Clock;
 const units = @import("units.zig");
+const Axis = @import("axis.zig").Axis;
+const Coordinate = @import("axis.zig").Coordinate;
+const Refusal = @import("axis.zig").Refusal;
 
 pub const State = union(enum) { reading, done, failed: anyerror };
 
@@ -145,6 +148,30 @@ pub const Attached = struct {
         return r;
     }
 
+    /// Call locked. Why a column can't be the axis, if so.
+    pub fn refusal(a: *const Attached, column: usize, frames: usize) ?Refusal {
+        if (a.notYet(column)) |r| return r;
+        return Coordinate.refusal(a.table.columns[column].values.items, a.aligned(frames), frames);
+    }
+
+    /// Call locked. A column as the axis.
+    pub fn coordinate(a: *const Attached, gpa: Allocator, column: usize, frames: usize) error{OutOfMemory}!Coordinate.Result {
+        if (a.notYet(column)) |r| return .{ .refused = r };
+        return Coordinate.init(gpa, a.table.columns[column].values.items, a.aligned(frames), frames);
+    }
+
+    fn notYet(a: *const Attached, column: usize) ?Refusal {
+        if (a.state == .reading) return .reading;
+        if (a.table.time == column and a.unit.unit == null) return .no_unit;
+        return null;
+    }
+
+    /// What a column is in, if that is known.
+    pub fn unitOf(a: *const Attached, column: usize) ?[]const u8 {
+        if (a.table.time == column) return if (a.unit.unit) |u| @tagName(u) else null;
+        return a.table.columns[column].unit;
+    }
+
     /// Call locked. It is what it is from now on, whatever is found.
     pub fn confirm(a: *Attached, frames: usize) void {
         var al = a.aligned(frames);
@@ -267,14 +294,12 @@ pub const Attached = struct {
         return a.pyramid(column).range(a.table.columns[column].values.items, 0, a.table.rows);
     }
 
-    /// Of what is to be seen of a column from frame `lo` to `hi`.
-    pub fn rangeIn(a: *Attached, column: usize, lo: f64, hi: f64, frames: usize) Range {
+    /// Of what is to be seen of a column.
+    pub fn rangeIn(a: *Attached, column: usize, axis: Axis, frames: usize) Range {
         a.lock();
         defer a.unlock();
-        const al = a.aligned(frames);
-        const first = al.rowAt(lo, a.table.rows) orelse 0;
-        const end = @max(al.rowsTo(hi, a.table.rows), first);
-        return a.pyramid(column).range(a.table.columns[column].values.items, first, end);
+        const rows = axis.rows(a.aligned(frames), a.table.rows);
+        return a.pyramid(column).range(a.table.columns[column].values.items, rows[0], rows[1]);
     }
 
     fn run(a: *Attached) Io.Cancelable!void {
@@ -523,11 +548,11 @@ test "readings: the value at a frame, and the range in view with its last row" {
     try expectEqual(6, a.valueAt(1, 10, 41).?);
     try expectEqual(100, a.valueAt(1, 40, 41).?);
     try expectEqual(null, a.valueAt(1, -1, 41));
-    try expectEqual(100, a.rangeIn(1, 0, 40, 41).hi);
-    try expectEqual(6, a.rangeIn(1, 0, 39, 41).hi);
+    try expectEqual(100, a.rangeIn(1, .{ .window = .{ .lo = 0, .hi = 40 }, .x0 = 0, .width = 1 }, 41).hi);
+    try expectEqual(6, a.rangeIn(1, .{ .window = .{ .lo = 0, .hi = 39 }, .x0 = 0, .width = 1 }, 41).hi);
     // What holds at the left end is in view too.
-    try expectEqual(6, a.rangeIn(1, 15, 18, 41).hi);
-    try expect(!a.rangeIn(1, 31, 35, 41).known());
+    try expectEqual(6, a.rangeIn(1, .{ .window = .{ .lo = 15, .hi = 18 }, .x0 = 0, .width = 1 }, 41).hi);
+    try expect(!a.rangeIn(1, .{ .window = .{ .lo = 31, .hi = 35 }, .x0 = 0, .width = 1 }, 41).known());
     try expectEqual(-7, a.rangeOf(1).lo);
 }
 
@@ -779,4 +804,24 @@ test "the unit of a generic table's time is its header's, if that is one" {
         try expectEqual(null, a.unit.unit);
         try testing.expectEqualStrings(problem, a.unit.problem);
     }
+}
+
+test "a time is an axis once its unit is known, and a column once it is read" {
+    var r: TestRun = try .init(null);
+    defer r.deinit();
+    const a = r.sources[0];
+    try expectEqual(.no_unit, a.refusal(0, 1000).?);
+    try expectEqual(.no_unit, (try a.coordinate(testing.allocator, 0, 1000)).refused);
+    try expectEqual(null, a.unitOf(0));
+    a.unit = .{ .unit = .fs, .origin = .user };
+    try expectEqual(null, a.refusal(0, 1000));
+    try testing.expectEqualStrings("fs", a.unitOf(0).?);
+    try expectEqual(.constant, a.refusal(1, 1000).?);
+    a.state = .reading;
+    try expectEqual(.reading, a.refusal(0, 1000).?);
+    a.state = .done;
+    a.alignment = .byHand(0, 10);
+    var c = (try a.coordinate(testing.allocator, 0, 1000)).ok;
+    defer c.deinit(testing.allocator);
+    try testing.expectApproxEqAbs(50, c.valueOf(c.place(19).?), 1e-9);
 }
