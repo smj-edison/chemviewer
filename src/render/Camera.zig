@@ -11,6 +11,10 @@ const Camera = @This();
 
 target: Vec3 = .{ 0, 0, 0 },
 distance: f32 = 20,
+/// Where the target is drawn, from the view's centre, in units of half the view's
+/// height (y up): so that it can be in the middle of what panels leave free. It stays
+/// there when turning or zooming.
+shift: [2]f32 = .{ 0, 0 },
 rotation: Quat = .identity,
 fovy: f32 = std.math.degreesToRadians(35.0),
 /// Fixed world anchor and size for the background pattern, set on `fit` so
@@ -24,7 +28,8 @@ bg_rotation: Quat = .identity,
 bg_offset: Vec3 = .{ 0, 0, 0 },
 
 pub fn view(c: Camera) Mat4 {
-    return Mat4.translation(.{ 0, 0, -c.distance })
+    const s = c.shiftInView();
+    return Mat4.translation(.{ s[0], s[1], -c.distance })
         .mul(Mat4.fromMat3(c.rotation.toMat3()))
         .mul(Mat4.translation(-c.target));
 }
@@ -46,6 +51,12 @@ pub fn followRigid(c: *Camera, rot: Mat3, from: Vec3, to: Vec3) void {
     // Pattern placement B' = M⁻¹ ∘ B, with M⁻¹(q) = rotᵀ (q - to) + from.
     c.bg_rotation = Quat.fromMat3(rt).mul(c.bg_rotation).normalized();
     c.bg_offset = from + rt.mulVec(c.bg_offset - to);
+}
+
+/// `shift` at the target's distance.
+fn shiftInView(c: Camera) [2]f32 {
+    const k = c.distance * @tan(c.fovy / 2);
+    return .{ c.shift[0] * k, c.shift[1] * k };
 }
 
 pub fn projection(c: Camera, aspect: f32, scene_radius: f32) Mat4 {
@@ -90,18 +101,22 @@ pub fn zoom(c: *Camera, wheel: f32) void {
     c.distance = std.math.clamp(c.distance, 0.5, 1e5);
 }
 
-/// Center on a bounding sphere and back off so it fills what is free of the view:
-/// `room` of its half height, and of its half width (with `aspect`, width over height).
-/// The background pattern stays where it is in the world.
-pub fn reframe(c: *Camera, center: Vec3, radius: f32, room: [2]f32, aspect: f32) void {
+/// The free part of the view: its centre and half its size, in units of half the
+/// view's height, with y up.
+pub const Room = struct { center: [2]f32 = .{ 0, 0 }, half: [2]f32 };
+
+/// Draw a bounding sphere in the middle of `room`, as large as fits. The background
+/// pattern stays where it is in the world.
+pub fn reframe(c: *Camera, center: Vec3, radius: f32, room: Room) void {
     c.target = center;
-    const t = @tan(c.fovy / 2) * @min(room[1], room[0] * aspect);
+    c.shift = room.center;
+    const t = @tan(c.fovy / 2) * @min(room.half[0], room.half[1]);
     c.distance = @max(radius, 1.0) / @sin(std.math.atan(t)) * 1.12;
 }
 
 /// `reframe`, with the background pattern around it.
-pub fn fit(c: *Camera, center: Vec3, radius: f32, room: [2]f32, aspect: f32) void {
-    c.reframe(center, radius, room, aspect);
+pub fn fit(c: *Camera, center: Vec3, radius: f32, room: Room) void {
+    c.reframe(center, radius, room);
     c.bg_anchor = center;
     c.bg_radius = @max(radius, 1.0);
     c.bg_rotation = .identity;
@@ -116,14 +131,15 @@ pub fn ray(c: Camera, x_ndc: f32, y_ndc: f32, aspect: f32) Ray {
     const t = @tan(c.fovy / 2);
     const dir_view = math.normalize(.{ x_ndc * t * aspect, y_ndc * t, -1 });
     const rt = c.rotation.toMat3().transpose();
+    const s = c.shiftInView();
     return .{
-        .origin = rt.mulVec(.{ 0, 0, c.distance }) + c.target,
+        .origin = rt.mulVec(.{ -s[0], -s[1], c.distance }) + c.target,
         .dir = rt.mulVec(dir_view),
     };
 }
 
-test "pick ray passes through projected points" {
-    var cam: Camera = .{ .target = .{ 1, -2, 0.5 }, .distance = 15 };
+test "pick ray passes through projected points, also with the view shifted" {
+    var cam: Camera = .{ .target = .{ 1, -2, 0.5 }, .distance = 15, .shift = .{ 0.3, -0.2 } };
     cam.orbit(140, -60);
     cam.roll(35);
     const aspect: f32 = 1.6;
@@ -156,5 +172,23 @@ test "followRigid keeps every point where it was on screen" {
         try std.testing.expect(math.length(cam.view().transformPoint(p) - before.transformPoint(moved)) < 1e-4);
         // The background pattern does not move on screen.
         try std.testing.expect(math.length(cam.bgView().transformPoint(p) - bg_before.transformPoint(p)) < 1e-4);
+    }
+}
+
+test "the target is drawn where the shift says, whichever way it is turned or how near" {
+    const aspect: f32 = 1.5;
+    for ([_][2]f32{ .{ 0, 0 }, .{ 0.4, -0.3 } }) |shift| {
+        var cam: Camera = .{ .target = .{ 2, 1, -3 }, .distance = 12, .shift = shift };
+        for (0..3) |_| {
+            const vp = cam.projection(aspect, 5).mul(cam.view());
+            var clip: [4]f32 = undefined;
+            const p = cam.target;
+            for (0..4) |row| clip[row] = vp.m[0][row] * p[0] + vp.m[1][row] * p[1] + vp.m[2][row] * p[2] + vp.m[3][row];
+            // In units of half the height: x by the aspect.
+            try std.testing.expectApproxEqAbs(shift[0], clip[0] / clip[3] * aspect, 1e-4);
+            try std.testing.expectApproxEqAbs(shift[1], clip[1] / clip[3], 1e-4);
+            cam.orbit(80, 30);
+            cam.zoom(2);
+        }
     }
 }

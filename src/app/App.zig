@@ -431,7 +431,7 @@ fn appendFragment(app: *App, frag: Frame) !void {
     const sp = app.screenProjector();
     for (f.positions[first..]) |p| {
         if (sp.toScreen(p)) |q| if (q.x >= 0 and q.y >= 0 and q.x <= sp.w and q.y <= sp.h) continue;
-        if (app.boundingSphere()) |s| app.camera.reframe(s.center, s.radius, app.room(), app.aspect());
+        if (app.boundingSphere()) |s| app.camera.reframe(s.center, s.radius, app.room());
         break;
     }
     app.inform("Pasted {d} atom{s} as a fragment{s}", .{
@@ -725,19 +725,15 @@ pub fn blendTime(app: *const App) f32 {
 
 pub fn fitCamera(app: *App) void {
     const s = app.boundingSphere() orelse return;
-    app.camera.fit(s.center, s.radius, app.room(), app.aspect());
+    app.camera.fit(s.center, s.radius, app.room());
 }
 
-fn aspect(app: *const App) f32 {
-    const ws = app.windowSize();
-    return ws[0] / ws[1];
-}
-
-/// What panels leave free around the window's centre, as shares of its halves.
-fn room(app: *const App) [2]f32 {
+/// What panels leave free of the window.
+fn room(app: *const App) Camera.Room {
     const ws = app.windowSize();
     const r = cv.fit_room.of(ws[0], ws[1], app.covered[0..app.covered_len]);
-    return .{ r.x, r.y };
+    const half_h = ws[1] / 2;
+    return .{ .center = .{ r.center[0] / half_h, -r.center[1] / half_h }, .half = .{ r.half[0] / half_h, r.half[1] / half_h } };
 }
 
 /// The window being drawn covers part of the view. Call between its Begin and End.

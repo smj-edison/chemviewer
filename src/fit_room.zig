@@ -4,14 +4,15 @@ const std = @import("std");
 
 pub const Rect = struct { x0: f32, y0: f32, x1: f32, y1: f32 };
 
-/// Half the free width and height around the centre, as shares of the window's halves.
-pub const Room = struct { x: f32, y: f32 };
+/// The free part of the window, in pixels: its centre, from the window's, with y down,
+/// and half its width and height.
+pub const Room = struct { center: [2]f32, half: [2]f32 };
 
-/// Never less than this, even under many panels.
+/// Never less than this share of the window, even under many panels.
 const least = 0.3;
 
 pub fn of(width: f32, height: f32, covered: []const Rect) Room {
-    if (!(width > 0 and height > 0)) return .{ .x = 1, .y = 1 };
+    if (!(width > 0 and height > 0)) return .{ .center = .{ 0, 0 }, .half = .{ @max(width, 0) / 2, @max(height, 0) / 2 } };
     const cx = width / 2;
     const cy = height / 2;
     var left: f32 = 0;
@@ -30,24 +31,22 @@ pub fn of(width: f32, height: f32, covered: []const Rect) Room {
         } else right = @min(right, r.x0);
     }
     return .{
-        .x = @max(@min(cx - left, right - cx) / cx, least),
-        .y = @max(@min(cy - top, bottom - cy) / cy, least),
+        .center = .{ (left + right) / 2 - cx, (top + bottom) / 2 - cy },
+        .half = .{ @max((right - left) / 2, least * cx), @max((bottom - top) / 2, least * cy) },
     };
 }
 
 const testing = std.testing;
 
-test "the free room around the centre, on each side the nearer edge" {
+test "the free part of the window, between the nearest edges on each side" {
     const timeline: Rect = .{ .x0 = 0, .y0 = 600, .x1 = 1400, .y1 = 900 };
     const menu: Rect = .{ .x0 = 0, .y0 = 0, .x1 = 1400, .y1 = 20 };
     const inspector: Rect = .{ .x0 = 8, .y0 = 30, .x1 = 306, .y1 = 590 };
     const data: Rect = .{ .x0 = 1030, .y0 = 150, .x1 = 1390, .y1 = 590 };
-    try testing.expectEqual(Room{ .x = 1, .y = 1 }, of(1400, 900, &.{}));
-    const r = of(1400, 900, &.{ timeline, menu, inspector, data });
-    try testing.expectApproxEqAbs(150.0 / 450.0, r.y, 1e-6);
-    try testing.expectApproxEqAbs(330.0 / 700.0, r.x, 1e-6);
-    // A panel over the middle is left out; one past the middle is at least `least`.
-    try testing.expectEqual(Room{ .x = 1, .y = 1 }, of(1400, 900, &.{.{ .x0 = 600, .y0 = 400, .x1 = 800, .y1 = 500 }}));
-    try testing.expectEqual(least, of(1400, 900, &.{.{ .x0 = 0, .y0 = 460, .x1 = 1400, .y1 = 900 }}).y);
-    try testing.expectEqual(Room{ .x = 1, .y = 1 }, of(0, 900, &.{timeline}));
+    try testing.expectEqual(Room{ .center = .{ 0, 0 }, .half = .{ 700, 450 } }, of(1400, 900, &.{}));
+    try testing.expectEqual(Room{ .center = .{ -32, -140 }, .half = .{ 362, 290 } }, of(1400, 900, &.{ timeline, menu, inspector, data }));
+    // A panel over the middle is left out; one past the middle leaves at least `least`.
+    try testing.expectEqual(Room{ .center = .{ 0, 0 }, .half = .{ 700, 450 } }, of(1400, 900, &.{.{ .x0 = 600, .y0 = 400, .x1 = 800, .y1 = 500 }}));
+    try testing.expectEqual(least * 450, of(1400, 900, &.{ .{ .x0 = 0, .y0 = 0, .x1 = 1400, .y1 = 440 }, .{ .x0 = 0, .y0 = 460, .x1 = 1400, .y1 = 900 } }).half[1]);
+    try testing.expectEqual(Room{ .center = .{ 0, 0 }, .half = .{ 0, 450 } }, of(0, 900, &.{timeline}));
 }
