@@ -42,7 +42,7 @@ const Args = struct {
     data_len: usize = 0,
     lanes: [16][]const u8 = undefined,
     lanes_len: usize = 0,
-    /// Variable that is the axis.
+    /// Variable that is the axis, or "path" or "frame".
     axis: ?[]const u8 = null,
     /// First and last visible frame of the timeline, 0-based.
     window: ?[2]f64 = null,
@@ -223,7 +223,7 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     const args = parseArgs(argv) catch |e| {
         std.debug.print(
-            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane VARIABLE]... [--axis VARIABLE] [--screenshot OUT.png] [--size WxH]
+            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane VARIABLE]... [--axis VARIABLE|path|frame] [--screenshot OUT.png] [--size WxH]
             \\                  [--ui-scale X] [--no-ui] [--light] [--dark] [--cel] [--flat] [--flat-pop] [--aero] [--glass] [--no-liquid]
             \\                  [--play] [--interpolate] [--fps N] [--atom-numbers]
             \\                  [--no-bg-pattern] [--backdrop none|cells|space] [--bg-blur K]
@@ -319,11 +319,12 @@ pub fn main(init: std.process.Init) !void {
         return error.NoSuchVariable;
     };
 
-    if (args.axis) |name| if (std.mem.eql(u8, name, "path")) {
+    // A variable of that name comes first.
+    if (args.axis) |name| if (app.data.chooseAxis(name)) {} else if (std.mem.eql(u8, name, "path") and app.doc != null and app.doc.?.reaction_path != null) {
         app.data.axis = .path;
     } else if (std.mem.eql(u8, name, "frame")) {
         app.data.axis = null;
-    } else if (!app.data.chooseAxis(name)) {
+    } else {
         std.log.err("no variable {s} in the data", .{name});
         return error.NoSuchVariable;
     };

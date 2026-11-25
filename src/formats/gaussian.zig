@@ -119,6 +119,10 @@ pub fn parseOutput(gpa: Allocator, buf: []const u8) Error![]Frame {
             irc.mass_weighted = true;
         } else if (std.mem.startsWith(u8, t, "NET REACTION COORDINATE UP TO THIS POINT")) {
             irc.net(t, frames.items.len);
+        } else if (t.len > 0 and t[0] == '#') {
+            irc.route(t, &lines);
+        } else if (std.mem.startsWith(u8, t, "Calculation of FORWARD path")) {
+            irc.forward = true;
         } else if (std.mem.startsWith(u8, t, "Calculation of REVERSE path")) {
             irc.reverse = true;
         } else if (std.mem.startsWith(u8, t, "Entering Link 1 ")) {
@@ -139,11 +143,12 @@ pub fn parseOutput(gpa: Allocator, buf: []const u8) Error![]Frame {
     return frames.toOwnedSlice(gpa);
 }
 
-/// Reorders the frames of an IRC job. Gaussian prints the TS, then the forward
-/// path, then starts again from the TS for the reverse path. They go from one end over
-/// the TS to the other, with the larger drop in energy last, as is the convention;
+/// Reorders the frames of an IRC job. Gaussian prints where it starts (the TS, if all
+/// is well), then the forward path, then the reverse path. They go from one end over
+/// the start to the other, with the larger drop in energy last, as is the convention;
 /// without energies, reverse endpoint first, as in Gaussian's summary table. Which
-/// path is forward is arbitrary; the coordinates keep the file's signs.
+/// path is forward is arbitrary; the coordinates keep the signs of
+/// the summary table, negative on the reverse path.
 /// Each geometry that became a point on the path is followed by "Point Number:".
 const Irc = struct {
     const Point = struct {
@@ -151,7 +156,7 @@ const Irc = struct {
         path: i32,
         /// Signed position along the path: 0 = TS, negative = reverse.
         pos: i32,
-        /// Distance from the TS along the path.
+        /// Distance from point 0 along the path, as printed.
         net: ?f64,
         geometry: u32,
 
@@ -162,8 +167,10 @@ const Irc = struct {
 
     /// First frame of the current job.
     job_start: usize = 0,
-    /// A reverse path was calculated. It is path 2, or path 1 if it's the only one.
+    /// A reverse path was calculated or asked for. It is path 2, or path 1 if it's the only one.
     reverse: bool = false,
+    /// So was a forward one.
+    forward: bool = false,
     mass_weighted: bool = false,
     /// How many there were in the file.
     geometries: u32 = 0,
@@ -188,10 +195,24 @@ const Irc = struct {
             .frame = frame,
             .path = nums[1],
             .pos = nums[0],
-            // Nothing more is printed for the TS.
+            // Nothing more is printed for point 0.
             .net = if (nums[0] == 0) 0 else null,
             .geometry = irc.geometries,
         });
+    }
+
+    /// The route section, up to a line of dashes. Gaussian breaks its lines anywhere.
+    fn route(irc: *Irc, first: []const u8, lines: *text.Lines) void {
+        var buf: [2048]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.writeAll(first) catch return;
+        while (lines.next()) |l| {
+            const t = std.mem.trim(u8, l, " \t\r");
+            if (t.len == 0 or std.mem.startsWith(u8, t, "---")) break;
+            w.writeAll(t) catch return;
+        }
+        const all = w.buffered();
+        if (std.ascii.findIgnoreCase(all, "irc") != null and std.ascii.findIgnoreCase(all, "reverse") != null) irc.reverse = true;
     }
 
     /// "NET REACTION COORDINATE UP TO THIS POINT =    0.25640" after a point.
@@ -212,7 +233,7 @@ const Irc = struct {
             var two_paths = false;
             for (pts) |p| two_paths = two_paths or p.path == 2;
             for (pts) |*p| {
-                if (p.path == 2 or (irc.reverse and !two_paths)) p.pos = -p.pos;
+                if (p.path == 2 or (irc.reverse and !irc.forward and !two_paths)) p.pos = -p.pos;
             }
             std.mem.sort(Point, pts, {}, Point.lessThan);
 
@@ -240,22 +261,20 @@ const Irc = struct {
         }
         irc.points.clearRetainingCapacity();
         irc.reverse = false;
+        irc.forward = false;
         irc.mass_weighted = false;
         irc.job_start = frames.items.len;
     }
 
-    /// Whether the energy drops more from the TS to the first frame than to the last.
+    /// Whether the energy drops more towards the first frame than towards the last.
     fn dropsFirst(points: []const Frame) bool {
-        const ts = for (points) |f| {
-            if (f.path.?.number == 0) break f.energy orelse return false;
-        } else return false;
         const first = points[0].energy orelse return false;
         const last = points[points.len - 1].energy orelse return false;
-        return ts - first > ts - last;
+        return first < last;
     }
 };
 
-test "gaussian IRC is in reaction-coordinate order" {
+test "gaussian IRC is in the order of the path" {
     const gpa = std.testing.allocator;
     const Step = struct { x: []const u8, after: []const u8 };
     const ts: Step = .{ .x = "0.0", .after = " SCF Done:  E(R) =  -1.0 A.U.\n Point Number:   0          Path Number:   1\n" };
@@ -308,8 +327,11 @@ test "gaussian IRC: coordinates, and the larger drop last" {
     const low: Step = .{ .x = -2, .e = -1.9, .number = 2, .path = 2, .net = 0.6 };
     const r1: Step = .{ .x = -1, .e = -1.2, .number = 1, .path = 2, .net = 0.3 };
     const unfinished: Step = .{ .x = -1, .e = -1.05, .number = 1, .path = 2, .net = null };
+    const unknown: Step = .{ .x = 0, .e = null, .number = 0, .path = 1, .net = null };
+    const cut: Step = .{ .x = -1, .e = -1.2, .number = 1, .path = 1, .net = 0.3 };
+    const both: Step = .{ .x = 1, .e = -1.2, .number = 1, .path = 1, .net = 0.25, .after = " Calculation of FORWARD path complete.\n Calculation of REVERSE path complete.\n" };
     const only: Step = .{ .x = -1, .e = -1.2, .number = 1, .path = 1, .net = 0.3, .after = " Calculation of REVERSE path complete.\n" };
-    const Case = struct { steps: []const Step, xs: []const i32, coordinates: []const ?f64, geometries: []const u32 };
+    const Case = struct { route: []const u8 = "", steps: []const Step, xs: []const i32, coordinates: []const ?f64, geometries: []const u32 };
     for ([_]Case{
         .{ .steps = &.{ ts, f1, f2, r1 }, .xs = &.{ -1, 0, 1, 2 }, .coordinates = &.{ -0.3, 0, 0.25, 0.5 }, .geometries = &.{ 4, 1, 2, 3 } },
         // Lower on the reverse side: that goes last, and keeps its sign.
@@ -317,6 +339,12 @@ test "gaussian IRC: coordinates, and the larger drop last" {
         // Only one side: down from the TS.
         .{ .steps = &.{ ts, only }, .xs = &.{ 0, -1 }, .coordinates = &.{ 0, -0.3 }, .geometries = &.{ 1, 2 } },
         .{ .steps = &.{ ts, f1, f2 }, .xs = &.{ 0, 1, 2 }, .coordinates = &.{ 0, 0.25, 0.5 }, .geometries = &.{ 1, 2, 3 } },
+        // Without the starting point's energy the ends still say it.
+        .{ .steps = &.{ unknown, f1, low }, .xs = &.{ 1, 0, -2 }, .coordinates = &.{ 0.25, 0, -0.6 }, .geometries = &.{ 2, 1, 3 } },
+        // Only the reverse path was asked for, and it isn't finished.
+        .{ .route = " # irc=(calcfc,\n reverse) hf\n ---\n", .steps = &.{ ts, cut }, .xs = &.{ 0, -1 }, .coordinates = &.{ 0, -0.3 }, .geometries = &.{ 1, 2 } },
+        // Both were, and the reverse path has no points.
+        .{ .steps = &.{ ts, both }, .xs = &.{ 0, 1 }, .coordinates = &.{ 0, 0.25 }, .geometries = &.{ 1, 2 } },
         // Cut off before the coordinate was printed.
         .{ .steps = &.{ ts, f1, unfinished }, .xs = &.{ -1, 0, 1 }, .coordinates = &.{ null, 0, 0.25 }, .geometries = &.{ 3, 1, 2 } },
     }) |case| {
@@ -324,6 +352,7 @@ test "gaussian IRC: coordinates, and the larger drop last" {
         defer src.deinit();
         const w = &src.writer;
         const weighted = case.xs.len == 4;
+        try w.writeAll(case.route);
         if (weighted) try w.writeAll("    Integration on MW PES will use step size of   0.2564 sqrt(amu)*bohr.\n");
         for (case.steps) |s| {
             try w.print(" Input orientation:\n ---\n h\n h\n ---\n 1 8 0 {d}.0 0.0 0.0\n -----\n", .{s.x});
@@ -347,6 +376,19 @@ test "gaussian IRC: coordinates, and the larger drop last" {
             try std.testing.expectEqual(weighted, f.path.?.mass_weighted);
         }
     }
+}
+
+test "gaussian IRC: running out of memory leaks nothing" {
+    const log = " Input orientation:\n ---\n h\n h\n ---\n 1 8 0 0.0 0.0 0.0\n -----\n Point Number: 0  Path Number: 1\n" ++
+        " Input orientation:\n ---\n h\n h\n ---\n 1 8 0 1.0 0.0 0.0\n -----\n Point Number: 1  Path Number: 1\n";
+    const run = struct {
+        fn run(gpa: Allocator) !void {
+            const frames = try parseOutput(gpa, log);
+            for (frames) |*f| f.deinit(gpa);
+            gpa.free(frames);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
 }
 
 test "gaussian input" {

@@ -410,7 +410,7 @@ attached to, and so does an open dialog's answer. Parsing, alignment and reading
 values are in `data/`.
 
 ### D29 — The timeline's axis
-*Decided and implemented 2026-11-25.* It is the frame, or any column of a source that only
+*Decided and implemented 2026-11-25.* It is the frame, a path's coordinate (D30), or any column of a source that only
 goes one way, chosen in a menu at its left end, where the others say why not. Frames
 between two rows are spread evenly between their values, so that each has its own place
 (they were all at the row's for a day; the user found that worse). Only places are
@@ -425,6 +425,7 @@ zooming is the same for every axis (`data/axis.zig`).
 *Decided and implemented 2026-11-25.* The frames of a Gaussian IRC go from one end over
 the starting point to the other, with the larger drop in energy to the right (the user's
 convention), and open at the highest point, which is marked and need not be point 0. The
-coordinate is the axis at once. Its unit is shown where the file says. Its values and signs are the
-file's, so the axis may run from + to -. Only its points' own coordinates are used, so a
+coordinate is the axis at once. Its unit is shown where the file says. Its values are the
+file's, with the signs of its summary (negative on the reverse path), so the axis may run
+from + to -. Only its points' own coordinates are used, so a
 log whose frames don't all have one doesn't offer it.

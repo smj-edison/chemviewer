@@ -28,7 +28,7 @@ pub const Document = struct {
     source: *cv.source.Source,
     stream: *cv.stream.FrameStream,
     /// If its frames are points on a reaction path.
-    path_of: ?cv.path.Path = null,
+    reaction_path: ?cv.path.Path = null,
     /// Frame the user asked for (timeline position).
     current: usize = 0,
     /// What is on screen (its frame may lag `current` while that loads).
@@ -223,7 +223,7 @@ pub fn closeDocument(app: *App) void {
     app.gpa.destroy(d.source);
     d.display.deinit(app.gpa);
     app.gpa.free(d.path);
-    if (d.path_of) |*p| p.deinit(app.gpa);
+    if (d.reaction_path) |*p| p.deinit(app.gpa);
     app.doc = null;
     app.unlockRotation();
 }
@@ -257,16 +257,15 @@ fn install(app: *App, opened: cv.source.Opened, path: []const u8) !void {
     try stream.start();
     const owned_path = try gpa.dupe(u8, path);
     errdefer gpa.free(owned_path);
-    const path_of: ?cv.path.Path = if (src.* == .memory) try .of(gpa, src.memory) else null;
+    const reaction_path: ?cv.path.Path = if (src.* == .memory) try .of(gpa, src.memory) else null;
 
     app.closeDocument();
     app.documents_opened += 1;
-    app.doc = .{ .path = owned_path, .format = opened.format, .source = src, .stream = stream, .path_of = path_of };
+    app.doc = .{ .path = owned_path, .format = opened.format, .source = src, .stream = stream, .reaction_path = reaction_path };
     // A path is looked at from its top.
-    if (path_of) |p| {
+    if (reaction_path) |p| {
         app.doc.?.current = p.highest orelse 0;
-        const n = src.frameCount();
-        if (p.missing == 0 and cv.axis.Coordinate.refusal(p.coordinates, plot_mod.path_alignment, n) == null) app.data.axis = .path;
+        if (p.refusal() == null) app.data.axis = .path;
     }
     app.inform("Opened {s} ({s}, {d} frame{s})", .{
         std.fs.path.basename(path),             opened.format.label(), src.frameCount(),
@@ -2127,7 +2126,8 @@ fn fileSection(app: *App, d: Document) void {
         if (d.display.real.frame) |f| {
             ui.text("Frame {d} / {d}{s}", .{ d.display.real.index + 1, d.frameCount(), if (app.session.isEdited(d.display.real.index)) "  (edited)" else "" });
             if (f.path) |p| {
-                if (p.coordinate) |x| ui.text("Reaction coordinate {d} {s}", .{ x, if (p.mass_weighted) "sqrt(amu)*bohr" else "" });
+                const stale = if (app.session.isEdited(d.display.real.index)) " (stale: this frame is edited)" else "";
+                if (p.coordinate) |x| ui.textWrapped("Reaction coordinate {d}{s}{s}", .{ x, if (p.mass_weighted) " " ++ cv.path.mass_weighted_unit else "", stale });
                 if (p.number == 0) {
                     ui.textWrapped("point 0, where the path starts; geometry {d} of the file", .{p.geometry});
                 } else ui.textWrapped("point {d} of the {s} path; geometry {d} of the file", .{ p.number, if (p.reverse) "reverse" else "forward", p.geometry });
@@ -3990,9 +3990,47 @@ test "a reaction path starts at its top, and offers its coordinate" {
         for ([_]f64{ -0.3, 0, 0.25, 0.5 }, 0..) |x, i| try expectEqual(x, s.coord.?.valueAt(@floatFromInt(i)).?);
         try expectEqual(null, plot_mod.coordUnit(&t.app));
     }
+    // Two in one file: each turns back to its start.
+    {
+        const twice = try std.mem.concat(TestApp.gpa, u8, &.{ text.written(), " Entering Link 1 = l1.exe\n", text.written() });
+        defer TestApp.gpa.free(twice);
+        try t.app.install(.{ .format = .gaussian_output, .source = .{ .memory = try cv.formats.gaussian.parseOutput(TestApp.gpa, twice) } }, "two.log");
+        try expect(t.app.data.axis == null);
+        try expect(t.app.doc.?.reaction_path.?.refusal() != null);
+    }
+    // --window is in frames, whatever the axis.
+    try t.app.install(.{ .format = .gaussian_output, .source = .{ .memory = try cv.formats.gaussian.parseOutput(TestApp.gpa, text.written()) } }, "irc.log");
+    s.initial = .{ 0, 2 };
+    s.updateCoord(&t.app, &t.app.doc.?);
+    s.follow(&t.app, &t.app.doc.?);
+    try expect(s.opened_with == null);
+    try std.testing.expectApproxEqAbs(0.25, s.coord.?.valueOf(s.window.hi), 1e-9);
+    // Out of memory: the old file stays.
+    var installed = false;
+    var failing: std.testing.FailingAllocator = undefined;
+    for (0..40) |i| {
+        const frames = try cv.formats.gaussian.parseOutput(TestApp.gpa, text.written());
+        var opened: cv.source.Opened = .{ .format = .gaussian_output, .source = .{ .memory = frames } };
+        failing = .init(TestApp.gpa, .{ .fail_index = i });
+        t.app.gpa = failing.allocator();
+        const old = t.app.documents_opened;
+        const result = t.app.install(opened, "irc.log");
+        t.app.gpa = TestApp.gpa;
+        if (result) |_| {
+            installed = true;
+            t.app.closeDocument();
+            break;
+        } else |e| {
+            opened.source.deinit(TestApp.io, TestApp.gpa);
+            try expectEqual(error.OutOfMemory, e);
+            try expectEqual(old, t.app.documents_opened);
+            try expect(t.app.doc.?.reaction_path != null);
+        }
+    }
+    try expect(installed);
     // Other files have none.
     try t.open(3);
-    try expect(t.app.doc.?.path_of == null and t.app.doc.?.current == 0);
+    try expect(t.app.doc.?.reaction_path == null and t.app.doc.?.current == 0);
 }
 
 test "a variable as the axis: chosen, kept up, refused, and gone with its file" {

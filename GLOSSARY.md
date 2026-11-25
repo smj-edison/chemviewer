@@ -58,7 +58,10 @@ A source's times, if they go up in equal steps and their unit is known. Other so
 One plot of the timeline below the energy, with a variable.
 
 **Coordinate**:
-What the timeline's axis measures: the frame, or a variable that only goes one way.
+What the timeline's axis measures: the frame, a variable that only goes one way, or a reaction path's coordinate.
+
+**Reaction path**:
+Frames that are points of an IRC, in the order of the path. Point 0 is where it starts, and need not be its highest point.
 
 **Transaction**:
 One edit of one frame in the making. Nothing changes until it is committed as a geometry step, or it is aborted.

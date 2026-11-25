@@ -23,7 +23,7 @@ pub const Frame = struct {
         number: u32,
         /// On the reverse path.
         reverse: bool,
-        /// Reaction coordinate, as in the file; negative on the reverse path.
+        /// Reaction coordinate, as in Gaussian's summary: negative on the reverse path.
         coordinate: ?f64,
         /// Which of the file's geometries it is, from 1.
         geometry: u32,

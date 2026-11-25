@@ -2,6 +2,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Frame = @import("core/structure.zig").Frame;
+const Alignment = @import("data/align.zig").Alignment;
+const axis = @import("data/axis.zig");
+
+/// Of mass-weighted coordinates, as Gaussian writes it.
+pub const mass_weighted_unit = "sqrt(amu)*bohr";
+
+/// Of the coordinates among the frames: each has its own.
+pub const alignment: Alignment = .{ .rule = .whole, .frames_per_row = 1, .confirmed = true };
 
 pub const Path = struct {
     /// Per frame; NaN where there is none.
@@ -18,7 +26,7 @@ pub const Path = struct {
         for (frames) |f| {
             if (f.path != null) break;
         } else return null;
-        var p: Path = .{ .coordinates = try gpa.alloc(f64, frames.len), .missing = 0, .highest = null, .unit = "sqrt(amu)*bohr" };
+        var p: Path = .{ .coordinates = try gpa.alloc(f64, frames.len), .missing = 0, .highest = null, .unit = mass_weighted_unit };
         for (frames, p.coordinates, 0..) |f, *x, i| {
             const point = f.path orelse {
                 x.* = std.math.nan(f64);
@@ -33,6 +41,28 @@ pub const Path = struct {
         }
         return p;
     }
+
+    /// Why its coordinate can't be the axis, if so.
+    pub fn refusal(p: *const Path) ?Refusal {
+        if (p.missing > 0) return .{ .missing = p.missing };
+        const r = axis.Coordinate.refusal(p.coordinates, alignment, p.coordinates.len) orelse return null;
+        return .{ .other = r };
+    }
+
+    pub const Refusal = union(enum) {
+        missing: usize,
+        other: axis.Refusal,
+
+        pub fn write(r: Refusal, buf: []u8) []const u8 {
+            return switch (r) {
+                .missing => |n| std.fmt.bufPrint(buf, "{d} frame{s} none", .{ n, if (n == 1) " has" else "s have" }) catch "",
+                .other => |o| switch (o) {
+                    .turns => |row| std.fmt.bufPrint(buf, "turns back at frame {d}", .{row + 1}) catch "",
+                    else => o.write(buf),
+                },
+            };
+        }
+    };
 
     pub fn deinit(p: *Path, gpa: Allocator) void {
         gpa.free(p.coordinates);
@@ -50,6 +80,34 @@ fn testFrames(gpa: Allocator, points: []const ?Frame.PathPoint, energies: []cons
         f.energy = e;
     }
     return frames;
+}
+
+test "why a coordinate can't be the axis" {
+    const Case = struct { []const f64, usize, ?[]const u8 };
+    const nan = std.math.nan(f64);
+    for ([_]Case{
+        .{ &.{ -1, 0, 1 }, 0, null },
+        .{ &.{ 1, 0, -1 }, 0, null },
+        .{ &.{ nan, 0, 1 }, 1, "1 frame has none" },
+        .{ &.{ nan, nan, 1 }, 2, "2 frames have none" },
+        // Two paths, one after the other.
+        .{ &.{ -1, 0, 1, -1, 0 }, 0, "turns back at frame 4" },
+        .{ &.{0}, 0, "too few samples" },
+    }) |case| {
+        const p: Path = .{ .coordinates = @constCast(case[0]), .missing = case[1], .highest = null, .unit = null };
+        var buf: [64]u8 = undefined;
+        if (case[2]) |want| try testing.expectEqualStrings(want, p.refusal().?.write(&buf)) else try testing.expectEqual(null, p.refusal());
+    }
+}
+
+test "out of memory there is no path" {
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    const frames = try testFrames(testing.allocator, &.{.{ .number = 0, .reverse = false, .coordinate = 0, .geometry = 1 }}, &.{null});
+    defer {
+        for (frames) |*f| f.deinit(testing.allocator);
+        testing.allocator.free(frames);
+    }
+    try testing.expectError(error.OutOfMemory, Path.of(failing.allocator(), frames));
 }
 
 test "a path's coordinates and its highest point" {

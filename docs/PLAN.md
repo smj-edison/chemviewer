@@ -58,6 +58,7 @@ src/
   stream.zig          FrameStream: background loader, LRU cache, energy scan (io.concurrent)
   playback.zig        where the playhead goes as time passes
   edit.zig            edit session: current atoms of every frame, undo and redo (D24)
+  path.zig            reaction paths: coordinates, highest point
   picks.zig           selection and cuts, and the numbering they refer to
   display.zig         displayed geometry: atoms and bonds on screen, blends
   lock.zig            rotation lock (D26)
