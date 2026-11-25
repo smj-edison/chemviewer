@@ -269,17 +269,21 @@ fn axisName(app: *const App, buf: []u8) [:0]const u8 {
 }
 
 /// What the axis is at a position, exactly as in the file.
-pub fn coordValue(app: *const App, x: *const Coordinate, position: f64, buf: []u8) []const u8 {
-    const k = app.timeline.coord_key.?.column;
+pub fn coordValue(x: *const Coordinate, position: f64, buf: []u8) []const u8 {
     const row = x.row(position) orelse return "-";
-    return std.fmt.bufPrint(buf, "{d} {s}", .{ x.values[row], lanes.cut(k.source.unitOf(k.column) orelse "", 20) }) catch "";
+    return std.fmt.bufPrint(buf, "{d}", .{x.values[row]}) catch "";
+}
+
+pub fn coordUnit(app: *const App) ?[]const u8 {
+    const k = (app.timeline.coord_key orelse return null).column;
+    return lanes.cut(k.source.unitOf(k.column) orelse return null, 20);
 }
 
 /// The same, and which row's.
 pub fn coordText(app: *const App, x: *const Coordinate, position: f64, buf: []u8) []const u8 {
     const row = x.row(position) orelse return "none before the first row";
     var value: [128]u8 = undefined;
-    return std.fmt.bufPrint(buf, "{s} (row at frame {d})", .{ coordValue(app, x, position, &value), x.at.frameOf(row) + 1 }) catch "";
+    return std.fmt.bufPrint(buf, "{s}{s}{s} (row at frame {d})", .{ coordValue(x, position, &value), if (coordUnit(app) != null) " " else "", coordUnit(app) orelse "", x.at.frameOf(row) + 1 }) catch "";
 }
 
 /// What the axis can be, and what it can't and why.

@@ -3882,7 +3882,7 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     try expectEqual(Window.all(41), s.window);
     // 10 frames per row: frame 25 is at row 2.
     var text: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("4  (row at frame 21)", plot_mod.coordText(&t.app, &s.coord.?, 25, &text));
+    try std.testing.expectEqualStrings("4 (row at frame 21)", plot_mod.coordText(&t.app, &s.coord.?, 25, &text));
     const changes = s.coord_changes;
     s.updateCoord(&t.app, d);
     try expectEqual(changes, s.coord_changes);

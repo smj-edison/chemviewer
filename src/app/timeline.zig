@@ -55,13 +55,18 @@ pub fn draw(app: *App, h: f32) void {
     if (app.timeline.coord) |*x| {
         // As it is in the file, and where.
         var buf: [128]u8 = undefined;
-        const s = plot.coordValue(app, x, @floatFromInt(d.current), &buf);
+        const s = plot.coordValue(x, @floatFromInt(d.current), &buf);
         var text: [129]u8 = undefined;
         @memcpy(text[0..s.len], s);
         text[s.len] = 0;
         c.igSetNextItemWidth(c.igGetFontSize() * 9);
         _ = c.igInputText("##coordinate", &text, s.len + 1, c.ImGuiInputTextFlags_ReadOnly | c.ImGuiInputTextFlags_AutoSelectAll, null, null);
-        if (c.igBeginItemTooltip()) {
+        const hovered = c.igIsItemHovered(c.ImGuiHoveredFlags_ForTooltip);
+        if (plot.coordUnit(app)) |u| {
+            c.igSameLine(0, c.igGetStyle().*.ItemInnerSpacing.x);
+            ui.text("{s}", .{u});
+        }
+        if (hovered and c.igBeginTooltip()) {
             ui.text("Where this frame is on the axis, from the last row at or before it:", .{});
             ui.text("{s}", .{plot.coordText(app, x, @floatFromInt(d.current), &buf)});
             c.igEndTooltip();
