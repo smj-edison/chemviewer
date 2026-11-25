@@ -605,11 +605,8 @@ test "a run's log is aligned by energies, and the rest by its clock" {
     // Without the log there is no clock.
     resolve(r.sources[0..2], &stream);
     try expect(r.sources[0].aligned(1000).isGuess());
-    // Unless the user has confirmed one.
+    // Unless the user has set one by hand, which confirms it.
     r.sources[0].alignment = .byHand(0, 10);
-    resolve(r.sources[0..2], &stream);
-    try expect(r.sources[1].aligned(1000).isGuess());
-    r.sources[0].confirm(1000);
     resolve(r.sources[0..2], &stream);
     try expectEqual(.clock, r.sources[1].aligned(1000).rule);
     try expectEqual(20, r.sources[1].aligned(1000).offset);

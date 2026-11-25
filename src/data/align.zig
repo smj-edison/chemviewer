@@ -108,10 +108,10 @@ pub const Alignment = struct {
         return .{ .rule = .equal_spans, .frames_per_row = k };
     }
 
-    /// Null if the numbers can't be used.
+    /// Confirmed: whoever sets it means it. Null if the numbers can't be used.
     pub fn byHand(offset: f64, per: f64) ?Alignment {
         if (!(per >= 1e-6 and per <= 1e9) or !(@abs(offset) <= 1e12)) return null;
-        return .{ .rule = .user, .offset = offset, .frames_per_row = per };
+        return .{ .rule = .user, .offset = offset, .frames_per_row = per, .confirmed = true };
     }
 
     /// The nearest, or one over it.
@@ -553,6 +553,7 @@ test "a clock with a gap, that stands still or is one row, is none" {
 
 test "numbers set by hand, if they can be used" {
     try expectEqual(2.5, Alignment.byHand(-3, 2.5).?.frames_per_row);
+    try testing.expect(Alignment.byHand(-3, 2.5).?.confirmed);
     const nan = std.math.nan(f64);
     const inf = std.math.inf(f64);
     for ([_][2]f64{ .{ 0, 0 }, .{ 0, -1 }, .{ 0, nan }, .{ nan, 1 }, .{ inf, 1 }, .{ 0, inf } }) |x| try expectEqual(null, Alignment.byHand(x[0], x[1]));
