@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const c = @import("c");
+const cv = @import("chemviewer");
 const Gpu = @import("render/Gpu.zig");
 const App = @import("app/App.zig");
 const data_mod = @import("app/data.zig");
@@ -34,6 +35,11 @@ const Args = struct {
     screenshot: ?[]const u8 = null,
     width: c_int = 1400,
     height: c_int = 900,
+    size_given: bool = false,
+    /// Write what the user does, and the frames' times, to this file.
+    record: ?[]const u8 = null,
+    /// Do again what this file recorded, then say how long the frames took.
+    replay: ?[]const u8 = null,
     ui_scale: ?f32 = null,
     no_ui: bool = false,
     dark: bool = false,
@@ -97,7 +103,8 @@ fn parseArgs(argv: []const []const u8) !Args {
             eql(u8, arg, "--cut") or eql(u8, arg, "--add") or eql(u8, arg, "--fps") or
             eql(u8, arg, "--orbit") or eql(u8, arg, "--zoom") or eql(u8, arg, "--pan") or
             eql(u8, arg, "--backdrop") or eql(u8, arg, "--bg-blur") or eql(u8, arg, "--profile") or
-            eql(u8, arg, "--window") or eql(u8, arg, "--data") or eql(u8, arg, "--lane") or eql(u8, arg, "--axis"))
+            eql(u8, arg, "--window") or eql(u8, arg, "--data") or eql(u8, arg, "--lane") or eql(u8, arg, "--axis") or
+            eql(u8, arg, "--record") or eql(u8, arg, "--replay"))
         {
             i += 1;
             if (i >= argv.len) return error.MissingArgumentValue;
@@ -138,6 +145,10 @@ fn parseArgs(argv: []const []const u8) !Args {
                 a.frame = (try std.fmt.parseInt(usize, v, 10)) -| 1;
             } else if (eql(u8, arg, "--diff-ref")) {
                 a.diff_ref = (try std.fmt.parseInt(usize, v, 10)) -| 1;
+            } else if (eql(u8, arg, "--record")) {
+                a.record = v;
+            } else if (eql(u8, arg, "--replay")) {
+                a.replay = v;
             } else if (eql(u8, arg, "--screenshot")) {
                 a.screenshot = v;
             } else if (eql(u8, arg, "--select")) {
@@ -172,6 +183,7 @@ fn parseArgs(argv: []const []const u8) !Args {
                 var it = std.mem.splitScalar(u8, v, 'x');
                 a.width = try std.fmt.parseInt(c_int, it.next() orelse return error.BadSize, 10);
                 a.height = try std.fmt.parseInt(c_int, it.next() orelse return error.BadSize, 10);
+                a.size_given = true;
             }
         } else if (eql(u8, arg, "--atom-numbers")) {
             a.atom_numbers = true;
@@ -221,9 +233,9 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
-    const args = parseArgs(argv) catch |e| {
+    var args = parseArgs(argv) catch |e| {
         std.debug.print(
-            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane VARIABLE]... [--axis VARIABLE|path|frame] [--screenshot OUT.png] [--size WxH]
+            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane VARIABLE]... [--axis VARIABLE|path|frame] [--screenshot OUT.png] [--size WxH] [--record FILE] [--replay FILE]
             \\                  [--ui-scale X] [--no-ui] [--light] [--dark] [--cel] [--flat] [--flat-pop] [--aero] [--glass] [--no-liquid]
             \\                  [--play] [--interpolate] [--fps N] [--atom-numbers]
             \\                  [--no-bg-pattern] [--backdrop none|cells|space] [--bg-blur K]
@@ -244,6 +256,25 @@ pub fn main(init: std.process.Init) !void {
     _ = c.SDL_SetHint(c.SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdlFail("SDL_Init");
     defer c.SDL_Quit();
+
+    // In the window it was made in.
+    var replay: ?cv.recording.Recording = if (args.replay) |path| blk: {
+        const text = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 30)) catch |e| {
+            std.log.err("could not read {s}: {t}", .{ path, e });
+            return e;
+        };
+        defer gpa.free(text);
+        break :blk cv.recording.parse(gpa, text) catch |e| {
+            std.log.err("{s} isn't a recording that can be read: {t}", .{ path, e });
+            return e;
+        };
+    } else null;
+    defer if (replay) |*r| r.deinit();
+    if (replay) |r| if (!args.size_given and r.header.width > 0 and r.header.height > 0) {
+        args.width = r.header.width;
+        args.height = r.header.height;
+    };
+    var player: ?cv.recording.Player = if (replay) |r| .{ .events = r.events } else null;
 
     const win_flags = c.SDL_WINDOW_VULKAN | c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY |
         (if (args.screenshot != null or args.profile != null) c.SDL_WINDOW_HIDDEN else 0);
@@ -335,13 +366,44 @@ pub fn main(init: std.process.Init) !void {
         if (args.play) app.togglePlay();
     }
 
+    var recorder: Recorder = .{};
+    defer recorder.finish(io);
+    var replay_from: ?Io.Timestamp = null;
+    var replay_done: ?Io.Timestamp = null;
+    var reported = false;
+    var replayed: cv.frame_times.FrameTimes = .{};
     var last_start: ?Io.Timestamp = null;
     while (!app.quit_requested) {
         var ev: c.SDL_Event = undefined;
-        const idle = !app.playing and app.saving == null and !app.data.reading() and app.isSettled() and startup.phase == .done;
+        // From when it is ready, as recording does; a screenshot waits for the end.
+        if (startup.phase == .done or startup.phase == .settle) {
+            if (args.record) |path| if (recorder.file == null) recorder.start(io, path, window) catch |e| {
+                std.log.err("could not record to {s}: {t}", .{ path, e });
+                return e;
+            };
+            if (player) |*p| {
+                const from = replay_from orelse Io.Timestamp.now(io, .awake);
+                replay_from = from;
+                const t: u64 = @intCast(@max(@divTrunc(from.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds, 1000), 0));
+                for (p.due(t)) |e| pushRecorded(window, e.event);
+                if (p.done() and replay_done == null) replay_done = Io.Timestamp.now(io, .awake);
+            }
+        }
+        if (replay_done) |t| if (!reported and t.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds > std.time.ns_per_s) {
+            reportReplay(replay.?, &replayed);
+            reported = true;
+            if (args.screenshot == null) break;
+        };
+        const idle = player == null and !app.playing and app.saving == null and !app.data.reading() and app.isSettled() and startup.phase == .done;
         const wait_ms: i32 = if (app.messages.fading(app.seconds())) 16 else 100;
-        if (idle and c.SDL_WaitEventTimeout(&ev, wait_ms)) handleEvent(&app, &ev);
-        while (c.SDL_PollEvent(&ev)) handleEvent(&app, &ev);
+        if (idle and c.SDL_WaitEventTimeout(&ev, wait_ms)) {
+            recorder.event(io, &ev);
+            handleEvent(&app, &ev);
+        }
+        while (c.SDL_PollEvent(&ev)) {
+            recorder.event(io, &ev);
+            handleEvent(&app, &ev);
+        }
 
         const t_start = Io.Timestamp.now(io, .awake);
         defer last_start = t_start;
@@ -390,10 +452,17 @@ pub fn main(init: std.process.Init) !void {
         if (!args.no_ui) c.cvImGuiVulkanRender(@ptrCast(frame.cmd.handle));
         gpu.endUiPass(frame);
 
-        const action = try startup.step(&app, io, w, h);
+        startup.replaying = player != null and !reported;
+        var action = try startup.step(&app, io, w, h);
+        // A screenshot of how the replay ends.
+        if (action == .screenshot and player != null and !reported) action = .none;
         try gpu.endFrame(frame, action == .screenshot);
         const t_end = Io.Timestamp.now(io, .awake);
-        app.frame_times.add(if (last_start) |l| micros(l, t_start) else 0, .{ micros(t_start, t_ui), micros(t_ui, t_scene), micros(t_scene, t_wait), micros(t_wait, t_end) });
+        const parts = [_]u32{ micros(t_start, t_ui), micros(t_ui, t_scene), micros(t_scene, t_wait), micros(t_wait, t_end) };
+        const interval = if (last_start) |l| micros(l, t_start) else 0;
+        app.frame_times.add(interval, parts);
+        if (replay_from != null and replay_done == null) replayed.add(interval, parts);
+        recorder.frame(io, interval, parts);
         switch (action) {
             .none => {},
             .exit => break,
@@ -402,6 +471,120 @@ pub fn main(init: std.process.Init) !void {
                 break;
             },
         }
+    }
+}
+
+/// Writes what the user does, and how long frames take, from when the app is ready.
+const Recorder = struct {
+    file: ?Io.File = null,
+    buf: [64 * 1024]u8 = undefined,
+    writer: Io.File.Writer = undefined,
+    from: Io.Timestamp = undefined,
+    failed: bool = false,
+
+    fn start(r: *Recorder, io: Io, path: []const u8, window: *c.SDL_Window) !void {
+        const file = try Io.Dir.cwd().createFile(io, path, .{});
+        r.file = file;
+        r.writer = file.writer(io, &r.buf);
+        r.from = Io.Timestamp.now(io, .awake);
+        var w: c_int = 0;
+        var h: c_int = 0;
+        _ = c.SDL_GetWindowSize(window, &w, &h);
+        r.put(cv.recording.writeHeader(&r.writer.interface, .{ .width = w, .height = h }));
+        std.log.info("recording to {s}: what is typed is in it too", .{path});
+    }
+
+    fn put(r: *Recorder, result: anyerror!void) void {
+        result catch |e| if (!r.failed) {
+            r.failed = true;
+            std.log.err("recording stopped: {t}", .{e});
+        };
+    }
+
+    fn now(r: *const Recorder, io: Io) u64 {
+        return @intCast(@max(@divTrunc(r.from.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds, 1000), 0));
+    }
+
+    fn event(r: *Recorder, io: Io, ev: *const c.SDL_Event) void {
+        if (r.file == null or r.failed) return;
+        const e: cv.recording.Event = switch (ev.type) {
+            c.SDL_EVENT_MOUSE_MOTION => .{ .motion = .{ .x = ev.motion.x, .y = ev.motion.y } },
+            c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => .{ .button = .{ .down = ev.button.down, .button = ev.button.button, .clicks = ev.button.clicks, .x = ev.button.x, .y = ev.button.y } },
+            c.SDL_EVENT_MOUSE_WHEEL => .{ .wheel = .{ .x = ev.wheel.x, .y = ev.wheel.y, .mouse_x = ev.wheel.mouse_x, .mouse_y = ev.wheel.mouse_y } },
+            c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => .{ .key = .{ .down = ev.key.down, .key = ev.key.key, .scancode = ev.key.scancode, .mod = ev.key.mod, .repeat = ev.key.repeat } },
+            c.SDL_EVENT_TEXT_INPUT => .{ .text = std.mem.span(ev.text.text) },
+            c.SDL_EVENT_DROP_FILE => .{ .drop = if (ev.drop.data) |p| std.mem.span(p) else "" },
+            c.SDL_EVENT_WINDOW_RESIZED => .{ .resize = .{ .w = ev.window.data1, .h = ev.window.data2 } },
+            c.SDL_EVENT_WINDOW_FOCUS_GAINED, c.SDL_EVENT_WINDOW_FOCUS_LOST => .{ .focus = ev.type == c.SDL_EVENT_WINDOW_FOCUS_GAINED },
+            else => return,
+        };
+        r.put(cv.recording.write(&r.writer.interface, .{ .t = r.now(io), .event = e }));
+    }
+
+    fn frame(r: *Recorder, io: Io, interval: u32, parts: [4]u32) void {
+        if (r.file == null or r.failed) return;
+        r.put(cv.recording.write(&r.writer.interface, .{ .t = r.now(io), .event = .{ .frame = .{ .interval = interval, .ui = parts[0], .scene = parts[1], .wait = parts[2], .draw = parts[3] } } }));
+    }
+
+    fn finish(r: *Recorder, io: Io) void {
+        const file = r.file orelse return;
+        r.put(r.writer.interface.flush());
+        file.close(io);
+    }
+};
+
+/// As if the user did it.
+fn pushRecorded(window: *c.SDL_Window, e: cv.recording.Event) void {
+    var ev: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+    const id = c.SDL_GetWindowID(window);
+    switch (e) {
+        .motion => |m| {
+            ev.type = c.SDL_EVENT_MOUSE_MOTION;
+            ev.motion = .{ .type = ev.type, .windowID = id, .x = m.x, .y = m.y };
+        },
+        .button => |b| {
+            ev.type = if (b.down) c.SDL_EVENT_MOUSE_BUTTON_DOWN else c.SDL_EVENT_MOUSE_BUTTON_UP;
+            ev.button = .{ .type = ev.type, .windowID = id, .button = b.button, .down = b.down, .clicks = b.clicks, .x = b.x, .y = b.y };
+        },
+        .wheel => |m| {
+            ev.type = c.SDL_EVENT_MOUSE_WHEEL;
+            ev.wheel = .{ .type = ev.type, .windowID = id, .x = m.x, .y = m.y, .mouse_x = m.mouse_x, .mouse_y = m.mouse_y, .direction = c.SDL_MOUSEWHEEL_NORMAL };
+        },
+        .key => |k| {
+            ev.type = if (k.down) c.SDL_EVENT_KEY_DOWN else c.SDL_EVENT_KEY_UP;
+            ev.key = .{ .type = ev.type, .windowID = id, .key = k.key, .scancode = k.scancode, .mod = k.mod, .down = k.down, .repeat = k.repeat };
+        },
+        .text => |s| {
+            ev.type = c.SDL_EVENT_TEXT_INPUT;
+            ev.text = .{ .type = ev.type, .windowID = id, .text = s.ptr };
+        },
+        .drop => |s| {
+            ev.type = c.SDL_EVENT_DROP_FILE;
+            ev.drop = .{ .type = ev.type, .windowID = id, .data = s.ptr };
+        },
+        .resize => |r| {
+            _ = c.SDL_SetWindowSize(window, r.w, r.h);
+            return;
+        },
+        .focus => |f| ev.type = if (f) c.SDL_EVENT_WINDOW_FOCUS_GAINED else c.SDL_EVENT_WINDOW_FOCUS_LOST,
+        .frame => return,
+    }
+    ev.common.timestamp = c.SDL_GetTicksNS();
+    _ = c.SDL_PushEvent(&ev);
+}
+
+/// How long frames took when recorded, and now.
+fn reportReplay(r: cv.recording.Recording, now: *const cv.frame_times.FrameTimes) void {
+    var then: cv.frame_times.FrameTimes = .{};
+    var recorded: usize = 0;
+    for (r.events) |e| if (e.event == .frame) {
+        const f = e.event.frame;
+        then.add(f.interval, .{ f.ui, f.scene, f.wait, f.draw });
+        recorded += 1;
+    };
+    for ([_]struct { []const u8, *const cv.frame_times.FrameTimes, usize }{ .{ "recorded", &then, recorded }, .{ "replayed", now, now.count } }) |x| {
+        const s = x[1].summary(1000);
+        std.debug.print("{s}: {d} frames, last {d}: {d:.0} fps, slowest {d:.1} ms; medians ui {d:.2} scene {d:.2} wait {d:.2} draw {d:.2} ms\n", .{ x[0], x[2], s.frames, s.fps, s.slowest_interval, s.median[0], s.median[1], s.median[2], s.median[3] });
     }
 }
 
@@ -481,6 +664,8 @@ const Startup = struct {
     phase: enum { reference, target, settle, done } = .reference,
     settle_frames: u32 = 0,
 
+    /// A replay is running, which may take longer than starting.
+    replaying: bool = false,
     const Action = enum { none, exit, screenshot };
 
     /// Whether anything here acts on a particular frame and then reports back.
@@ -499,7 +684,7 @@ const Startup = struct {
     /// Called once per frame before it is submitted.
     fn step(s: *Startup, app: *App, io: Io, w: c_int, h: c_int) !Action {
         if (s.phase == .done) return .none;
-        if (s.start.untilNow(io, .awake).toSeconds() > 30) {
+        if (!s.replaying and s.start.untilNow(io, .awake).toSeconds() > 30) {
             std.log.err("startup: timed out waiting for frame", .{});
             return error.Timeout;
         }

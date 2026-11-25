@@ -176,6 +176,21 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | Ctrl+S | save current frame (with edits) as XYZ |
 | Ctrl+O | open file (or drop a file on the window) |
 
+## When something is slow or wrong
+
+View > Frame times (F12) shows the frame rate and where each frame's time goes.
+To show someone what happened, record it and send the file:
+
+```
+chemviewer metad.traj --record what-i-did.rec
+chemviewer metad.traj --replay what-i-did.rec     # does it again, then compares frame times
+```
+
+A recording holds your mouse and keys from when the file is shown (what you type
+too, and the paths of files you drop), and how long each frame took. It is text.
+Replay it with the same files and window, and with `--screenshot out.png` to see
+how it ends.
+
 ## Layout
 
 See [docs/PLAN.md](docs/PLAN.md) for the architecture and roadmap, and
