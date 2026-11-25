@@ -38,6 +38,7 @@ pub const table = @import("data/table.zig");
 pub const pyramid = @import("data/pyramid.zig");
 pub const alignment = @import("data/align.zig");
 pub const layout = @import("data/layout.zig");
+pub const stale = @import("data/stale.zig");
 pub const axis = @import("data/axis.zig");
 pub const units = @import("data/units.zig");
 pub const attached = @import("data/attached.zig");

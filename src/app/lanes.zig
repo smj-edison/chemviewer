@@ -37,6 +37,36 @@ pub fn valueAt(app: *App, lane: Lane, frame: f64) ?f64 {
     return lane.source.valueAt(lane.column, frame, app.doc.?.frameCount());
 }
 
+/// Whether the sample at `frame` is stale.
+pub fn staleAt(app: *App, lane: Lane, frame: f64) bool {
+    const a = lane.source;
+    a.lock();
+    defer a.unlock();
+    const n = app.doc.?.frameCount();
+    const al = a.aligned(n);
+    const row = al.rowAt(frame, a.table.rows) orelse return false;
+    return cv.stale.sample(al, row, n, Edited{ .app = app });
+}
+
+/// Which frames are edited, as `cv.stale` asks.
+pub const Edited = struct {
+    app: *const App,
+
+    pub fn isEdited(e: Edited, frame: usize) bool {
+        return e.app.session.isEdited(frame);
+    }
+};
+
+/// Says "stale" left of a value box that ends at `right`.
+pub fn staleNote(dl: *c.ImDrawList, right: f32, y: f32, box: ?f64) void {
+    var buf: [64]u8 = undefined;
+    const shown = ui.valueText(&buf, box);
+    const w = c.igCalcTextSize(shown.ptr, null, false, -1).x + c.igGetFontSize() * 0.5;
+    const note = "(stale)";
+    const nw = c.igCalcTextSize(note, null, false, -1).x;
+    ui.plotLabel(dl, right - w - nw - c.igGetFontSize() * 0.4, y, c.igGetColorU32_Col(c.ImGuiCol_Text, 1), note);
+}
+
 pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h: f32, head: f64) void {
     const lane = app.data.lanes.items[i];
     const a = lane.source;
@@ -72,7 +102,7 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
         const scale: Scale = lane.fitted orelse .{ .lo = whole.lo, .hi = whole.hi };
         plot.valueAxis(dl, scale, axis, top, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(axis.x0 - 4, top), ui.v2(axis.x0 + axis.width + 4, top + h), true);
-        curve(dl, lane.points, a.state != .reading, values, pyramid, al, scale, axis, n, top, h, 4, color(app, i));
+        curve(dl, lane.points, a.state != .reading, values, pyramid, al, scale, axis, n, top, h, 4, color(app, i), Edited{ .app = app });
         c.ImDrawList_PopClipRect(dl);
         const label = ui.printZ(&buf, "{s}: {s}{s}{s}{s}{s}  {s}{s}{s}", .{
             name,                                  column,
@@ -85,7 +115,10 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
     }
 
     // At the playhead, at the right end.
-    ui.valueBox("##value", axis.x0 + axis.width - 4, top + 2, if (al.rowAt(head, t.rows)) |row| values[row] else null);
+    const row = al.rowAt(head, t.rows);
+    const value = if (row) |r| values[r] else null;
+    ui.valueBox("##value", axis.x0 + axis.width - 4, top + 2, value);
+    if (row) |r| if (cv.stale.sample(al, r, n, Edited{ .app = app })) staleNote(dl, axis.x0 + axis.width - 4, top + 2, value);
 }
 
 /// Without half a character at its end.
@@ -116,6 +149,12 @@ fn laneLabel(a: *cv.attached.Attached, axis: plot.Axis, top: f32, label: []const
     data_mod.confirmButton(a, n);
 }
 
+fn dashed(dl: *c.ImDrawList, from: f32, to: f32, y: f32, col: u32) void {
+    const dash = c.igGetFontSize() * 0.3;
+    var x = from;
+    while (x < to) : (x += 2 * dash) c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(@min(x + dash, to), y), col, 1.5, 0);
+}
+
 /// Hatch where there are rows but no frames.
 fn outside(dl: *c.ImDrawList, al: cv.alignment.Alignment, rows: usize, n: usize, axis: plot.Axis, top: f32, h: f32) void {
     const past = al.beyond(rows, n);
@@ -142,7 +181,8 @@ fn outside(dl: *c.ImDrawList, al: cv.alignment.Alignment, rows: usize, n: usize,
 /// Steps, each value until the next row, or dots. With more rows than pixel columns,
 /// the lowest and highest per column.
 /// `complete`: there are no more values, and the last holds to the trajectory's end.
-pub fn curve(dl: *c.ImDrawList, points: bool, complete: bool, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, pad: f32, col: u32) void {
+/// Stale samples are dashed, with hollow dots: not told by colour alone.
+pub fn curve(dl: *c.ImDrawList, points: bool, complete: bool, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, pad: f32, col: u32, edited: Edited) void {
     const rows = values.len;
     const in_view = axis.rows(al, rows);
     // The line that comes into view from the left, too.
@@ -166,12 +206,17 @@ pub fn curve(dl: *c.ImDrawList, points: bool, complete: bool, values: []const f6
                 continue;
             };
             const y = plot.yOf(v, scale, top, h, pad);
+            const stale = cv.stale.sample(al, row, n, edited);
             if (!points) {
                 if (prev_y) |p| c.ImDrawList_AddLine(dl, ui.v2(x, p), ui.v2(x, y), col, 1, 0);
                 const until = if (complete or row + 1 < rows) @min(al.frameOf(row + 1), last) else frame;
-                c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(axis.toX(until) orelse x, y), col, 1, 0);
+                const to = axis.toX(until) orelse x;
+                if (stale) dashed(dl, x, to, y, col) else c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(to, y), col, 1, 0);
             }
-            if (points or roomy) c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 2, col, 0);
+            if (stale) {
+                c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 3.5, c.igGetColorU32_Col(c.ImGuiCol_FrameBg, 1), 0);
+                c.ImDrawList_AddCircle(dl, ui.v2(x, y), 3.5, col, 0, 1.5, 0);
+            } else if (points or roomy) c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 2, col, 0);
             prev_y = y;
         }
         return;

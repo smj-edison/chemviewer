@@ -438,3 +438,13 @@ log whose frames don't all have one doesn't offer it.
 second axis, was planned and dropped by the user: too complicated for too little gain.
 Plots can be resized and collapsed; the panel hangs from the window's bottom, so an
 edge is dragged by its top, and it follows the mouse.
+
+### D32 — Stale values
+*Decided and implemented 2026-11-25.* A sample is stale if the frame it is at (the last at
+or before its position) is edited, and the trajectory's energy of an edited frame is
+stale; undoing or reverting the edit makes them current again. They are kept, drawn
+dashed with hollow dots (not by colour alone), and read out with "(stale)"; the
+inspector shows the file's energy as "E (stale)". Anything combined from a stale value
+is stale (`data/stale.zig`). Saving and copying an edited frame write no energy. An
+edited frame's mark names the step that last edited it.
+

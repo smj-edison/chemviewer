@@ -2176,9 +2176,12 @@ fn fileSection(app: *App, d: Document) void {
             var drawn: usize = 0;
             for (app.bonds()) |b| drawn += @intFromBool(Renderer.isDrawn(app.style, b.character));
             ui.text("{d} atoms, {d} bonds", .{ f.len(), drawn });
-            if (f.energy) |e| {
+            // An edited frame has none of its own; the file's is shown, as stale.
+            const edited = app.session.isEdited(d.display.real.index);
+            if (f.energy orelse if (edited) d.stream.energy(d.display.real.index) else null) |e| {
                 c.igAlignTextToFramePadding();
-                ui.text("E =", .{});
+                ui.text("{s}", .{if (edited) "E (stale) =" else "E ="});
+                if (edited) ui.tooltip("The file's energy for this frame, from before it was edited. It isn't saved or copied with the edited atoms.");
                 c.igSameLine(0, -1);
                 ui.selectableText("##energy", "{d}", .{e});
             }
@@ -4040,6 +4043,61 @@ test "plots from the top: the energy, if shown, then the lanes" {
     s.energy_slot.collapsed = true;
     try t.open(3);
     try expect(s.show_energy and !s.energy_slot.collapsed);
+}
+
+test "stale values: of edited frames, at once through undo, redo and revert; never saved or copied" {
+    var t: TestApp = try .init(11);
+    defer t.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var text: Io.Writer.Allocating = .init(TestApp.gpa);
+    defer text.deinit();
+    try text.writer.writeAll("a b\n");
+    for (0..11) |i| try text.writer.print("{d} {d}\n", .{ i, 10 * i });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "d", .data = text.written() });
+    var buf: [128]u8 = undefined;
+    data_mod.attach(&t.app, try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/d", .{&tmp.sub_path}));
+    const s = &t.app.data;
+    for (0..5000) |_| {
+        if (!s.reading()) break;
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try expect(try s.addLane(TestApp.gpa, "b"));
+    const lane = s.lanes.items[0];
+    const lanes_mod = @import("lanes.zig");
+    try t.show(2);
+    try expect(!lanes_mod.staleAt(&t.app, lane, 2));
+    t.setDistance(3);
+    try expect(lanes_mod.staleAt(&t.app, lane, 2));
+    try expect(!lanes_mod.staleAt(&t.app, lane, 1) and !lanes_mod.staleAt(&t.app, lane, 3));
+    // The value is kept.
+    try expectEqual(20, lanes_mod.valueAt(&t.app, lane, 2).?);
+    t.app.undo();
+    try expect(!lanes_mod.staleAt(&t.app, lane, 2));
+    t.app.redo();
+    try expect(lanes_mod.staleAt(&t.app, lane, 2));
+    // Copied and saved without the file's energy, which the frame had.
+    const copied = try t.app.copyText();
+    defer TestApp.gpa.free(copied);
+    try expect(std.mem.indexOf(u8, copied, "energy") == null);
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/out.xyz", .{&tmp.sub_path});
+    t.app.startSaving(.{ .frame = 2 }, path);
+    for (0..1000) |_| {
+        if (t.app.saving == null) break;
+        t.app.saveSome(0.01);
+    }
+    try expect(t.app.saving == null);
+    const saved = try tmp.dir.readFileAlloc(TestApp.io, "out.xyz", TestApp.gpa, .limited(1 << 20));
+    defer TestApp.gpa.free(saved);
+    try expect(std.mem.indexOf(u8, saved, "energy") == null);
+    // An unedited frame keeps its energy, both ways.
+    try t.show(3);
+    const plain = try t.app.copyText();
+    defer TestApp.gpa.free(plain);
+    try expect(std.mem.indexOf(u8, plain, "energy") != null);
+    try t.show(2);
+    t.app.revertFrame();
+    try expect(!lanes_mod.staleAt(&t.app, lane, 2));
 }
 
 test "a reaction path starts at its top, and offers its coordinate" {

@@ -65,15 +65,19 @@ pub fn plotLabel(dl: *c.ImDrawList, x: f32, y: f32, col: u32, s: [:0]const u8) v
     c.ImDrawList_AddText_Vec2(dl, v2(x, y), col, s.ptr, null);
 }
 
+/// A value exactly as it is.
+pub fn valueText(buf: []u8, value: ?f64) [:0]const u8 {
+    const v = value orelse return "-";
+    const a = @abs(v);
+    const plain = v == 0 or (a >= 1e-4 and a < 1e12);
+    return (if (plain) printZ(buf, "{d}", .{v}) else printZ(buf, "{e}", .{v})) catch "?";
+}
+
 /// A value exactly as it is, that can be selected and copied, ending at `right`.
 /// Over another item, which must allow overlap.
 pub fn valueBox(id: [:0]const u8, right: f32, y: f32, value: ?f64) void {
     var buf: [64]u8 = undefined;
-    const s: [:0]const u8 = if (value) |v| blk: {
-        const a = @abs(v);
-        const plain = v == 0 or (a >= 1e-4 and a < 1e12);
-        break :blk (if (plain) printZ(&buf, "{d}", .{v}) else printZ(&buf, "{e}", .{v})) catch "?";
-    } else "-";
+    const s = valueText(&buf, value);
     const pad = c.igGetFontSize() * 0.25;
     const w = c.igCalcTextSize(s.ptr, null, false, -1).x + 2 * pad;
     c.igSetCursorScreenPos(v2(right - w, y));

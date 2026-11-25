@@ -155,7 +155,14 @@ pub const EditSession = struct {
         return list.toOwnedSlice(gpa);
     }
 
-    pub const Mark = struct { index: usize, unsaved: bool };
+    pub const Mark = struct {
+        index: usize,
+        unsaved: bool,
+        /// The last step that edited it and can be undone, and how many there are.
+        /// Null if they have all left the history.
+        last: ?What = null,
+        steps: usize = 0,
+    };
 
     /// Every edited frame, in order. Owned by the caller.
     pub fn marks(s: *const EditSession, gpa: Allocator) ![]Mark {
@@ -163,7 +170,12 @@ pub const EditSession = struct {
         errdefer list.deinit(gpa);
         var it = s.frames.iterator();
         while (it.next()) |entry| if (entry.value_ptr.edited != null) {
-            try list.append(gpa, .{ .index = entry.key_ptr.*, .unsaved = isUnsaved(entry.value_ptr) });
+            var mark: Mark = .{ .index = entry.key_ptr.*, .unsaved = isUnsaved(entry.value_ptr) };
+            for (s.steps.items) |step| if (step == .geometry and step.geometry.index == mark.index) {
+                mark.last = step.geometry.what;
+                mark.steps += 1;
+            };
+            try list.append(gpa, mark);
         };
         std.mem.sort(Mark, list.items, {}, struct {
             fn lt(_: void, a: Mark, b: Mark) bool {
@@ -608,11 +620,21 @@ test "edited frames are marked, in order, until their edits are undone" {
     t.s.markSaved(9, EditSession.contentHash(t.s.current(9).?));
     const both = try t.s.marks(test_gpa);
     defer test_gpa.free(both);
-    try testing.expectEqualSlices(EditSession.Mark, &.{ .{ .index = 2, .unsaved = true }, .{ .index = 9, .unsaved = false } }, both);
+    try testing.expectEqualSlices(EditSession.Mark, &.{ .{ .index = 2, .unsaved = true, .last = .change, .steps = 1 }, .{ .index = 9, .unsaved = false, .last = .change, .steps = 1 } }, both);
     _ = t.undo();
     const one = try t.s.marks(test_gpa);
     defer test_gpa.free(one);
-    try testing.expectEqualSlices(EditSession.Mark, &.{.{ .index = 9, .unsaved = false }}, one);
+    try testing.expectEqualSlices(EditSession.Mark, &.{.{ .index = 9, .unsaved = false, .last = .change, .steps = 1 }}, one);
+    // Another step on it, and a revert, which is a step too.
+    try t.moveTo(9, 2);
+    try t.revert(9);
+    const reverted = try t.s.marks(test_gpa);
+    defer test_gpa.free(reverted);
+    try testing.expectEqual(0, reverted.len);
+    _ = t.undo();
+    const again = try t.s.marks(test_gpa);
+    defer test_gpa.free(again);
+    try testing.expectEqualSlices(EditSession.Mark, &.{.{ .index = 9, .unsaved = true, .last = .change, .steps = 2 }}, again);
 }
 
 test "what undo and redo would do is known before" {

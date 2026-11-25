@@ -715,7 +715,7 @@ fn plot(app: *App, d: *App.Document) void {
     } else if (s.scale()) |scale| {
         valueAxis(dl, scale, axis, p0.y, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(p0.x - inset, p0.y), ui.v2(p1.x + inset, p0.y + h), true);
-        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, axis, n, p0.y, h, 4, accent);
+        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, axis, n, p0.y, h, 4, accent, .{ .app = app });
         // The top of a path, pointed at from below.
         if (d.reaction_path) |p| if (p.highest) |i| if (axis.xOf(i)) |x| if (d.stream.energy(i)) |e| {
             const y = yOf(e, scale, p0.y, h, 4) + 3;
@@ -727,6 +727,7 @@ fn plot(app: *App, d: *App.Document) void {
         if (s.energies.items.len < n) aheadOfScan(dl, d, s.energies.items.len, scale, axis, p0.y, h, accent);
         var buf: [64]u8 = undefined;
         ui.valueBox("##energy", p1.x - 4, p0.y + 2, d.stream.energy(d.current));
+        if (app.session.isEdited(d.current)) lanes.staleNote(dl, p1.x - 4, p0.y + 2, d.stream.energy(d.current));
         ui.plotLabel(dl, p0.x + 6, p0.y + 3, label_col, energyLabel(app, d, &buf));
     } else {
         const msg: [:0]const u8 = if (scanned < n) "scanning energies..." else "no energies in this file";
@@ -789,7 +790,8 @@ fn plot(app: *App, d: *App.Document) void {
         const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
         const at = if (app.fine_scrub != null) head else @as(f64, @floatFromInt(i));
         if (c.igBeginTooltip()) {
-            if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}", .{ i + 1, e, unit orelse "" }) else ui.text("frame {d}", .{i + 1});
+            const stale_here = if (app.session.isEdited(i)) " (stale)" else "";
+            if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}{s}", .{ i + 1, e, unit orelse "", stale_here }) else ui.text("frame {d}", .{i + 1});
             if (s.coord) |*x| {
                 var buf: [256]u8 = undefined;
                 ui.text("axis: {s}", .{x.describe(at, coordUnit(app), &buf)});
@@ -798,20 +800,30 @@ fn plot(app: *App, d: *App.Document) void {
                 // Names never change, so it needn't be locked for them.
                 const name = lane.source.table.columns[lane.column].name;
                 const file = std.fs.path.basename(lane.source.path);
-                if (lanes.valueAt(app, lane, at)) |v| ui.text("{s}: {s} = {d:.8}", .{ file, name, v }) else ui.text("{s}: {s} = -", .{ file, name });
+                const stale = if (lanes.staleAt(app, lane, at)) " (stale)" else "";
+                if (lanes.valueAt(app, lane, at)) |v| ui.text("{s}: {s} = {d:.8}{s}", .{ file, name, v, stale }) else ui.text("{s}: {s} = -", .{ file, name });
             }
             if (d.reaction_path) |p| if (p.highest == i) ui.text("highest point of the path", .{});
-            for (marks) |m| if (m.index == i) ui.text("{s}", .{if (m.unsaved) "edited, not saved" else "edited, saved"});
+            for (marks) |m| if (m.index == i) markText(m);
             c.igEndTooltip();
         }
     }
+}
+
+/// Which edits made the values of a frame stale.
+fn markText(m: Mark) void {
+    const saved = if (m.unsaved) "not saved" else "saved";
+    if (m.last) |what| {
+        ui.text("edited ({s}): last by {t}{s}, which Ctrl+Z undoes", .{ saved, what, if (m.steps > 1) ", one of several steps" else "" });
+    } else ui.text("edited ({s}): its edits are no longer in the undo history; Edit > Revert undoes them", .{saved});
+    ui.textDisabled("Values read from files for this frame are stale. Click the mark to go there.", .{});
 }
 
 /// The energy's unit, whether it is fitted, and whether the playhead's is stale.
 fn energyLabel(app: *const App, d: *const App.Document, buf: []u8) [:0]const u8 {
     const of = if (app.timeline.fitted != null) "  fitted" else "";
     // The energy at the playhead is the file's; an edited frame has none.
-    const stale = if (app.session.isEdited(d.current)) "  stale: this frame is edited" else "";
+    const stale = if (app.session.isEdited(d.current)) "  stale at the playhead: its frame is edited" else "";
     const unit = d.format.energyUnit();
     return (if (unit) |u| ui.printZ(buf, "E ({s}){s}{s}", .{ u, of, stale }) else ui.printZ(buf, "E{s}{s}", .{ of, stale })) catch "E";
 }
@@ -936,7 +948,7 @@ fn strip(app: *App, d: *App.Document) void {
     c.ImDrawList_AddRectFilled(dl, outer0, outer1, c.igGetColorU32_Col(c.ImGuiCol_FrameBg, 1), 3, 0);
     c.ImDrawList_PushClipRect(dl, outer0, outer1, true);
     if (asScale(s.energy_pyramid.range(s.energies.items, 0, s.energies.items.len))) |scale| {
-        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, whole, n, outer0.y, h, 3, lineColor(app));
+        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, whole, n, outer0.y, h, 3, lineColor(app), .{ .app = app });
     }
     const cover = c.igGetColorU32_Col(c.ImGuiCol_WindowBg, 0.65);
     c.ImDrawList_AddRectFilled(dl, outer0, ui.v2(x_lo, outer1.y), cover, 0, 0);
