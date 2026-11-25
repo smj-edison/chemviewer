@@ -687,7 +687,7 @@ fn plot(app: *App, d: *App.Document) void {
     } else if (s.scale()) |scale| {
         valueAxis(dl, scale, axis, p0.y, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(p0.x - inset, p0.y), ui.v2(p1.x + inset, p0.y + h), true);
-        lanes.curve(dl, false, s.energies.items, &s.energy_pyramid, each_frame, scale, axis, n, p0.y, h, 4, accent);
+        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, axis, n, p0.y, h, 4, accent);
         // The top of a path, pointed at from below.
         if (d.reaction_path) |p| if (p.highest) |i| if (axis.xOf(i)) |x| if (d.stream.energy(i)) |e| {
             const y = yOf(e, scale, p0.y, h, 4) + 3;
@@ -889,7 +889,7 @@ fn strip(app: *App, d: *App.Document) void {
     c.ImDrawList_AddRectFilled(dl, outer0, outer1, c.igGetColorU32_Col(c.ImGuiCol_FrameBg, 1), 3, 0);
     c.ImDrawList_PushClipRect(dl, outer0, outer1, true);
     if (asScale(s.energy_pyramid.range(s.energies.items, 0, s.energies.items.len))) |scale| {
-        lanes.curve(dl, false, s.energies.items, &s.energy_pyramid, each_frame, scale, whole, n, outer0.y, h, 3, lineColor(app));
+        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, whole, n, outer0.y, h, 3, lineColor(app));
     }
     const cover = c.igGetColorU32_Col(c.ImGuiCol_WindowBg, 0.65);
     c.ImDrawList_AddRectFilled(dl, outer0, ui.v2(x_lo, outer1.y), cover, 0, 0);

@@ -67,7 +67,7 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
         const scale: Scale = lane.fitted orelse .{ .lo = whole.lo, .hi = whole.hi };
         plot.valueAxis(dl, scale, axis, top, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(axis.x0 - 4, top), ui.v2(axis.x0 + axis.width + 4, top + h), true);
-        curve(dl, lane.points, values, pyramid, al, scale, axis, n, top, h, 4, color(app, i));
+        curve(dl, lane.points, a.state != .reading, values, pyramid, al, scale, axis, n, top, h, 4, color(app, i));
         c.ImDrawList_PopClipRect(dl);
         const label = ui.printZ(&buf, "{s}: {s}{s}{s}{s}{s}  {s}{s}{s}", .{
             name,                                  column,
@@ -139,7 +139,8 @@ fn outside(dl: *c.ImDrawList, al: cv.alignment.Alignment, rows: usize, n: usize,
 
 /// Steps, each value until the next row, or dots. With more rows than pixel columns,
 /// the lowest and highest per column.
-pub fn curve(dl: *c.ImDrawList, points: bool, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, pad: f32, col: u32) void {
+/// `complete`: there are no more values, and the last holds to the trajectory's end.
+pub fn curve(dl: *c.ImDrawList, points: bool, complete: bool, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, pad: f32, col: u32) void {
     const rows = values.len;
     const in_view = axis.rows(al, rows);
     // The line that comes into view from the left, too.
@@ -165,7 +166,7 @@ pub fn curve(dl: *c.ImDrawList, points: bool, values: []const f64, pyramid: *con
             const y = plot.yOf(v, scale, top, h, pad);
             if (!points) {
                 if (prev_y) |p| c.ImDrawList_AddLine(dl, ui.v2(x, p), ui.v2(x, y), col, 1, 0);
-                const until = @min(al.frameOf(row + 1), last);
+                const until = if (complete or row + 1 < rows) @min(al.frameOf(row + 1), last) else frame;
                 c.ImDrawList_AddLine(dl, ui.v2(x, y), ui.v2(axis.toX(until) orelse x, y), col, 1, 0);
             }
             if (points or roomy) c.ImDrawList_AddCircleFilled(dl, ui.v2(x, y), 2, col, 0);
@@ -200,7 +201,7 @@ pub fn curve(dl: *c.ImDrawList, points: bool, values: []const f64, pyramid: *con
         prev = .{ ya, yb };
     }
     // The last row's value holds to the trajectory's end.
-    if (points or end < rows or !std.math.isFinite(values[rows - 1])) return;
+    if (points or !complete or end < rows or !std.math.isFinite(values[rows - 1])) return;
     const from = @max(axis.place(al.frameOf(rows - 1)) orelse return, axis.window.lo);
     const until = @min(axis.place(last) orelse return, axis.window.hi);
     if (until <= from) return;
