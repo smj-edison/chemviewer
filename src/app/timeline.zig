@@ -30,7 +30,7 @@ pub fn draw(app: *App, h: f32) void {
     c.igBeginDisabled(n < 2);
     if (c.igButton("|<", ui.v2(0, 0))) app.setFrame(0);
     c.igSameLine(0, -1);
-    if (c.igButton("<", ui.v2(0, 0))) app.setFrame(d.current -| 1);
+    if (c.igButton("<", ui.v2(0, 0))) app.stepBack(false);
     c.igSameLine(0, -1);
     if (c.igButton(if (app.playing) "Pause" else " Play", ui.v2(c.igGetFontSize() * 4.6, 0))) app.togglePlay();
     c.igSameLine(0, -1);
@@ -70,17 +70,18 @@ pub fn draw(app: *App, h: f32) void {
         }
         if (hovered and c.igBeginTooltip()) {
             var buf: [256]u8 = undefined;
-            ui.text("Where the playhead is on the axis: {s}.", .{plot.coordText(app, x, at, &buf)});
+            ui.text("Where the playhead is on the axis: {s}.", .{x.describe(at, plot.coordUnit(app), &buf)});
             ui.text("Type a value and press Enter to go there.", .{});
             c.igEndTooltip();
         }
         c.igSameLine(0, -1);
         // Never mistaken for a value in the file. It keeps its room, so that nothing moves.
         const left = c.igGetCursorScreenPos();
-        const doubt: [:0]const u8 = if (x.row(at)) |row|
-            (if (x.isRow(at)) "" else if (row + 1 == x.values.len) "last sample" else "estimated")
-        else
-            "";
+        const doubt: [:0]const u8 = switch (x.origin(at)) {
+            .none, .sample => "",
+            .last => "last sample",
+            .estimated => "estimated",
+        };
         c.igDummy(ui.v2(c.igCalcTextSize("last sample", null, false, -1).x, c.igGetFrameHeight()));
         c.ImDrawList_AddText_Vec2(c.igGetWindowDrawList(), ui.v2(left.x, left.y + c.igGetStyle().*.FramePadding.y), c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 1), doubt.ptr, null);
         c.igSameLine(0, -1);
@@ -90,7 +91,7 @@ pub fn draw(app: *App, h: f32) void {
     c.igSameLine(0, -1);
     _ = c.igCheckbox("Loop", &app.loop_playback);
     c.igSameLine(0, -1);
-    if (c.igCheckbox("Interpolate", &app.interpolate) and !app.interpolate) app.moveTo(d.current);
+    if (c.igCheckbox("Interpolate", &app.interpolate) and !app.interpolate and app.playing) app.moveTo(d.current);
     ui.tooltip("Play smoothly at the screen's frame rate: atoms follow a smooth curve through every real step (never overshooting between steps); the fps sets steps per second. Pausing or editing goes back to the step it was playing from.");
     c.igSameLine(0, -1);
     var lock = app.lock_rotation;

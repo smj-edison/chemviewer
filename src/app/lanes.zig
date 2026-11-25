@@ -155,7 +155,7 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
                 prev_y = null;
                 continue;
             }
-            const x = axis.toX(frame) orelse {
+            const x = axis.startX(frame, @min(al.frameOf(row + 1), last)) orelse {
                 prev_y = null;
                 continue;
             };

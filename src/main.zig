@@ -42,7 +42,7 @@ const Args = struct {
     data_len: usize = 0,
     lanes: [16][]const u8 = undefined,
     lanes_len: usize = 0,
-    /// Column that is the axis.
+    /// Variable that is the axis.
     axis: ?[]const u8 = null,
     /// First and last visible frame of the timeline, 0-based.
     window: ?[2]f64 = null,
@@ -316,12 +316,12 @@ pub fn main(init: std.process.Init) !void {
     for (args.data[0..args.data_len]) |path| data_mod.attach(&app, path);
     for (args.lanes[0..args.lanes_len]) |name| if (!try app.data.addLane(gpa, name)) {
         std.log.err("no variable {s} in the data", .{name});
-        return error.NoSuchColumn;
+        return error.NoSuchVariable;
     };
 
     if (args.axis) |name| if (!app.data.chooseAxis(name)) {
         std.log.err("no variable {s} in the data", .{name});
-        return error.NoSuchColumn;
+        return error.NoSuchVariable;
     };
 
     var startup: Startup = .{ .args = args, .start = Io.Timestamp.now(io, .awake) };

@@ -21,6 +21,8 @@ pub const State = struct {
     document: u64 = 0,
     /// Window of the next file that is opened, in frames.
     initial: ?[2]f64 = null,
+    /// It, until the axis is what it is for.
+    opened_with: ?[2]f64 = null,
     /// Where the playhead was, to follow it.
     last_head: f64 = 0,
     was_playing: bool = false,
@@ -75,11 +77,23 @@ pub const State = struct {
     pub fn updateCoord(s: *State, app: *App, d: *const App.Document) void {
         const n = d.frameCount();
         const old = if (s.coord_key) |k| k.column else null;
+        const changes = s.coord_changes;
         s.remake(app, n);
         const new = if (s.coord_key) |k| k.column else null;
-        if (std.meta.eql(old, new)) return;
-        // Other places: everything in view, to begin with.
+        s.window.least = if (s.coord) |*x| x.leastIn(s.window) else 10;
+        if (std.meta.eql(old, new)) {
+            // Moved with its alignment, not by the user.
+            if (s.coord_changes != changes) s.last_head = s.place(playhead(app, d)) orelse s.last_head;
+            return;
+        }
+        // Other places: everything in view, to begin with, or what was asked for.
         s.window = .all(n);
+        if (s.opened_with) |r| {
+            s.opened_with = null;
+            const lo = s.place(r[0]) orelse 0;
+            const hi = s.place(r[1]) orelse s.window.hi;
+            s.window = s.window.withLo(lo, n).withHi(hi, n);
+        }
         s.grab = null;
         s.pan_x = null;
         s.last_head = s.place(playhead(app, d)) orelse 0;
@@ -96,8 +110,14 @@ pub const State = struct {
         if (has_unit) if (s.coord_key) |k| if (std.meta.eql(k, key)) return;
         const name = a.table.columns[want.column].name;
         const made = a.coordinate(app.gpa, want.column, n) catch |e| {
-            app.data.axis = null;
-            s.dropCoord(app.gpa);
+            // What was the axis still is, unless that is what has changed.
+            const was = if (s.coord_key) |k| k.column else null;
+            if (was != null and !std.meta.eql(was.?, want)) {
+                app.data.axis = was;
+            } else {
+                app.data.axis = null;
+                s.dropCoord(app.gpa);
+            }
             return app.fail("Could not make {s} the axis: {t}", .{ name, e });
         };
         s.dropCoord(app.gpa);
@@ -132,6 +152,7 @@ pub const State = struct {
         if (s.document != app.documents_opened) {
             s.document = app.documents_opened;
             s.window = if (s.initial) |r| .between(r[0], r[1], n) else .all(n);
+            s.opened_with = s.initial;
             s.initial = null;
             s.fitted = null;
             s.pan_x = null;
@@ -243,6 +264,14 @@ fn gutter(app: *App) f32 {
     return @ceil((widest + 0.8 * fs) / fs) * fs;
 }
 
+/// How much of the energies to draw. Finding the places of a variable's frames takes a
+/// while, so it isn't done for every few that are scanned.
+fn scanSteps(s: *const State, scanned: usize, n: usize) usize {
+    if (s.coord == null or scanned >= n) return scanned;
+    const step = n / 100 + 1;
+    return scanned / step * step;
+}
+
 /// Energies, where the axis has their frames.
 const Placed = struct {
     stream: *cv.stream.FrameStream,
@@ -272,22 +301,6 @@ fn axisName(app: *const App, buf: []u8) [:0]const u8 {
 pub fn coordUnit(app: *const App) ?[]const u8 {
     const k = (app.timeline.coord_key orelse return null).column;
     return lanes.cut(k.source.unitOf(k.column) orelse return null, 20);
-}
-
-/// What the axis is at a position, and where that is from.
-pub fn coordText(app: *const App, x: *const Coordinate, position: f64, buf: []u8) []const u8 {
-    const value = x.valueAt(position) orelse return "nothing before its first sample";
-    const row = x.row(position).?;
-    var w: std.Io.Writer = .fixed(buf);
-    const unit = coordUnit(app);
-    const at = x.at.frameOf(row) + 1;
-    (blk: {
-        w.print("{d}{s}{s}, ", .{ value, if (unit != null) " " else "", unit orelse "" }) catch |e| break :blk e;
-        if (x.isRow(position)) break :blk w.print("of the sample at frame {d}", .{at});
-        if (row + 1 == x.values.len) break :blk w.print("of its last sample, at frame {d}", .{at});
-        break :blk w.print("estimated between the samples at frames {d} and {d}", .{ at, at + x.at.frames_per_row });
-    }) catch {};
-    return w.buffered();
 }
 
 /// What the axis can be, and what it can't and why.
@@ -507,9 +520,10 @@ fn plot(app: *App, d: *App.Document) void {
     const accent = lineColor(app);
     const label_col = c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 1);
     const scanned = d.stream.energiesScanned();
+    const drawn = scanSteps(s, scanned, n);
     const cols: usize = @intFromFloat(@max(w, 2));
     const env = &s.plot_env;
-    env.update(app.gpa, .{ .values = scanned, .document = app.documents_opened, .n = n, .window = s.window, .cols = cols, .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = axis });
+    env.update(app.gpa, .{ .values = drawn, .document = app.documents_opened, .n = n, .window = s.window, .cols = cols, .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = axis });
     const unit = d.format.energyUnit();
     const head = playhead(app, d);
     const lanes_top = if (app.data.show_energy) p0.y + h else p0.y;
@@ -585,17 +599,18 @@ fn plot(app: *App, d: *App.Document) void {
     if (hovered and n > 0 and s.pan_x == null) {
         // Scrubbing finely, the mouse stays and the playhead moves.
         const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
+        const at = if (app.fine_scrub != null) head else @as(f64, @floatFromInt(i));
         if (c.igBeginTooltip()) {
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}", .{ i + 1, e, unit orelse "" }) else ui.text("frame {d}", .{i + 1});
             if (s.coord) |*x| {
-                var buf: [128]u8 = undefined;
-                ui.text("axis: {s}", .{coordText(app, x, if (app.fine_scrub != null) head else @floatFromInt(i), &buf)});
+                var buf: [256]u8 = undefined;
+                ui.text("axis: {s}", .{x.describe(at, coordUnit(app), &buf)});
             }
             for (app.data.lanes.items) |lane| {
                 // Names never change, so it needn't be locked for them.
                 const name = lane.source.table.columns[lane.column].name;
                 const file = std.fs.path.basename(lane.source.path);
-                if (lanes.valueAt(app, lane, @floatFromInt(i))) |v| ui.text("{s}: {s} = {d:.8}", .{ file, name, v }) else ui.text("{s}: {s} = -", .{ file, name });
+                if (lanes.valueAt(app, lane, at)) |v| ui.text("{s}: {s} = {d:.8}", .{ file, name, v }) else ui.text("{s}: {s} = -", .{ file, name });
             }
             for (marks) |m| if (m.index == i) ui.text("{s}", .{if (m.unsaved) "edited, not saved" else "edited, saved"});
             c.igEndTooltip();
@@ -751,12 +766,12 @@ fn strip(app: *App, d: *App.Document) void {
     c.ImDrawList_AddRectFilled(dl, outer0, outer1, c.igGetColorU32_Col(c.ImGuiCol_FrameBg, 1), 3, 0);
     c.ImDrawList_PushClipRect(dl, outer0, outer1, true);
     const env = &s.strip_env;
-    env.update(app.gpa, .{ .values = d.stream.energiesScanned(), .document = app.documents_opened, .n = n, .window = whole.window, .cols = @intFromFloat(@max(whole.width, 2)), .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = whole });
+    env.update(app.gpa, .{ .values = scanSteps(s, d.stream.energiesScanned(), n), .document = app.documents_opened, .n = n, .window = whole.window, .cols = @intFromFloat(@max(whole.width, 2)), .axis = s.coord_changes }, &Placed{ .stream = d.stream, .axis = whole });
     if (env.scale()) |scale| curve(dl, d, env, scale, whole, outer0.y, h, 3, lineColor(app));
     const cover = c.igGetColorU32_Col(c.ImGuiCol_WindowBg, 0.65);
     c.ImDrawList_AddRectFilled(dl, outer0, ui.v2(x_lo, outer1.y), cover, 0, 0);
     c.ImDrawList_AddRectFilled(dl, ui.v2(x_hi, outer0.y), outer1, cover, 0, 0);
-    if (n > 1) if (whole.xOf(d.current)) |x| {
+    if (n > 1) if (whole.toX(playhead(app, d))) |x| {
         c.ImDrawList_AddLine(dl, ui.v2(x, outer0.y), ui.v2(x, outer1.y), headColor(app, light), 2, 0);
     };
     const edge = c.igGetColorU32_Col(c.ImGuiCol_Text, 0.8);
@@ -771,7 +786,7 @@ fn strip(app: *App, d: *App.Document) void {
     var level: f32 = @floatCast(s.window.zoomLevel(n));
     if (c.igSliderFloat("##zoom", &level, 0, 1, "zoom", c.ImGuiSliderFlags_NoInput)) {
         // Around the playhead if it is in view.
-        const current = s.place(@floatFromInt(d.current)) orelse s.window.lo - 1;
+        const current = s.place(playhead(app, d)) orelse s.window.lo - 1;
         const at = if (s.window.containsAt(current)) current else s.window.middle();
         s.window = s.window.atLevel(level, at, n);
     }

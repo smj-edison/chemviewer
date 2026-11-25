@@ -1,4 +1,4 @@
-//! Lowest and highest of any stretch of a series at little cost: those of every 16
+//! Lowest and highest of any stretch of a variable at little cost: those of every 16
 //! values, of every 16 of these, and so on. Only full blocks are kept, so adding
 //! values never changes what is there.
 const std = @import("std");

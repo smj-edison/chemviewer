@@ -212,6 +212,7 @@ pub fn closeDocument(app: *App) void {
     app.plot_drag = null;
     app.playing = false;
     app.interp_t = 0;
+    app.rest = null;
     app.clearDiff();
     var d = app.doc orelse return;
     d.stream.deinit();
@@ -456,7 +457,7 @@ fn fineScrubMotion(app: *App, dx: f32) void {
     const to = @as(i64, @intCast(d.current)) + @as(i64, @intFromFloat(whole));
     const index: usize = @intCast(std.math.clamp(to, 0, last));
     // Pushing on at either end isn't asking for that frame again.
-    if (index != d.current) app.setFrame(index);
+    if (index != d.current) app.setFrame(index) else if (whole < 0) app.rest = null;
 }
 
 /// Go to a frame by hand, trying it again if it couldn't be read.
@@ -471,6 +472,13 @@ fn keyFrame(app: *App, index: usize, held: bool) void {
     const d = app.doc orelse return;
     if (held and @min(index, d.frameCount() - 1) == d.current) return;
     app.setFrame(index);
+}
+
+/// One frame back; from between two, to the first of them.
+pub fn stepBack(app: *App, held: bool) void {
+    const d = app.doc orelse return;
+    if (app.rest != null) return app.moveTo(d.current);
+    app.keyFrame(d.current -| 1, held);
 }
 
 /// Go to a frame without retrying it.
@@ -494,7 +502,7 @@ pub fn goTo(app: *App, position: f64) void {
     const near = @abs(@round(at) - at) < 1e-6;
     const floor = if (near) @round(at) else @floor(at);
     const frame: usize = @intFromFloat(floor);
-    if (app.playing) app.togglePlay();
+    if (!near and app.playing) app.togglePlay();
     if (frame == d.current) app.moveTo(frame) else app.setFrame(frame);
     if (!near) app.rest = .{ .frame = frame, .part = at - floor };
 }
@@ -985,7 +993,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 c.SDLK_N => app.show_atom_numbers = !app.show_atom_numbers,
                 c.SDLK_SPACE => app.togglePlay(),
                 c.SDLK_RIGHT, c.SDLK_PERIOD => app.keyFrame(d.current + 1, held),
-                c.SDLK_LEFT, c.SDLK_COMMA => app.keyFrame(d.current -| 1, held),
+                c.SDLK_LEFT, c.SDLK_COMMA => app.stepBack(held),
                 c.SDLK_PAGEDOWN => app.keyFrame(d.current + @max(1, n / 20), held),
                 c.SDLK_PAGEUP => app.keyFrame(d.current -| @max(1, n / 20), held),
                 c.SDLK_HOME => app.keyFrame(0, held),
@@ -3908,10 +3916,29 @@ test "the playhead rests between frames, and everything floors" {
     try expectEqual(0, plot_mod.playhead(&t.app, d));
     t.app.goTo(6.9999999999);
     try expectEqual(7, plot_mod.playhead(&t.app, d));
+    // Another file starts at its beginning.
+    t.app.goTo(0.5);
+    try t.open(5);
+    try expectEqual(0, plot_mod.playhead(&t.app, &t.app.doc.?));
 }
 
-test "a column as the axis: chosen, kept up, refused, and gone with its file" {
-    const Window = cv.window.Window;
+test "back from between two frames is to the first of them, and playing goes on at a whole frame" {
+    var t: TestApp = try .init(20);
+    defer t.deinit();
+    const d = &t.app.doc.?;
+    t.app.goTo(2.25);
+    t.app.stepBack(false);
+    try expectEqual(2, plot_mod.playhead(&t.app, d));
+    t.app.stepBack(false);
+    try expectEqual(1, plot_mod.playhead(&t.app, d));
+    t.app.playing = true;
+    t.app.goTo(6);
+    try expect(t.app.playing);
+    t.app.goTo(6.5);
+    try expect(!t.app.playing);
+}
+
+test "a variable as the axis: chosen, kept up, refused, and gone with its file" {
     var t: TestApp = try .init(41);
     defer t.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -3931,11 +3958,11 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     }
     s.window = .between(5, 20, 41);
     s.updateCoord(&t.app, d);
-    try expectEqual(Window.all(41), s.window);
+    try expect(s.window.isAll(41));
     // 10 frames per row: frame 25 is at row 2.
     var text: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("4.5, estimated between the samples at frames 21 and 31", plot_mod.coordText(&t.app, &s.coord.?, 25, &text));
-    try std.testing.expectEqualStrings("4, of the sample at frame 21", plot_mod.coordText(&t.app, &s.coord.?, 20, &text));
+    try std.testing.expectEqualStrings("4.5, estimated between the samples at frames 21 and 31", s.coord.?.describe(25, plot_mod.coordUnit(&t.app), &text));
+    try std.testing.expectEqualStrings("4, of the sample at frame 21", s.coord.?.describe(20, plot_mod.coordUnit(&t.app), &text));
     const changes = s.coord_changes;
     s.updateCoord(&t.app, d);
     try expectEqual(changes, s.coord_changes);
@@ -3943,10 +3970,10 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     s.window = .between(0, 11, 41);
     data.sources.items[0].alignment = .byHand(5, 8);
     s.updateCoord(&t.app, d);
-    try expectEqual(Window{ .lo = 0, .hi = 11 }, s.window);
+    try expectEqual([2]f64{ 0, 11 }, [2]f64{ s.window.lo, s.window.hi });
     try expectEqual(5, s.coord.?.first);
     s.follow(&t.app, d); // frame 0 has no place
-    try expectEqual(Window{ .lo = 0, .hi = 11 }, s.window);
+    try expectEqual([2]f64{ 0, 11 }, [2]f64{ s.window.lo, s.window.hi });
     try t.show(40);
     s.follow(&t.app, d);
     try expect(s.window.containsAt(s.coord.?.place(40).?));
@@ -3955,7 +3982,7 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     s.updateCoord(&t.app, d);
     try expect(s.coord == null and data.axis == null);
     try std.testing.expectEqualStrings("up_down can't be the axis: turns back at sample 3", t.app.messages.last.?.text());
-    // Out of memory.
+    // Out of memory: as it was.
     try expect(data.chooseAxis("s"));
     var failing: std.testing.FailingAllocator = .init(TestApp.gpa, .{ .fail_index = 0 });
     t.app.gpa = failing.allocator();
@@ -3963,6 +3990,30 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     t.app.gpa = TestApp.gpa;
     try expect(s.coord == null and data.axis == null);
     try expectEqual(.failure, t.app.messages.last.?.kind);
+    // Its unit is unknown again; without, it is refused, once.
+    data.sources.items[0].table.time = 0;
+    data.sources.items[0].unit = .{ .unit = .fs, .origin = .user };
+    try expect(data.chooseAxis("s"));
+    s.updateCoord(&t.app, d);
+    try expect(s.coord != null);
+    data.sources.items[0].unit = .{};
+    s.updateCoord(&t.app, d);
+    try expect(s.coord == null and data.axis == null);
+    data.sources.items[0].table.time = null;
+    // Out of memory while there is another: that one stays.
+    try expect(data.chooseAxis("s"));
+    s.updateCoord(&t.app, d);
+    const was = data.axis.?;
+    data.axis = .{ .source = was.source, .column = 1 };
+    data.sources.items[0].table.columns[1].values.items[3] = 1;
+    data.sources.items[0].table.columns[1].values.items[4] = 0;
+    data.sources.items[0].table.columns[1].values.items[0] = 2;
+    failing = .init(TestApp.gpa, .{ .fail_index = 0 });
+    t.app.gpa = failing.allocator();
+    s.updateCoord(&t.app, d);
+    t.app.gpa = TestApp.gpa;
+    try expectEqual(was, data.axis.?);
+    try expect(s.coord != null);
     // Removed.
     try expect(data.chooseAxis("s"));
     s.updateCoord(&t.app, d);
@@ -3970,7 +4021,7 @@ test "a column as the axis: chosen, kept up, refused, and gone with its file" {
     data.detach(0);
     s.updateCoord(&t.app, d);
     try expect(s.coord == null);
-    try expectEqual(Window.all(41), s.window);
+    try expect(s.window.isAll(41));
 }
 
 test "saving during a blend saves the step it plays from" {

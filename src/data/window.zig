@@ -9,6 +9,8 @@ pub const Window = struct {
     /// Frames that data reaches past the trajectory's ends.
     before: f64 = 0,
     after: f64 = 0,
+    /// The least to show. Fewer than ten frames say little.
+    least: f64 = 10,
 
     /// Everything of `n` frames.
     pub fn all(n: usize) Window {
@@ -22,17 +24,19 @@ pub const Window = struct {
 
     /// The same, with data that reaches so far. What shows everything still does.
     pub fn reaching(w: Window, before: f64, after: f64, n: usize) Window {
-        const r: Window = .{ .lo = w.lo, .hi = w.hi, .before = before, .after = after };
+        const r: Window = .{ .lo = w.lo, .hi = w.hi, .before = before, .after = after, .least = w.least };
         return if (w.isAll(n)) r.whole(n) else r.fitted(n);
     }
 
     fn to(w: Window, lo: f64, hi: f64) Window {
-        return .{ .lo = lo, .hi = hi, .before = w.before, .after = w.after };
+        return .{ .lo = lo, .hi = hi, .before = w.before, .after = w.after, .least = w.least };
     }
 
     fn total(w: Window, n: usize) f64 {
         return w.before + last(n) + w.after;
     }
+
+    const least_ever = 1e-9;
 
     fn last(n: usize) f64 {
         return @floatFromInt(n -| 1);
@@ -54,21 +58,20 @@ pub const Window = struct {
         return w.lo <= -w.before and w.hi >= last(n) + w.after;
     }
 
-    /// The least that always has ten frames in it, wherever it starts. Fewer
-    /// say little.
-    fn leastSpan(n: usize) f64 {
-        return @min(10, last(n));
+    /// With frames in their own places, it always has ten in it.
+    fn leastSpan(w: Window, n: usize) f64 {
+        return @min(w.least, last(n));
     }
 
     /// Whether there is anything to zoom in to.
     pub fn canZoom(n: usize) bool {
-        return last(n) > leastSpan(n);
+        return n > 11;
     }
 
     /// Within the trajectory and the data past it; keeps the span where it can.
     fn fitted(w: Window, n: usize) Window {
         const end = last(n) + w.after;
-        const s = std.math.clamp(w.span(), leastSpan(n), w.total(n));
+        const s = std.math.clamp(w.span(), w.leastSpan(n), w.total(n));
         // Rounding can make the room for it a little too small.
         const lo = @max(@min(w.lo, end - s), -w.before);
         return w.to(lo, @min(lo + s, end));
@@ -81,7 +84,7 @@ pub const Window = struct {
 
     /// Show `factor` times less, with `at` staying where it is.
     pub fn zoomed(w: Window, at: f64, factor: f64, n: usize) Window {
-        const s = std.math.clamp(w.span() / factor, leastSpan(n), w.total(n));
+        const s = std.math.clamp(w.span() / factor, w.leastSpan(n), w.total(n));
         const t = if (w.span() > 0) std.math.clamp((at - w.lo) / w.span(), 0, 1) else 0.5;
         const lo = w.lo + t * w.span() - t * s;
         return w.to(lo, lo + s).fitted(n);
@@ -124,25 +127,25 @@ pub const Window = struct {
 
     /// Move one end; the other stays.
     pub fn withLo(w: Window, lo: f64, n: usize) Window {
-        return w.to(std.math.clamp(lo, -w.before, @max(w.hi - leastSpan(n), -w.before)), w.hi);
+        return w.to(std.math.clamp(lo, -w.before, @max(w.hi - w.leastSpan(n), -w.before)), w.hi);
     }
 
     pub fn withHi(w: Window, hi: f64, n: usize) Window {
         const end = last(n) + w.after;
-        return w.to(w.lo, std.math.clamp(hi, @min(w.lo + leastSpan(n), end), end));
+        return w.to(w.lo, std.math.clamp(hi, @min(w.lo + w.leastSpan(n), end), end));
     }
 
     /// How far it is zoomed in: 0 = everything, 1 = as far as it goes. Each
     /// step shows the same fraction less.
     pub fn zoomLevel(w: Window, n: usize) f64 {
-        const most = w.total(n) / @max(leastSpan(n), 1);
+        const most = w.total(n) / @max(w.leastSpan(n), least_ever);
         if (most <= 1) return 0;
-        return std.math.clamp(@log(w.total(n) / @max(w.span(), leastSpan(n))) / @log(most), 0, 1);
+        return std.math.clamp(@log(w.total(n) / @max(w.span(), w.leastSpan(n))) / @log(most), 0, 1);
     }
 
     /// Zoomed to that level around `at`.
     pub fn atLevel(w: Window, level: f64, at: f64, n: usize) Window {
-        const most = w.total(n) / @max(leastSpan(n), 1);
+        const most = w.total(n) / @max(w.leastSpan(n), least_ever);
         if (most <= 1) return w.whole(n);
         const s = w.total(n) / @exp(std.math.clamp(level, 0, 1) * @log(most));
         return w.zoomed(at, w.span() / s, n);

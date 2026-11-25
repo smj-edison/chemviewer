@@ -31,6 +31,8 @@ pub const Attached = struct {
     state: State = .reading,
     /// Bytes behind us. Guarded by `mutex`.
     read: u64 = 0,
+    /// The time unit, once the worker has looked for it. Guarded by `mutex`.
+    found: ?units.Found = null,
     /// Whether the user has been told that it failed. Used only by the UI.
     told: bool = false,
 
@@ -68,7 +70,7 @@ pub const Attached = struct {
         const size = try file.length(io);
         const own_path = try gpa.dupe(u8, path);
         errdefer gpa.free(own_path);
-        const unit = try timeUnit(io, gpa, &table, path);
+        const unit = headerUnit(&table);
         const pyramids = try gpa.alloc(Pyramid, table.columns.len);
         errdefer gpa.free(pyramids);
         @memset(pyramids, .{});
@@ -179,13 +181,13 @@ pub const Attached = struct {
         a.alignment = al;
     }
 
-    fn timeUnit(io: Io, gpa: Allocator, table: *const Table, path: []const u8) error{OutOfMemory}!units.Found {
+    fn headerUnit(table: *const Table) units.Found {
         const column = &table.columns[table.time orelse return .{}];
         if (column.unit) |name| {
             if (units.TimeUnit.parse(name)) |u| return .{ .unit = u, .origin = .header };
             return .{ .problem = "its header's isn't one" };
         }
-        if (table.kind == .plumed) return units.find(io, gpa, std.fs.path.dirname(path) orelse ".");
+        if (table.kind == .plumed) return .{ .problem = "still looking for it" };
         return .{ .problem = "its header doesn't say" };
     }
 
@@ -315,8 +317,27 @@ pub const Attached = struct {
         a.state = if (a.table.rows == 0 and a.table.skipped > 0) .{ .failed = error.NotATable } else .done;
     }
 
+    /// What PLUMED's other files say. It can take a while.
+    fn findUnit(a: *Attached) !void {
+        if (a.table.kind != .plumed or a.table.time == null) return;
+        if (a.table.columns[a.table.time.?].unit != null) return;
+        const found = try units.find(a.io, a.gpa, std.fs.path.dirname(a.path) orelse ".");
+        a.lock();
+        defer a.unlock();
+        a.found = found;
+    }
+
+    /// Call locked.
+    fn adoptUnit(a: *Attached) void {
+        const found = a.found orelse return;
+        a.found = null;
+        // Not if the user has said what it is meanwhile.
+        if (a.unit.origin != .user) a.unit = found;
+    }
+
     fn readAll(a: *Attached) !void {
         const io = a.io;
+        try a.findUnit();
         var pending: std.ArrayList(u8) = .empty;
         defer pending.deinit(a.gpa);
         var pos: u64 = 0;
@@ -375,6 +396,7 @@ pub fn resolve(sources: []const *Attached, stream: anytype) void {
     for (sources) |a| {
         a.lock();
         defer a.unlock();
+        a.adoptUnit();
         if (cost <= most_cost) a.compareEnergies(stream, &cost);
         const at = a.aligned(frames);
         if (leader != null or at.rule != .energies) continue;

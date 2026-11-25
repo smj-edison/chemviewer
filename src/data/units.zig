@@ -113,6 +113,7 @@ fn actionOf(line: []const u8) ?[]const u8 {
     var word = it.next() orelse return null;
     if (std.mem.endsWith(u8, word, ":")) word = it.next() orelse return null;
     if (word.len < 2) return null;
+    if (!std.ascii.isUpper(word[0])) return null;
     for (word) |ch| if (!std.ascii.isUpper(ch) and !std.ascii.isDigit(ch) and ch != '_') return null;
     return word;
 }
@@ -167,21 +168,23 @@ const most_files = 5000;
 
 /// The time unit of PLUMED's files in a folder, from any log or input of PLUMED's that
 /// is there. They are known by what is in them. Those that can't be read say nothing.
-pub fn find(io: Io, gpa: Allocator, path: []const u8) error{OutOfMemory}!Found {
+pub fn find(io: Io, gpa: Allocator, path: []const u8) error{ OutOfMemory, Canceled }!Found {
     const nothing: Found = .{ .problem = "no PLUMED log or input beside it says" };
-    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return .{ .problem = "its folder can't be read" };
+    const unreadable: Found = .{ .problem = "its folder can't be read" };
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |e| return if (e == error.Canceled) error.Canceled else unreadable;
     defer dir.close(io);
     const buf = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(buf);
     var found: ?Found = null;
     var it = dir.iterate();
     var looked: usize = 0;
-    while (it.next(io) catch return .{ .problem = "its folder can't be read" }) |entry| {
+    while (it.next(io) catch |e| return if (e == error.Canceled) error.Canceled else unreadable) |entry| {
+        try io.checkCancel();
         if (entry.kind != .file and entry.kind != .sym_link and entry.kind != .unknown) continue;
         looked += 1;
         if (looked > most_files) return .{ .problem = "there are too many files beside it to look at" };
         const name: Name = .of(entry.name);
-        switch (saidBy(io, dir, entry.name, buf)) {
+        switch (try saidBy(io, dir, entry.name, buf)) {
             .nothing => {},
             .unclear => return .{ .name = name, .problem = "isn't clear" },
             .unit => |u| if (found) |f| {
@@ -194,16 +197,16 @@ pub fn find(io: Io, gpa: Allocator, path: []const u8) error{OutOfMemory}!Found {
     return found orelse nothing;
 }
 
-fn saidBy(io: Io, dir: Io.Dir, name: []const u8, buf: []u8) Said {
+fn saidBy(io: Io, dir: Io.Dir, name: []const u8, buf: []u8) error{Canceled}!Said {
     // Opening a pipe could wait for ever.
-    const stat = dir.statFile(io, name, .{}) catch return .nothing;
+    const stat = dir.statFile(io, name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else .nothing;
     if (stat.kind != .file) return .nothing;
-    const file = dir.openFile(io, name, .{}) catch return .nothing;
+    const file = dir.openFile(io, name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else .nothing;
     defer file.close(io);
-    const head = file.readPositionalAll(io, buf[0..head_len], 0) catch return .nothing;
+    const head = file.readPositionalAll(io, buf[0..head_len], 0) catch |e| return if (e == error.Canceled) error.Canceled else .nothing;
     const kind = kindOf(buf[0..head]) orelse return .nothing;
     // Units are set at the start, but a log may begin with other programs' lines.
-    const got = if (head < head_len) head else file.readPositionalAll(io, buf, 0) catch return .nothing;
+    const got = if (head < head_len) head else file.readPositionalAll(io, buf, 0) catch |e| return if (e == error.Canceled) error.Canceled else .nothing;
     return switch (kind) {
         .log => fromLog(buf[0..got]),
         .input => fromInput(buf[0..got]),
@@ -259,6 +262,7 @@ test "PLUMED's files are known by what is in them" {
         "Time[ps] Epot[eV]\n0 1\n",
         "import ase\ninp = \"\"\"\nUNITS TIME=fs\n\"\"\"\n",
         "3\nwater\nO 0 0 0\n",
+        "12\nUNITS TIME=fs\n",
         "UNITS\x00",
     }) |text| try expectEqual(null, kindOf(text));
 }

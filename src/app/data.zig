@@ -14,7 +14,7 @@ pub const Lane = struct {
     column: usize,
     /// Dots instead of steps.
     points: bool,
-    /// Scale the user fitted (null = that of the whole series).
+    /// Scale the user fitted (null = that of the whole variable).
     fitted: ?Scale = null,
 };
 
