@@ -1963,6 +1963,7 @@ pub fn drawUi(app: *App) void {
     measure.hoverOutline(app);
     app.drawLasso();
     app.menuBar();
+    plot_mod.applyDrag(app);
     const timeline_h = timeline_mod.height(app);
     timeline_mod.draw(app, timeline_h);
     app.timeline.wheel = .{};

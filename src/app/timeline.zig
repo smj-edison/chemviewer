@@ -22,7 +22,7 @@ pub fn draw(app: *App, h: f32) void {
     if (!c.igBegin("##timeline", null, flags)) return;
     const bar_at = c.igGetCursorScreenPos();
     const top = c.igGetWindowPos();
-    plot.panelEdge(app, top.y, top.x, c.igGetWindowWidth(), top.y + h, h - plot.viewHeight(app));
+    plot.panelEdge(app, top.y, top.x, c.igGetWindowWidth());
     c.igSetCursorScreenPos(bar_at);
     measure.bar(app);
 

@@ -35,6 +35,9 @@ pub const State = struct {
     hovered: bool = false,
     /// Wheel movement over the UI since the last frame.
     wheel: cv.window.Wheel = .{},
+    /// The edge being dragged, and the gutter meanwhile.
+    drag: ?cv.layout.Drag = null,
+    gutter: f32 = 0,
     /// What the user dragged the panel to.
     panel: cv.layout.Panel = .{},
     plot_env: Envelope = .{},
@@ -268,9 +271,8 @@ const Heights = struct {
 /// More can't be told apart, nor scrolled through.
 const max_slots = 256;
 
-/// Of the plots that are in view.
-pub fn viewHeight(app: *App) f32 {
-    return Heights.of(app).view;
+fn mouseY() f32 {
+    return c.igGetMousePos().y;
 }
 
 fn markSize() f32 {
@@ -304,6 +306,8 @@ fn ticksWidth(scale: Scale, most: usize) f32 {
 
 /// Room left of the plots for their values.
 fn gutter(app: *App) f32 {
+    // Other tick labels would move everything sideways.
+    if (app.timeline.drag != null and app.timeline.gutter > 0) return app.timeline.gutter;
     var widest: f32 = 0;
     const hs: Heights = .of(app);
     if (app.data.show_energy and !app.data.energy_slot.collapsed) if (app.timeline.scale()) |s| {
@@ -316,7 +320,8 @@ fn gutter(app: *App) f32 {
     const fs = c.igGetFontSize();
     var buf: [64]u8 = undefined;
     widest = @max(widest, c.igCalcTextSize(axisName(app, &buf).ptr, null, false, -1).x);
-    return @ceil((widest + 1.8 * fs) / fs) * fs;
+    app.timeline.gutter = @ceil((widest + 1.8 * fs) / fs) * fs;
+    return app.timeline.gutter;
 }
 
 /// How much of the energies to draw. Finding the places of a variable's frames takes a
@@ -538,40 +543,44 @@ fn arrange(app: *App, dl: *c.ImDrawList, hs: Heights, at: c.ImVec2_c, width: f32
         if (slot.collapsed) {
             c.ImDrawList_AddTriangleFilled(dl, ui.v2(m.x - 0.6 * r, m.y - r), ui.v2(m.x + r, m.y), ui.v2(m.x - 0.6 * r, m.y + r), col);
         } else c.ImDrawList_AddTriangleFilled(dl, ui.v2(m.x - r, m.y - 0.6 * r), ui.v2(m.x + r, m.y - 0.6 * r), ui.v2(m.x, m.y + r), col);
+        // The edge above it.
+        c.igSetCursorScreenPos(ui.v2(at.x + 1.4 * fs, y));
+        _ = c.igInvisibleButton("##edge", ui.v2(@max(width - 1.4 * fs, 1), grip), 0);
+        dragEdge(app, i, slot.height, at.x, y, width);
+        if (c.igIsItemHovered(0) and c.igIsMouseDoubleClicked_Nil(c.ImGuiMouseButton_Left)) slot.* = .{};
         y += h;
-        // The edge under it.
-        // Within it, so that the last one isn't scrolled to.
-        c.igSetCursorScreenPos(ui.v2(at.x, y - grip));
-        _ = c.igInvisibleButton("##edge", ui.v2(@max(width, 1), grip), 0);
-        if (c.igIsItemHovered(0) or c.igIsItemActive()) {
-            c.igSetMouseCursor(c.ImGuiMouseCursor_ResizeNS);
-            c.ImDrawList_AddLine(dl, ui.v2(at.x, y - 1), ui.v2(at.x + width, y - 1), c.igGetColorU32_Col(c.ImGuiCol_SeparatorHovered, 1), 2, 0);
-        }
-        if (c.igIsItemHovered(0) and c.igIsMouseDoubleClicked_Nil(c.ImGuiMouseButton_Left)) {
-            slot.* = .{};
-        } else if (c.igIsItemActive() and c.igIsMouseDragging(c.ImGuiMouseButton_Left, -1)) {
-            slot.resize((c.igGetMousePos().y - (y - h)) / fs / hs.stretched);
-        }
     }
 }
 
-/// The edge above the timeline, to drag it higher. `bottom` is the window's; what isn't
-/// plots takes `rest`.
-pub fn panelEdge(app: *App, y: f32, x: f32, width: f32, bottom: f32, rest: f32) void {
-    const fs = c.igGetFontSize();
-    const grip = fs * 0.4;
+/// The last item is an edge: what is shown of it, and the beginning of a drag.
+fn dragEdge(app: *App, slot: ?usize, start: f32, x: f32, y: f32, width: f32) void {
+    if (!c.igIsItemHovered(0) and !c.igIsItemActive()) return;
+    c.igSetMouseCursor(c.ImGuiMouseCursor_ResizeNS);
+    c.ImDrawList_AddLine(c.igGetWindowDrawList(), ui.v2(x, y + 1), ui.v2(x + width, y + 1), c.igGetColorU32_Col(c.ImGuiCol_SeparatorHovered, 1), 2, 0);
+    if (c.igIsItemActivated()) app.timeline.drag = .{ .slot = slot, .mouse = c.igGetMousePos().y / c.igGetFontSize(), .start = start };
+}
+
+/// The edge above the timeline, to drag it higher.
+pub fn panelEdge(app: *App, y: f32, x: f32, width: f32) void {
     c.igSetCursorScreenPos(ui.v2(x, y));
-    _ = c.igInvisibleButton("##panel edge", ui.v2(@max(width, 1), grip), 0);
-    const p = &app.timeline.panel;
-    if (c.igIsItemHovered(0) or c.igIsItemActive()) {
-        c.igSetMouseCursor(c.ImGuiMouseCursor_ResizeNS);
-        c.ImDrawList_AddLine(c.igGetWindowDrawList(), ui.v2(x, y + 1), ui.v2(x + width, y + 1), c.igGetColorU32_Col(c.ImGuiCol_SeparatorHovered, 1), 2, 0);
+    _ = c.igInvisibleButton("##panel edge", ui.v2(@max(width, 1), c.igGetFontSize() * 0.4), 0);
+    dragEdge(app, null, Heights.of(app).view / c.igGetFontSize(), x, y, width);
+    if (c.igIsItemHovered(0) and c.igIsMouseDoubleClicked_Nil(c.ImGuiMouseButton_Left)) app.timeline.panel.height = null;
+}
+
+/// Before anything is laid out, so that nothing lags behind the mouse.
+pub fn applyDrag(app: *App) void {
+    const s = &app.timeline;
+    const d = &(s.drag orelse return);
+    if (!c.igIsMouseDown_Nil(c.ImGuiMouseButton_Left)) {
+        s.drag = null;
+        return;
     }
-    if (c.igIsItemHovered(0) and c.igIsMouseDoubleClicked_Nil(c.ImGuiMouseButton_Left)) {
-        p.height = null;
-    } else if (c.igIsItemActive() and c.igIsMouseDragging(c.ImGuiMouseButton_Left, -1)) {
-        p.resize((bottom - c.igGetMousePos().y - rest) / fs, c.igGetMainViewport().*.Size.y / fs);
-    }
+    const fs = c.igGetFontSize();
+    var slots: [max_slots]*cv.layout.Slot = undefined;
+    var n: usize = 0;
+    while (n < slots.len) : (n += 1) slots[n] = app.data.slot(n) orelse break;
+    _ = d.apply(slots[0..n], &s.panel, c.igGetMousePos().y / fs, c.igGetMainViewport().*.Size.y / fs);
 }
 
 fn plot(app: *App, d: *App.Document) void {
@@ -606,6 +615,12 @@ fn plot(app: *App, d: *App.Document) void {
     c.igSetCursorScreenPos(outer0);
     c.igPushStyleColor_U32(c.ImGuiCol_ChildBg, 0);
     defer c.igPopStyleColor(1);
+    if (s.drag) |drag| if (drag.moved and drag.slot != null and all_h > view_h) {
+        // Scrolled so that the edge is at the mouse.
+        var edge_y: f32 = 0;
+        for (0..drag.slot.?) |i| edge_y += hs.slot((app.data.slot(i) orelse break).*);
+        c.igSetNextWindowScroll(ui.v2(-1, std.math.clamp(edge_y - (mouseY() - outer0.y), 0, all_h - view_h)));
+    };
     _ = c.igBeginChild_Str("##plots", ui.v2(outer_w, view_h), 0, 0);
     const dl = c.igGetWindowDrawList();
     const p0 = ui.v2(left, c.igGetCursorScreenPos().y);
