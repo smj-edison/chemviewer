@@ -1,15 +1,37 @@
 //! The part of the timeline's axis that is visible, in frames (0-based, with
-//! fractions). It always lies within the trajectory and shows at least ten of
-//! its frames, if there are as many.
+//! fractions). It always lies within the trajectory, and what data there is past
+//! its ends, and shows at least ten frames, if there are as many.
 const std = @import("std");
 
 pub const Window = struct {
     lo: f64,
     hi: f64,
+    /// Frames that data reaches past the trajectory's ends.
+    before: f64 = 0,
+    after: f64 = 0,
 
     /// Everything of `n` frames.
     pub fn all(n: usize) Window {
         return .{ .lo = 0, .hi = last(n) };
+    }
+
+    /// Everything there is for this window to show.
+    pub fn whole(w: Window, n: usize) Window {
+        return w.to(-w.before, last(n) + w.after);
+    }
+
+    /// The same, with data that reaches so far. What shows everything still does.
+    pub fn reaching(w: Window, before: f64, after: f64, n: usize) Window {
+        const r: Window = .{ .lo = w.lo, .hi = w.hi, .before = before, .after = after };
+        return if (w.isAll(n)) r.whole(n) else r.fitted(n);
+    }
+
+    fn to(w: Window, lo: f64, hi: f64) Window {
+        return .{ .lo = lo, .hi = hi, .before = w.before, .after = w.after };
+    }
+
+    fn total(w: Window, n: usize) f64 {
+        return w.before + last(n) + w.after;
     }
 
     fn last(n: usize) f64 {
@@ -29,7 +51,7 @@ pub const Window = struct {
     }
 
     pub fn isAll(w: Window, n: usize) bool {
-        return w.lo <= 0 and w.hi >= last(n);
+        return w.lo <= -w.before and w.hi >= last(n) + w.after;
     }
 
     /// The least that always has ten frames in it, wherever it starts. Fewer
@@ -45,10 +67,10 @@ pub const Window = struct {
 
     /// Within the trajectory; keeps the span where it can.
     fn fitted(w: Window, n: usize) Window {
-        const end = last(n);
-        const s = std.math.clamp(w.span(), leastSpan(n), end);
-        const lo = std.math.clamp(w.lo, 0, end - s);
-        return .{ .lo = lo, .hi = @min(lo + s, end) };
+        const end = last(n) + w.after;
+        const s = std.math.clamp(w.span(), leastSpan(n), w.total(n));
+        const lo = std.math.clamp(w.lo, -w.before, end - s);
+        return w.to(lo, @min(lo + s, end));
     }
 
     /// From `a` to `b`, in any order.
@@ -58,15 +80,14 @@ pub const Window = struct {
 
     /// Show `factor` times less, with `at` staying where it is.
     pub fn zoomed(w: Window, at: f64, factor: f64, n: usize) Window {
-        const end = last(n);
-        const s = std.math.clamp(w.span() / factor, leastSpan(n), end);
+        const s = std.math.clamp(w.span() / factor, leastSpan(n), w.total(n));
         const t = if (w.span() > 0) std.math.clamp((at - w.lo) / w.span(), 0, 1) else 0.5;
         const lo = w.lo + t * w.span() - t * s;
-        return (Window{ .lo = lo, .hi = lo + s }).fitted(n);
+        return w.to(lo, lo + s).fitted(n);
     }
 
     pub fn panned(w: Window, by: f64, n: usize) Window {
-        return (Window{ .lo = w.lo + by, .hi = w.hi + by }).fitted(n);
+        return w.to(w.lo + by, w.hi + by).fitted(n);
     }
 
     /// The playhead went from `was` to `now`: keep it in view. While playing it
@@ -102,26 +123,27 @@ pub const Window = struct {
 
     /// Move one end; the other stays.
     pub fn withLo(w: Window, lo: f64, n: usize) Window {
-        return .{ .lo = std.math.clamp(lo, 0, @max(w.hi - leastSpan(n), 0)), .hi = w.hi };
+        return w.to(std.math.clamp(lo, -w.before, @max(w.hi - leastSpan(n), -w.before)), w.hi);
     }
 
     pub fn withHi(w: Window, hi: f64, n: usize) Window {
-        return .{ .lo = w.lo, .hi = std.math.clamp(hi, @min(w.lo + leastSpan(n), last(n)), last(n)) };
+        const end = last(n) + w.after;
+        return w.to(w.lo, std.math.clamp(hi, @min(w.lo + leastSpan(n), end), end));
     }
 
     /// How far it is zoomed in: 0 = everything, 1 = as far as it goes. Each
     /// step shows the same fraction less.
     pub fn zoomLevel(w: Window, n: usize) f64 {
-        const most = last(n) / @max(leastSpan(n), 1);
+        const most = w.total(n) / @max(leastSpan(n), 1);
         if (most <= 1) return 0;
-        return std.math.clamp(@log(last(n) / @max(w.span(), leastSpan(n))) / @log(most), 0, 1);
+        return std.math.clamp(@log(w.total(n) / @max(w.span(), leastSpan(n))) / @log(most), 0, 1);
     }
 
     /// Zoomed to that level around `at`.
     pub fn atLevel(w: Window, level: f64, at: f64, n: usize) Window {
-        const most = last(n) / @max(leastSpan(n), 1);
-        if (most <= 1) return all(n);
-        const s = last(n) / @exp(std.math.clamp(level, 0, 1) * @log(most));
+        const most = w.total(n) / @max(leastSpan(n), 1);
+        if (most <= 1) return w.whole(n);
+        const s = w.total(n) / @exp(std.math.clamp(level, 0, 1) * @log(most));
         return w.zoomed(at, w.span() / s, n);
     }
 
@@ -380,6 +402,25 @@ test "the zoom level goes from everything to ten frames, and back to the same wi
         }
     }
     try testing.expectEqual(0, Window.all(1).zoomLevel(1));
+}
+
+test "data past the trajectory's ends is in reach, and isn't when it goes" {
+    const n = 101;
+    const all: Window = Window.all(n).reaching(20, 30, n);
+    try testing.expectEqual(Window{ .lo = -20, .hi = 130, .before = 20, .after = 30 }, all);
+    try testing.expect(all.isAll(n));
+    try testing.expectEqual(0, all.zoomLevel(n));
+    try testing.expectEqual(-20, all.zoomed(0, 4, n).panned(-500, n).lo);
+    try testing.expectEqual(130, all.zoomed(0, 4, n).panned(500, n).hi);
+    try testing.expectEqual(-20, all.withLo(-90, n).lo);
+    try testing.expectEqual(130, all.withHi(900, n).hi);
+    try testing.expectEqual(all, all.atLevel(1, 50, n).atLevel(0, 50, n));
+    try testing.expect(all.atLevel(1, 50, n).span() < 10.01);
+    // Frames are still only the trajectory's.
+    try testing.expectEqual([2]usize{ 0, n }, all.frames(n));
+    try testing.expectEqual(0, all.frameAt(0, 0, 1000));
+    try testing.expectEqual(Window.all(n), all.reaching(0, 0, n));
+    try testing.expectEqual(Window{ .lo = 90, .hi = 100 }, all.atLevel(1, 125, n).panned(500, n).reaching(0, 0, n));
 }
 
 test "ticks are round" {

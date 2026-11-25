@@ -7,6 +7,7 @@ const cv = @import("chemviewer");
 const ui = @import("ui.zig");
 const App = @import("App.zig");
 const lanes = @import("lanes.zig");
+const data_mod = @import("data.zig");
 const Window = cv.window.Window;
 const Envelope = cv.envelope.Envelope;
 const Scale = cv.envelope.Scale;
@@ -84,7 +85,7 @@ fn playhead(app: *const App, d: *const App.Document) f64 {
 
 /// Show every frame, and every value.
 pub fn showAll(app: *App, n: usize) void {
-    app.timeline.window = .all(n);
+    app.timeline.window = app.timeline.window.whole(n);
     resetScales(app);
 }
 
@@ -238,6 +239,8 @@ test "the mouse gets to the mark it is on, however many frames share a pixel" {
 pub fn draw(app: *App, d: *App.Document) void {
     const s = &app.timeline;
     s.follow(app, d);
+    const reach = data_mod.reach(app);
+    s.window = s.window.reaching(reach[0], reach[1], d.frameCount());
     s.hovered = false;
     plot(app, d);
     strip(app, d);
@@ -317,7 +320,7 @@ fn plot(app: *App, d: *App.Document) void {
     if (active and n > 0) {
         // Holding the button still isn't asking for the frame again (playback
         // may have moved on from it meanwhile).
-        const i = if (pointed) |m| m.index else axis.frameAt(mouse.x);
+        const i = if (pointed) |m| m.index else @min(axis.frameAt(mouse.x), n - 1);
         if (app.plot_drag == i) app.moveTo(i) else app.setFrame(i);
         app.plot_drag = i;
     } else {
@@ -389,7 +392,7 @@ fn plot(app: *App, d: *App.Document) void {
     c.igSetCursorScreenPos(ui.v2(outer0.x, outer1.y + c.igGetStyle().*.ItemSpacing.y));
     if (hovered and n > 0 and s.pan_x == null) {
         // Scrubbing finely, the mouse stays and the playhead moves.
-        const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else axis.frameAt(mouse.x);
+        const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else @min(axis.frameAt(mouse.x), n - 1);
         if (c.igBeginTooltip()) {
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}", .{ i + 1, e, unit orelse "" }) else ui.text("frame {d}", .{i + 1});
             for (app.data.lanes.items) |lane| {
@@ -467,7 +470,7 @@ fn ticks(dl: *c.ImDrawList, axis: Axis, n: usize, y: f32, col: u32) void {
     const widest = ui.printZ(&buf, "{d}", .{n}) catch return;
     const room = c.igCalcTextSize(widest.ptr, null, false, -1).x + 2 * fs;
     const step = cv.window.tickStep(axis.window.span() * room / axis.width);
-    const first: u64 = @intFromFloat(@ceil(axis.window.lo) + 1);
+    const first: u64 = @intFromFloat(@max(@ceil(axis.window.lo) + 1, 1));
     var number = @max((first + step - 1) / step * step, 1);
     while (number <= n) : (number += step) {
         const i: usize = @intCast(number - 1);
@@ -499,7 +502,7 @@ fn strip(app: *App, d: *App.Document) void {
     _ = c.igInvisibleButton("##strip", ui.v2(outer_w, h), 0);
     const hovered = c.igIsItemHovered(0);
     const mouse = c.igGetMousePos();
-    const whole: Axis = .{ .window = .all(n), .x0 = outer0.x + inset, .width = @max(outer_w - 2 * inset, 1) };
+    const whole: Axis = .{ .window = s.window.whole(n), .x0 = outer0.x + inset, .width = @max(outer_w - 2 * inset, 1) };
     // At least wide enough to see and grab.
     var x_lo = whole.window.toX(s.window.lo, whole.x0, whole.width);
     var x_hi = whole.window.toX(s.window.hi, whole.x0, whole.width);

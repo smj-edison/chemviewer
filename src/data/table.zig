@@ -23,6 +23,8 @@ pub const Column = struct {
     /// Where the header says.
     unit: ?[]u8 = null,
     values: std.ArrayList(f64) = .empty,
+    /// The most digits after the point that a value was printed with.
+    decimals: i32 = -300,
 
     /// What PLUMED columns are grouped by: the part before the dot.
     pub fn group(c: Column) ?[]const u8 {
@@ -171,7 +173,9 @@ pub const Table = struct {
         var n: usize = 0;
         while (it.next()) |raw_token| : (n += 1) {
             if (n == t.columns.len) return t.skip();
-            const v = std.fmt.parseFloat(f64, std.mem.trim(u8, raw_token, " \t\"")) catch return t.skip();
+            const token = std.mem.trim(u8, raw_token, " \t\"");
+            const v = std.fmt.parseFloat(f64, token) catch return t.skip();
+            t.columns[n].decimals = @max(t.columns[n].decimals, decimalsOf(token));
             // There is room; it counts only once `rows` does.
             t.columns[n].values.items.ptr[t.rows] = v;
         }
@@ -183,6 +187,15 @@ pub const Table = struct {
         }
         t.rows += 1;
         for (t.columns) |*c| c.values.items.len = t.rows;
+    }
+
+    /// Digits after the point, as if written without an exponent.
+    fn decimalsOf(token: []const u8) i32 {
+        const e = std.mem.findAny(u8, token, "eE") orelse token.len;
+        const exponent = if (e < token.len) std.fmt.parseInt(i32, token[e + 1 ..], 10) catch 0 else 0;
+        const point = std.mem.findScalar(u8, token[0..e], '.');
+        const digits: i32 = if (point) |i| @intCast(@min(e - i - 1, 300)) else 0;
+        return std.math.clamp(digits -| exponent, -300, 300);
     }
 
     /// What is left of the file when it ends without a line break: a row that was
@@ -349,6 +362,12 @@ test "MDLogger's stress has six columns" {
         try expectColumn(t, name, &.{@floatFromInt(v)});
         try testing.expectEqualStrings("GPa", t.column(name).?.unit.?);
     }
+}
+
+test "how many digits a column was printed with" {
+    var t = try read(testing.allocator, "a b c d\n1 -2.50 1.25e-3 1.5e+04\n2 3 1e-2 2.5e4\n");
+    defer t.deinit();
+    for (t.columns, [_]i32{ 0, 2, 5, -3 }) |c, want| try expectEqual(want, c.decimals);
 }
 
 test "SET lines are kept, the last of each" {

@@ -115,6 +115,24 @@ pub const State = struct {
     }
 };
 
+/// Frames that what is plotted reaches past the trajectory's ends, at most as many
+/// as it has: a wrong number typed in shouldn't make it vanish.
+pub fn reach(app: *App) [2]f64 {
+    const n = app.doc.?.frameCount();
+    const most: f64 = @floatFromInt(n -| 1);
+    var r: [2]f64 = .{ 0, 0 };
+    for (app.data.lanes.items) |lane| {
+        const a = lane.source;
+        a.lock();
+        defer a.unlock();
+        // How far it goes isn't known yet.
+        if (a.state == .reading) continue;
+        const past = a.aligned(n).beyond(a.table.rows, n);
+        for (&r, past) |*x, p| x.* = @min(@max(x.*, p), most);
+    }
+    return r;
+}
+
 // ------------------------------------------------------------ attaching
 
 pub fn attach(app: *App, path: []const u8) void {
@@ -274,6 +292,7 @@ fn dialogCallback(userdata: ?*anyopaque, filelist: [*c]const [*c]const u8, filte
 pub fn update(app: *App) void {
     const s = &app.data;
     for (s.sources.items) |a| tellFailure(app, a);
+    if (app.doc) |*d| cv.attached.resolve(s.sources.items, d.stream);
     if (!s.dialog_ready.load(.acquire)) return;
     // Another file may have been opened meanwhile.
     if (s.dialog_document == app.documents_opened) {
@@ -390,9 +409,11 @@ fn sourceTree(app: *App, a: *Attached) bool {
     if (t.skipped > 0) ui.textWrapped("{d} line{s} skipped: not rows, or cut short", .{ t.skipped, if (t.skipped == 1) "" else "s" });
     if (t.rewinds > 0) ui.textWrapped("Time went back {d} time{s}: later rows were kept", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
     const frames = app.doc.?.frameCount();
+    if (t.time != null) unitChoice(a);
+    position(a, frames);
     const al = a.aligned(frames);
-    var words: [64]u8 = undefined;
-    ui.textWrapped("Position: {s}{s}", .{ al.evidence(&words), if (al.confirmed) "" else " (guessed from the number of rows)" });
+    const before = al.rowsBefore(t.rows);
+    if (before > 0 and a.state != .reading) ui.textDisabled("{d} row{s} before the first frame", .{ before, if (before == 1) "" else "s" });
     const after = al.rowsAfter(t.rows, frames);
     if (after > 0 and a.state != .reading) ui.textDisabled("{d} row{s} after the last frame", .{ after, if (after == 1) "" else "s" });
 
@@ -413,6 +434,74 @@ fn sourceTree(app: *App, a: *Attached) bool {
         }
     }
     return remove;
+}
+
+/// Call with the source locked.
+fn unitChoice(a: *Attached) void {
+    const fs = c.igGetFontSize();
+    c.igAlignTextToFramePadding();
+    ui.text("Time unit", .{});
+    c.igSameLine(0, -1);
+    c.igSetNextItemWidth(fs * 6);
+    const preview: [:0]const u8 = if (a.unit.unit) |u| @tagName(u) else "unknown";
+    if (c.igBeginCombo("##unit", preview.ptr, 0)) {
+        for (std.enums.values(cv.units.TimeUnit)) |u| {
+            if (c.igSelectable_Bool(@tagName(u).ptr, a.unit.unit == u, 0, ui.v2(0, 0))) a.unit = .{ .unit = u, .origin = .user };
+        }
+        if (c.igSelectable_Bool("unknown", a.unit.unit == null, 0, ui.v2(0, 0))) a.unit = .{ .problem = "you said so" };
+        c.igEndCombo();
+    }
+    ui.tooltip("Of the time column. With both units known, a file can be lined up by the clock of another.");
+    c.igSameLine(0, -1);
+    if (a.unit.unit != null) {
+        ui.textDisabled("{s}", .{a.unit.origin.label()});
+    } else ui.textWrapped("Choose it: {s}", .{a.unit.problem});
+}
+
+/// Where the rows are, why, and the means to change that. Call with the source locked.
+fn position(a: *Attached, frames: usize) void {
+    const fs = c.igGetFontSize();
+    const al = a.aligned(frames);
+    var words: [128]u8 = undefined;
+    ui.textWrapped("Position{s}: {s}", .{ if (al.confirmed) " (confirmed)" else if (al.isGuess()) " (guessed from the number of rows)" else " (not confirmed)", al.evidence(&words) });
+    if (!al.confirmed) {
+        confirmButton(a, frames);
+        c.igSameLine(0, -1);
+    }
+    c.igBeginDisabled(a.alignment == null);
+    if (c.igSmallButton("Back to the proposal")) a.alignment = null;
+    c.igEndDisabled();
+
+    c.igAlignTextToFramePadding();
+    ui.text("Lined up by", .{});
+    c.igSameLine(0, -1);
+    c.igSetNextItemWidth(-1);
+    if (c.igBeginCombo("##rule", al.rule.label().ptr, 0)) {
+        const choices = [_]?cv.alignment.Alignment{ a.by_energies, a.by_clock, .whole(a.table.rows, frames), .equalSpans(a.table.rows, frames) };
+        for (choices) |choice| {
+            const x = choice orelse continue;
+            if (c.igSelectable_Bool(x.rule.label().ptr, x.rule == al.rule, 0, ui.v2(0, 0))) a.alignment = x;
+        }
+        c.igEndCombo();
+    }
+    var per = al.frames_per_row;
+    var first = al.offset + 1;
+    c.igSetNextItemWidth(fs * 7);
+    var edited = c.igInputDouble("frames per row", &per, 0, 0, "%.10g", 0);
+    c.igSetNextItemWidth(fs * 7);
+    edited = c.igInputDouble("frame of the first row", &first, 0, 0, "%.10g", 0) or edited;
+    // While it is being typed it may not be a number that can be used.
+    if (edited) if (cv.alignment.Alignment.byHand(first - 1, per)) |x| {
+        a.alignment = x;
+    };
+}
+
+/// Call with the source locked.
+pub fn confirmButton(a: *Attached, frames: usize) void {
+    c.igBeginDisabled(a.state == .reading);
+    defer c.igEndDisabled();
+    if (c.igSmallButton("Confirm")) a.confirm(frames);
+    ui.tooltip("Its rows are where they should be. Nothing found later changes that.");
 }
 
 /// Call with the source locked.

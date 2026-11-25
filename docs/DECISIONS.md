@@ -395,8 +395,13 @@ the wheel, is in `data/window.zig`.
 ### D28 — Attached data
 *Decided and implemented 2026-11-24.* Sources are read in the background, under a lock
 held for a few lines at a time, and never changed. A file that fails halfway keeps what
-was read, where it was. After a rewind later rows win. Which frame a row belongs to is
-guessed from the number of rows, and said to be a guess, until there is better evidence.
+was read, where it was. After a rewind later rows win. Which frame a row belongs to
+comes from matching energies (64 spread rows, all the same to the printed digits, at least
+8 different), else from the clock of a file placed so or confirmed, both time units being
+known, else it is guessed from the number of rows. It is proposed with that evidence, and
+better evidence replaces it until the user confirms it or sets it by hand. A time unit that
+isn't found is asked for and never assumed, PLUMED's default included. Where plotted rows
+go past the trajectory, the axis goes with them (at most its own length) and is hatched.
 Folders only offer files; the user picks. Data goes with the trajectory it was
 attached to, and so does an open dialog's answer. Parsing, alignment and reading
 values are in `data/`.

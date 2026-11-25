@@ -5,7 +5,8 @@ const cv = @import("chemviewer");
 const ui = @import("ui.zig");
 const App = @import("App.zig");
 const plot = @import("plot.zig");
-const Lane = @import("data.zig").Lane;
+const data_mod = @import("data.zig");
+const Lane = data_mod.Lane;
 const Scale = cv.envelope.Scale;
 
 /// Told apart with any colour vision (after Okabe and Ito), on light and dark.
@@ -52,32 +53,57 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
     const label_col = c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 1);
     c.ImDrawList_AddLine(dl, ui.v2(axis.x0, top), ui.v2(axis.x0 + axis.width, top), c.igGetColorU32_Col(c.ImGuiCol_Border, 1), 1, 0);
 
-    var buf: [256]u8 = undefined;
+    c.igPushID_Int(@intCast(i));
+    defer c.igPopID();
+    var buf: [384]u8 = undefined;
     const name = std.fs.path.basename(a.path);
-    var words: [64]u8 = undefined;
+    var words: [128]u8 = undefined;
     const doubt = if (al.confirmed) "" else al.evidence(&words);
     if (whole.known()) {
         const scale: Scale = lane.fitted orelse .{ .lo = whole.lo, .hi = whole.hi };
         plot.valueAxis(dl, scale, axis, top, h);
+        outside(dl, al, t.rows, n, axis, top, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(axis.x0 - 4, top), ui.v2(axis.x0 + axis.width + 4, top + h), true);
         curve(dl, lane, values, pyramid, al, scale, axis, n, top, h, color(app, i));
         c.ImDrawList_PopClipRect(dl);
         const label = ui.printZ(&buf, "{s}: {s}{s}{s}{s}{s}  {s}{s}", .{
-            name,                                            col.name,
-            if (col.unit != null) " (" else "",              col.unit orelse "",
-            if (col.unit != null) ")" else "",               if (lane.fitted != null) "  fitted" else "",
-            if (doubt.len > 0) "position guessed: " else "", doubt,
+            name,                                                                                             col.name,
+            if (col.unit != null) " (" else "",                                                               col.unit orelse "",
+            if (col.unit != null) ")" else "",                                                                if (lane.fitted != null) "  fitted" else "",
+            if (al.confirmed) "" else if (al.isGuess()) "position guessed: " else "position not confirmed: ", doubt,
         }) catch "";
         ui.plotLabel(dl, axis.x0 + 6, top + 3, label_col, label);
+        if (!al.confirmed) {
+            c.igSetCursorScreenPos(ui.v2(axis.x0 + 6 + c.igCalcTextSize(label.ptr, null, false, -1).x + c.igGetFontSize() * 0.6, top + 3));
+            data_mod.confirmButton(a, n);
+        }
     } else {
         const label = ui.printZ(&buf, "{s}: {s}  {s}", .{ name, col.name, if (a.state == .reading) "reading..." else "no values" }) catch "";
         ui.plotLabel(dl, axis.x0 + 6, top + 3, label_col, label);
     }
 
     // At the playhead, at the right end.
-    c.igPushID_Int(@intCast(i));
-    defer c.igPopID();
     ui.valueBox("##value", axis.x0 + axis.width - 4, top + 2, if (al.rowAt(head, t.rows)) |row| values[row] else null);
+}
+
+/// Hatch where there are rows but no frames.
+fn outside(dl: *c.ImDrawList, al: cv.alignment.Alignment, rows: usize, n: usize, axis: plot.Axis, top: f32, h: f32) void {
+    const past = al.beyond(rows, n);
+    const last: f64 = @floatFromInt(n -| 1);
+    const col = c.igGetColorU32_Col(c.ImGuiCol_TextDisabled, 0.35);
+    for ([_][2]f64{ .{ -past[0], 0 }, .{ last, last + past[1] } }) |stretch| {
+        const lo = @max(stretch[0], axis.window.lo);
+        const hi = @min(stretch[1], axis.window.hi);
+        if (hi <= lo) continue;
+        const x0 = axis.window.toX(lo, axis.x0, axis.width);
+        const x1 = axis.window.toX(hi, axis.x0, axis.width);
+        c.ImDrawList_PushClipRect(dl, ui.v2(x0, top), ui.v2(x1, top + h), true);
+        const step = c.igGetFontSize() * 0.5;
+        // From the same places whatever is in view.
+        var x = @floor((x0 - h) / step) * step;
+        while (x < x1) : (x += step) c.ImDrawList_AddLine(dl, ui.v2(x, top + h), ui.v2(x + h, top), col, 1, 0);
+        c.ImDrawList_PopClipRect(dl);
+    }
 }
 
 /// Steps, each value until the next row, or dots. With more rows than pixel columns,
@@ -87,13 +113,13 @@ fn curve(dl: *c.ImDrawList, lane: Lane, values: []const f64, pyramid: *const cv.
     const first = al.rowAt(axis.window.lo, rows) orelse 0;
     const end = al.rowsTo(axis.window.hi, rows);
     if (end <= first) return;
-    const last: f64 = @floatFromInt(n -| 1);
+    // The last row's value holds to the trajectory's end.
+    const last = @max(@as(f64, @floatFromInt(n -| 1)), al.frameOf(rows - 1));
     if (end - first <= @as(usize, @intFromFloat(@max(axis.width, 1)))) {
         const roomy = axis.width / @as(f32, @floatFromInt(end - first)) > 8;
         var prev_y: ?f32 = null;
         for (first..end) |row| {
             const frame = al.frameOf(row);
-            if (frame > last + 1e-6) break;
             const v = values[row];
             if (!std.math.isFinite(v)) {
                 prev_y = null;

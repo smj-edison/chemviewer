@@ -32,6 +32,7 @@ pub const envelope = @import("data/envelope.zig");
 pub const table = @import("data/table.zig");
 pub const pyramid = @import("data/pyramid.zig");
 pub const alignment = @import("data/align.zig");
+pub const units = @import("data/units.zig");
 pub const attached = @import("data/attached.zig");
 
 pub const Frame = structure.Frame;

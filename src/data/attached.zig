@@ -7,6 +7,8 @@ const Table = @import("table.zig").Table;
 const Pyramid = @import("pyramid.zig").Pyramid;
 const Range = @import("pyramid.zig").Range;
 const Alignment = @import("align.zig").Alignment;
+const Clock = @import("align.zig").Clock;
+const units = @import("units.zig");
 
 pub const State = union(enum) { reading, done, failed: anyerror };
 
@@ -30,8 +32,19 @@ pub const Attached = struct {
 
     /// Used only by the UI, one per column.
     pyramids: []Pyramid,
-    /// The user's, or confirmed (null = as proposed).
+    /// The user's, or confirmed (null = as proposed). Like all from here on, used
+    /// only by the UI.
     alignment: ?Alignment = null,
+    /// What else could be proposed, best first; see `resolve`.
+    by_energies: ?Alignment = null,
+    by_clock: ?Alignment = null,
+    energy_column: usize = 0,
+    tried: Tried = .{},
+    /// Of the time column.
+    unit: units.Found = .{},
+
+    /// How much there was when energies were compared last.
+    const Tried = struct { rows: usize = 0, frames: usize = 0, all: bool = false };
 
     const chunk = 64 * 1024;
 
@@ -46,12 +59,13 @@ pub const Attached = struct {
         const size = try file.length(io);
         const own_path = try gpa.dupe(u8, path);
         errdefer gpa.free(own_path);
+        const unit = try timeUnit(io, gpa, &table, path);
         const pyramids = try gpa.alloc(Pyramid, table.columns.len);
         errdefer gpa.free(pyramids);
         @memset(pyramids, .{});
         const a = try gpa.create(Attached);
         errdefer gpa.destroy(a);
-        a.* = .{ .io = io, .gpa = gpa, .path = own_path, .file = file, .size = size, .table = table, .pyramids = pyramids };
+        a.* = .{ .io = io, .gpa = gpa, .path = own_path, .file = file, .size = size, .table = table, .pyramids = pyramids, .unit = unit };
         a.worker = try io.concurrent(run, .{a});
         return a;
     }
@@ -77,7 +91,70 @@ pub const Attached = struct {
     /// Call locked. While it is being read, from how many rows there will be.
     pub fn aligned(a: *const Attached, frames: usize) Alignment {
         if (a.alignment) |x| return x;
-        return .propose(a.expectedRows(), frames);
+        return a.proposal(frames);
+    }
+
+    /// Call locked. What `aligned` is unless the user says otherwise.
+    pub fn proposal(a: *const Attached, frames: usize) Alignment {
+        return a.by_energies orelse a.by_clock orelse .propose(a.expectedRows(), frames);
+    }
+
+    /// Call locked. It is what it is from now on, whatever is found.
+    pub fn confirm(a: *Attached, frames: usize) void {
+        var al = a.aligned(frames);
+        al.confirmed = true;
+        a.alignment = al;
+    }
+
+    fn timeUnit(io: Io, gpa: Allocator, table: *const Table, path: []const u8) error{OutOfMemory}!units.Found {
+        const column = &table.columns[table.time orelse return .{}];
+        if (column.unit) |name| {
+            if (units.TimeUnit.parse(name)) |u| return .{ .unit = u, .origin = .header };
+            return .{ .problem = "its header's isn't one" };
+        }
+        if (table.kind == .plumed) return units.find(io, gpa, std.fs.path.dirname(path) orelse ".");
+        return .{ .problem = "its header doesn't say" };
+    }
+
+    /// Call locked. Null without a known unit, or if its steps aren't equal.
+    fn clock(a: *const Attached) ?Clock {
+        const unit = a.unit.unit orelse return null;
+        const column = &a.table.columns[a.table.time orelse return null];
+        return .of(column.values.items, column.decimals, unit.ps_());
+    }
+
+    /// Call locked.
+    fn compareEnergies(a: *Attached, stream: anytype) void {
+        const rows = a.table.rows;
+        const frames = stream.energiesScanned();
+        const all = a.state != .reading and frames >= stream.frameCount();
+        const t = a.tried;
+        // It takes a while, so only when there is much more to compare.
+        const more = rows >= 2 * t.rows and rows >= 8 or frames >= 2 * t.frames and frames >= 8 or rows < t.rows;
+        if (t.all or !(more or all)) return;
+        a.tried = .{ .rows = rows, .frames = frames, .all = all };
+        const Frames = struct {
+            stream: @TypeOf(stream),
+            len: usize,
+            range: Range = .{},
+
+            pub fn get(f: @This(), i: usize) ?f64 {
+                return f.stream.energy(i);
+            }
+        };
+        var energies: Frames = .{ .stream = stream, .len = frames };
+        if (a.by_energies) |al| {
+            const column = &a.table.columns[a.energy_column];
+            a.by_energies = al.still(column.values.items, column.decimals, energies);
+            if (a.by_energies != null) return;
+        }
+        for (0..frames) |i| if (energies.get(i)) |e| energies.range.add(e);
+        for (a.table.columns, 0..) |*column, k| {
+            if (k == a.table.time) continue;
+            a.by_energies = Alignment.byEnergies(column.values.items, column.decimals, energies) orelse continue;
+            a.energy_column = k;
+            return;
+        }
     }
 
     /// Call locked. How many rows the whole file would have.
@@ -186,6 +263,32 @@ pub const Attached = struct {
         }
     }
 };
+
+/// Look for evidence of where the rows of `sources` are among the frames of `stream`.
+/// Call once per UI frame: there is more of it while they are being read.
+pub fn resolve(sources: []const *Attached, stream: anytype) void {
+    const frames = stream.frameCount();
+    // The first that is surely in its place and has a clock.
+    var leader: ?struct { source: *Attached, clock: Clock, at: Alignment } = null;
+    for ([_]bool{ true, false }) |by_energies| for (sources) |a| {
+        a.lock();
+        defer a.unlock();
+        if (by_energies) a.compareEnergies(stream);
+        if (leader != null) continue;
+        const at = a.aligned(frames);
+        if (!(if (by_energies) at.rule == .energies else at.confirmed)) continue;
+        if (a.clock()) |c| leader = .{ .source = a, .clock = c, .at = at };
+    };
+    for (sources) |a| {
+        a.lock();
+        defer a.unlock();
+        a.by_clock = null;
+        const l = leader orelse continue;
+        if (l.source == a) continue;
+        const own = a.clock() orelse continue;
+        a.by_clock = .byClock(own, a.table.rows, l.clock, l.at, std.fs.path.basename(l.source.path));
+    }
+}
 
 fn isBlank(line: []const u8) bool {
     return std.mem.trim(u8, line, " \t\r\n").len == 0;
@@ -402,4 +505,130 @@ test "running out of memory while starting leaves nothing behind" {
         try expectEqual(State{ .failed = error.OutOfMemory }, state);
     }
     try expect(fail_index > 3);
+}
+
+const TestStream = struct {
+    frames: usize,
+    scanned: usize,
+
+    pub fn frameCount(s: *const TestStream) usize {
+        return s.frames;
+    }
+
+    pub fn energiesScanned(s: *const TestStream) usize {
+        return s.scanned;
+    }
+
+    pub fn energy(s: *const TestStream, i: usize) ?f64 {
+        return if (i < s.scanned) testEnergy(i) else null;
+    }
+
+    fn testEnergy(i: usize) f64 {
+        const x: f64 = @floatFromInt(i);
+        return -50 + 3 * @sin(x * x * 0.37);
+    }
+};
+
+/// As a run leaves them: a log every 10 frames of 5 fs, COLVAR likewise, HILLS every
+/// 20 and from 100 fs on.
+const TestRun = struct {
+    tmp: testing.TmpDir,
+    sources: [3]*Attached,
+
+    fn init(unit_log: ?[]const u8) !TestRun {
+        const io = testing.io;
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var text: Io.Writer.Allocating = .init(testing.allocator);
+        defer text.deinit();
+        const w = &text.writer;
+        try w.writeAll("Time[ps] Epot[eV]\n");
+        for (0..99) |i| try w.print("{d:.4} {d:.4}\n", .{ 0.05 * @as(f64, @floatFromInt(i)), TestStream.testEnergy(10 * i) });
+        try tmp.dir.writeFile(io, .{ .sub_path = "md.log", .data = text.written() });
+        text.clearRetainingCapacity();
+        try w.writeAll("#! FIELDS time cv\n");
+        for (0..103) |i| try w.print("{d:.6} 0.5\n", .{50 * @as(f64, @floatFromInt(i))});
+        try tmp.dir.writeFile(io, .{ .sub_path = "COLVAR", .data = text.written() });
+        text.clearRetainingCapacity();
+        try w.writeAll("#! FIELDS time height\n");
+        for (1..52) |i| try w.print("{d} 1.5\n", .{99.99999999999999 * @as(f64, @floatFromInt(i))});
+        try tmp.dir.writeFile(io, .{ .sub_path = "HILLS", .data = text.written() });
+        if (unit_log) |l| try tmp.dir.writeFile(io, .{ .sub_path = "plumed.log", .data = l });
+        var r: TestRun = .{ .tmp = tmp, .sources = undefined };
+        var n: usize = 0;
+        errdefer for (r.sources[0..n]) |a| a.deinit();
+        for ([_][]const u8{ "COLVAR", "HILLS", "md.log" }) |name| {
+            var buf: [64]u8 = undefined;
+            r.sources[n] = try Attached.start(io, testing.allocator, try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name }));
+            n += 1;
+            _ = try settle(r.sources[n - 1]);
+        }
+        return r;
+    }
+
+    fn deinit(r: *TestRun) void {
+        for (r.sources) |a| a.deinit();
+        r.tmp.cleanup();
+    }
+};
+
+const fs_log = "PLUMED: Action UNITS\nPLUMED:   time: fs = 0.001 ps\n";
+
+test "a run's log is aligned by energies, and the rest by its clock" {
+    var r: TestRun = try .init(fs_log);
+    defer r.deinit();
+    var stream: TestStream = .{ .frames = 1000, .scanned = 0 };
+    resolve(&r.sources, &stream);
+    for (r.sources) |a| try expect(a.aligned(1000).isGuess());
+    // More frames are scanned: guesses are replaced, but not confirmed ones.
+    r.sources[0].confirm(1000);
+    stream.scanned = 400;
+    resolve(&r.sources, &stream);
+    try expectEqual(.energies, r.sources[2].aligned(1000).rule);
+    try expectEqual(10, r.sources[2].aligned(1000).frames_per_row);
+    try expect(r.sources[0].aligned(1000).isGuess());
+    r.sources[0].alignment = null;
+    try expectEqual(.clock, r.sources[0].aligned(1000).rule);
+    try expectEqual(10, r.sources[0].aligned(1000).frames_per_row);
+    const hills = r.sources[1].aligned(1000);
+    try expectEqual(20, hills.offset);
+    try expectEqual(20, hills.frames_per_row);
+    stream.scanned = 1000;
+    resolve(&r.sources, &stream);
+    try expectEqual(64, r.sources[2].aligned(1000).matched);
+    // By hand, and back to the proposal.
+    r.sources[1].alignment = .{ .rule = .user, .offset = 5, .frames_per_row = 3 };
+    resolve(&r.sources, &stream);
+    try expectEqual(5, r.sources[1].aligned(1000).offset);
+    r.sources[1].alignment = null;
+    try expectEqual(hills, r.sources[1].aligned(1000));
+    // Without the log there is no clock.
+    resolve(r.sources[0..2], &stream);
+    try expect(r.sources[0].aligned(1000).isGuess());
+    // Unless the user has confirmed one.
+    r.sources[0].alignment = .byHand(0, 10);
+    resolve(r.sources[0..2], &stream);
+    try expect(r.sources[1].aligned(1000).isGuess());
+    r.sources[0].confirm(1000);
+    resolve(r.sources[0..2], &stream);
+    try expectEqual(.clock, r.sources[1].aligned(1000).rule);
+    try expectEqual(20, r.sources[1].aligned(1000).offset);
+}
+
+test "an unknown time unit isn't used until the user says what it is" {
+    var r: TestRun = try .init(null);
+    defer r.deinit();
+    var stream: TestStream = .{ .frames = 1000, .scanned = 1000 };
+    resolve(&r.sources, &stream);
+    try expectEqual(.energies, r.sources[2].aligned(1000).rule);
+    try expectEqual(.header, r.sources[2].unit.origin);
+    for (r.sources[0..2]) |a| {
+        try expectEqual(null, a.unit.unit);
+        try expect(a.unit.problem.len > 0);
+        try expect(a.aligned(1000).isGuess());
+        try expect(a.valueAt(1, 500, 1000) != null);
+        a.unit = .{ .unit = .fs, .origin = .user };
+    }
+    resolve(&r.sources, &stream);
+    for (r.sources[0..2]) |a| try expectEqual(.clock, a.aligned(1000).rule);
 }
