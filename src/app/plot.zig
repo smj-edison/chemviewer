@@ -814,7 +814,8 @@ fn plot(app: *App, d: *App.Document) void {
 fn markText(m: Mark) void {
     const saved = if (m.unsaved) "not saved" else "saved";
     if (m.last) |what| {
-        ui.text("edited ({s}): last by {t}{s}, which Ctrl+Z undoes", .{ saved, what, if (m.steps > 1) ", one of several steps" else "" });
+        // Undo is across frames, so the last step here may not be the one Ctrl+Z undoes next.
+        ui.text("edited ({s}): last by {t}, {d} step{s} in the undo history", .{ saved, what, m.steps, if (m.steps == 1) "" else "s" });
     } else ui.text("edited ({s}): its edits are no longer in the undo history; Edit > Revert undoes them", .{saved});
     ui.textDisabled("Values read from files for this frame are stale. Click the mark to go there.", .{});
 }
