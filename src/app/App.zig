@@ -484,14 +484,17 @@ pub fn addFragmentFile(app: *App, path: []const u8) !void {
     try app.appendFragment(frag);
 }
 
-/// Start scrubbing one frame per pixel until the right button is released. The
-/// pointer is hidden and captured meanwhile, so the screen edge doesn't stop it
+/// Less than this, in pixels, and a right press is a click: the pointer stays.
+const click_travel = 2;
+
+/// Start scrubbing one frame per pixel until the right button is released. Once the
+/// mouse moves, the pointer is hidden and captured, so the screen edge doesn't stop it
 /// (warping it around isn't possible on Wayland).
 pub fn beginFineScrub(app: *App) void {
     if (app.doc == null) return;
     app.fine_scrub = 0;
     app.fine_scrub_travel = 0;
-    _ = c.SDL_SetWindowRelativeMouseMode(app.window, true);
+    // Hidden once it moves: a right click that doesn't is a click.
 }
 
 fn endFineScrub(app: *App) void {
@@ -500,7 +503,9 @@ fn endFineScrub(app: *App) void {
 }
 
 fn fineScrubMotion(app: *App, dx: f32) void {
+    const was = app.fine_scrub_travel;
     app.fine_scrub_travel += @abs(dx);
+    if (was < click_travel and app.fine_scrub_travel >= click_travel) _ = c.SDL_SetWindowRelativeMouseMode(app.window, true);
     const d = app.doc orelse return;
     const moved = app.fine_scrub.? + dx;
     const whole = @trunc(moved);
@@ -1016,7 +1021,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
             if (app.fine_scrub != null) {
                 if (ev.button.button == c.SDL_BUTTON_RIGHT) {
                     // Pressed and let go where it was: a right click, for the timeline's menu.
-                    if (app.fine_scrub_travel < 2) app.timeline.right_click = true;
+                    if (app.fine_scrub_travel < click_travel) app.timeline.right_click = true;
                     app.endFineScrub();
                 }
                 return;

@@ -105,16 +105,21 @@ pub fn draw(app: *App, h: f32) void {
     c.igSameLine(0, -1);
     var lock = app.lock_rotation;
     const at = c.igGetCursorScreenPos();
+    // What it holds still: the selected atoms, if it would or does.
+    const holds_selection = if (app.rotation_lock) |l| l.held else app.selected().len > 0;
+    const lock_label: [:0]const u8 = if (holds_selection) "Lock selected" else "Lock rotation";
+    var id_buf: [64]u8 = undefined;
     if (app.unlocked_at) |t| {
         // It changed by itself: a tint that fades.
         const left: f32 = @floatCast(1 - (app.seconds() - t) / 2);
         if (left > 0) {
             const ac = app.style.theme.accent();
-            const w = c.igGetFrameHeight() + c.igGetStyle().*.ItemInnerSpacing.x + c.igCalcTextSize("Lock rotation", null, false, -1).x;
+            const w = c.igGetFrameHeight() + c.igGetStyle().*.ItemInnerSpacing.x + c.igCalcTextSize(lock_label.ptr, null, false, -1).x;
             c.ImDrawList_AddRectFilled(c.igGetWindowDrawList(), ui.v2(at.x - 2, at.y), ui.v2(at.x + w + 2, at.y + c.igGetFrameHeight()), ui.rgba(ac[0], ac[1], ac[2], 0.3 * left), 3, 0);
         } else app.unlocked_at = null;
     }
-    if (c.igCheckbox("Lock rotation", &lock)) app.setLockRotation(lock);
+    const id = ui.printZ(&id_buf, "{s}###lock", .{lock_label}) catch "Lock###lock";
+    if (c.igCheckbox(id.ptr, &lock)) app.setLockRotation(lock);
     if (c.igIsItemHovered(0) and c.igBeginTooltip()) {
         defer c.igEndTooltip();
         c.igPushTextWrapPos(c.igGetFontSize() * 30);
