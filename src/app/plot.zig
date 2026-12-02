@@ -838,9 +838,9 @@ fn plot(app: *App, d: *App.Document) void {
         const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
         const at = if (app.fine_scrub != null) head else @as(f64, @floatFromInt(i));
         if (c.igBeginTooltip()) {
-            // Long titles and notes wrap instead of widening it.
+            // Long titles and notes wrap instead of widening it. Popped before the
+            // tooltip ends, in the window it was pushed in.
             c.igPushTextWrapPos(fs * 26);
-            defer c.igPopTextWrapPos();
             const stale_here = if (app.session.isEdited(i)) " (stale)" else "";
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}{s}", .{ i + 1, e, unit orelse "", stale_here }) else ui.text("frame {d}", .{i + 1});
             const title = frameTitle(app, d, i);
@@ -859,6 +859,7 @@ fn plot(app: *App, d: *App.Document) void {
             if (d.reaction_path) |p| if (p.highest == i) ui.text("highest point of the path", .{});
             for (marks) |m| if (m.index == i) markText(m);
             if (markedRange(app)) |r| ui.textDisabled("Marked: frames {d} to {d}. Right-click it to save.", .{ r[0] + 1, r[1] + 1 });
+            c.igPopTextWrapPos();
             c.igEndTooltip();
         }
     }
