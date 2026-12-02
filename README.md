@@ -182,6 +182,7 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | Ctrl+Shift+Z / Ctrl+Y | redo what was undone |
 | Ctrl+S | save current frame (with edits) as XYZ |
 | Ctrl+O | open file (or drop a file on the window) |
+| Ctrl+Shift+N | new window |
 | F5 | reload the file and its data, keeping lanes, positions and axis |
 
 ## When something is slow or wrong

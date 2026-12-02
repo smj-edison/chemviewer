@@ -709,6 +709,7 @@ fn handleEvent(app: *App, ev: *const c.SDL_Event) void {
             },
             c.SDLK_A => if (!widget_active) return app.expandSelection(),
             c.SDLK_O => return app.openDialog(),
+            c.SDLK_N => if ((ev.key.mod & c.SDL_KMOD_SHIFT) != 0 and !ev.key.repeat) return app.newWindow(),
             c.SDLK_S => return app.saveDialog(),
             c.SDLK_Q => {
                 return app.leave(.quit);

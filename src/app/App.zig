@@ -1128,6 +1128,23 @@ pub fn togglePlay(app: *App) void {
     if (!app.playing and app.interp_t > 0) app.moveTo(d.current);
 }
 
+/// Another chemviewer, empty (D35). SDL starts it with the environment as it is now:
+/// Zig's copy of it is out of date once SDL has changed it (see `main`).
+pub fn newWindow(app: *App) void {
+    var buf: [4096:0]u8 = undefined;
+    const n = std.process.executablePath(app.io, &buf) catch |e| return app.fail("Could not open a new window: {t}", .{e});
+    buf[n] = 0;
+    const args = [_:null]?[*:0]const u8{buf[0..n :0].ptr};
+    const props = c.SDL_CreateProperties();
+    defer c.SDL_DestroyProperties(props);
+    _ = c.SDL_SetPointerProperty(props, c.SDL_PROP_PROCESS_CREATE_ARGS_POINTER, @ptrCast(@constCast(&args)));
+    // Not waited for, and nothing left behind when it ends.
+    _ = c.SDL_SetBooleanProperty(props, c.SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
+    const process = c.SDL_CreateProcessWithProperties(props) orelse return app.fail("Could not open a new window: {s}", .{c.SDL_GetError()});
+    // Only the handle: the window goes on.
+    c.SDL_DestroyProcess(process);
+}
+
 pub fn openDialog(app: *App) void {
     const filters = [_]c.SDL_DialogFileFilter{
         .{ .name = "Structures", .pattern = "xyz;extxyz;traj;gjf;com;log;out;inp" },
@@ -2093,6 +2110,7 @@ fn menuBar(app: *App) void {
     defer c.igEndMainMenuBar();
     app.cover();
     if (c.igBeginMenu("File", true)) {
+        if (c.igMenuItem_Bool("New window", "Ctrl+Shift+N", false, true)) app.newWindow();
         if (c.igMenuItem_Bool("Open...", "Ctrl+O", false, true)) app.openDialog();
         const has_frame = app.doc != null and app.doc.?.display.real.frame != null;
         if (c.igMenuItem_Bool("Save frame as XYZ...", "Ctrl+S", false, has_frame)) app.saveDialog();
@@ -2385,6 +2403,7 @@ const help = .{
         .{ "Ctrl+Shift+V", "paste as a new structure" },
         .{ "Ctrl+S", "save current frame (with edits) as XYZ" },
         .{ "Ctrl+O", "open file (or drop a file on the window)" },
+        .{ "Ctrl+Shift+N", "new window" },
         .{ "F5", "reload the file and its data, keeping what was made of them" },
         .{ "Drop a data file or a folder", "attach data to the timeline" },
     } },
