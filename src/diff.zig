@@ -6,6 +6,7 @@ const Transform = @import("core/align.zig").Transform;
 const BondedAtoms = @import("display.zig").BondedAtoms;
 const Frame = @import("core/structure.zig").Frame;
 const Numbering = @import("picks.zig").Numbering;
+const Bond = @import("core/bonds.zig").Bond;
 const math = @import("core/math.zig");
 const Vec3 = math.Vec3;
 
@@ -18,6 +19,9 @@ pub const Diff = struct {
     /// Whether the rotation was locked before the diff.
     was_locked: bool,
     overlay: bool = true,
+    /// Draw the reference's bonds on the current frame, in the colours they had there;
+    /// only their shape follows the atoms (D35).
+    frozen_bonds: bool = false,
 
     /// The displayed geometry (`changes`) and placement the rest is about
     /// (null = none yet).
@@ -51,6 +55,22 @@ pub const Diff = struct {
         d.placed.deinit(gpa);
         d.deviations.deinit(gpa);
         d.* = undefined;
+    }
+
+    /// How many of `current`'s bonds the reference doesn't have: those that formed
+    /// since, which the reference's bonds don't show.
+    pub fn newBonds(gpa: Allocator, reference: []const Bond, current: []const Bond) !usize {
+        var known: std.AutoHashMapUnmanaged([2]u32, void) = .empty;
+        defer known.deinit(gpa);
+        try known.ensureTotalCapacity(gpa, @intCast(reference.len));
+        for (reference) |b| known.putAssumeCapacity(pair(b), {});
+        var n: usize = 0;
+        for (current) |b| n += @intFromBool(!known.contains(pair(b)));
+        return n;
+    }
+
+    fn pair(b: Bond) [2]u32 {
+        return .{ @min(b.a, b.b), @max(b.a, b.b) };
     }
 
     pub fn numbering(d: *const Diff) Numbering {
@@ -190,4 +210,12 @@ test "out of memory, it is compared the next time" {
         }
     }.run;
     try testing.checkAllAllocationFailures(test_gpa, run, .{t.current});
+}
+
+test "bonds that formed since the reference are counted, whichever way round" {
+    const reference = [_]Bond{ .{ .a = 0, .b = 1, .character = 1 }, .{ .a = 1, .b = 2, .character = 2 } };
+    const current = [_]Bond{ .{ .a = 1, .b = 0, .character = 1.2 }, .{ .a = 2, .b = 3, .character = 1 }, .{ .a = 0, .b = 4, .character = 0.5 } };
+    try std.testing.expectEqual(2, try Diff.newBonds(std.testing.allocator, &reference, &current));
+    try std.testing.expectEqual(0, try Diff.newBonds(std.testing.allocator, &reference, &reference));
+    try std.testing.expectEqual(0, try Diff.newBonds(std.testing.allocator, &reference, &.{}));
 }

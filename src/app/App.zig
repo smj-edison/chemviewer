@@ -609,12 +609,14 @@ const SceneKey = struct {
     picks: u64,
     style: Renderer.Style,
     bond_params: cv.bonds.Params,
+    /// The reference's bonds are drawn instead of the frame's.
+    frozen_bonds: bool = false,
     /// A diff overlay, and the placement of its reference.
     overlay: ?struct { diff: u64, placement: [15]u64 } = null,
 };
 
 fn sceneKey(app: *const App) SceneKey {
-    var key: SceneKey = .{ .picks = app.picks.hash(), .style = app.style, .bond_params = app.bond_params };
+    var key: SceneKey = .{ .picks = app.picks.hash(), .style = app.style, .bond_params = app.bond_params, .frozen_bonds = app.frozenBonds() };
     // Only matter when drawing it.
     const any: Renderer.Style = .{};
     key.style.outline_px = any.outline_px;
@@ -1334,9 +1336,18 @@ pub fn drawLasso(app: *App) void {
 }
 
 /// Bonds between the shown atoms. Out of memory, none, saying so.
+/// The bonds drawn, and so those moving and selecting go by: the frame's own, or the
+/// reference's while they are frozen and the atoms are the reference's (D35).
 fn bonds(app: *App) []const cv.bonds.Bond {
     const d = &(app.doc orelse return &.{});
+    if (app.frozenBonds()) return app.bondsOf(&app.diff.?.reference);
     return app.bondsOf(&d.display.real);
+}
+
+/// Whether the reference's bonds are drawn instead of the frame's own.
+fn frozenBonds(app: *const App) bool {
+    const df = app.diff orelse return false;
+    return df.frozen_bonds and df.result != null;
 }
 
 fn bondsOf(app: *App, atoms: *cv.display.BondedAtoms) []const cv.bonds.Bond {
@@ -2655,6 +2666,23 @@ fn diffPanel(app: *App) void {
     }
     if (c.igSmallButton("Show file positions")) app.resetPlacement();
     ui.tooltip("Show both frames at their file positions, and switch Lock rotation off. Lock rotation lines them up again.");
+    _ = c.igCheckbox("Bonds of the reference", &df.frozen_bonds);
+    ui.tooltip("Draw the reference frame's bonds on every frame, in the colours they had there: only their length and direction follow the atoms. Shows whether the bonds from before still make sense. Moving and selecting go by them too.");
+    if (app.frozenBonds()) {
+        const d = &app.doc.?;
+        // Of those that are drawn, on both sides: one too weak to be drawn in the
+        // reference has formed since too.
+        var lists: [2]std.ArrayList(cv.bonds.Bond) = .{ .empty, .empty };
+        defer for (&lists) |*l| l.deinit(app.gpa);
+        for ([_][]const cv.bonds.Bond{ app.bondsOf(&df.reference), app.bondsOf(&d.display.real) }, &lists) |all, *l| {
+            for (all) |b| if (Renderer.isDrawn(app.style, b.character)) l.append(app.gpa, b) catch break;
+        }
+        const new = cv.diff.Diff.newBonds(app.gpa, lists[0].items, lists[1].items) catch 0;
+        if (new > 0) {
+            c.igSameLine(0, fs);
+            ui.textDisabled("{d} bond{s} formed since, not drawn", .{ new, if (new == 1) "" else "s" });
+        }
+    }
     const res = df.result orelse {
         if (df.followed == null) ui.textWrapped("Out of memory.", .{}) else ui.textWrapped("Current frame has different atoms than the reference, or numbers them differently, so they can't be compared.", .{});
         return;
@@ -4195,6 +4223,33 @@ test "F fits the selection, with room around one atom, or everything without one
     t.app.fitIfAsked();
     try std.testing.expectApproxEqAbs(all.distance, t.app.camera.distance, 1e-4);
     try expect(!t.app.doc.?.fit_selection);
+}
+
+test "the reference's bonds, frozen, are the ones drawn, in the colours they had there" {
+    var t: TestApp = try .init(2);
+    defer t.deinit();
+    try t.show(0);
+    const before = t.app.bonds();
+    try expect(before.len > 0);
+    const kept = before[0];
+    t.app.setReference();
+    try t.show(1);
+    // Pulled apart here.
+    t.select(&.{ kept.a, kept.b });
+    t.app.applyEdit(.{ .distance = 4 });
+    t.app.clearSelection();
+    t.app.updateDiff();
+    const has = struct {
+        fn f(list: []const cv.bonds.Bond, a: u32, b: u32) ?cv.bonds.Bond {
+            for (list) |x| if (@min(x.a, x.b) == @min(a, b) and @max(x.a, x.b) == @max(a, b)) return x;
+            return null;
+        }
+    }.f;
+    try expectEqual(null, has(t.app.bonds(), kept.a, kept.b));
+    t.app.diff.?.frozen_bonds = true;
+    try expectEqual(kept.character, has(t.app.bonds(), kept.a, kept.b).?.character);
+    t.app.diff.?.frozen_bonds = false;
+    try expectEqual(null, has(t.app.bonds(), kept.a, kept.b));
 }
 
 test "a marked range has the min and max of each lane's samples in it, and is the open file's" {

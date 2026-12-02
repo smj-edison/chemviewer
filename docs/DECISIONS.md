@@ -525,7 +525,9 @@ replace it, and it is remembered.
   A,B` marks one from the command line.
 - **Frozen bonds**: "Bonds of the reference" in the Diff panel draws the reference frame's
   bonds on every frame, by atom number, in the colours they had there; only their shape
-  follows the atoms. Bonds that would form instead aren't drawn, and are counted.
+  follows the atoms. Bonds that would form instead aren't drawn, and are counted (of those
+  drawn: one too weak to be drawn in the reference counts as formed). Moving and selecting
+  go by the bonds drawn, these included, so that what moves together is what looks bonded.
 
 ### D36 — Commands, a console, and Python
 *Decided with the user 2026-12-01; not yet implemented.* As in FreeCAD, every user action
