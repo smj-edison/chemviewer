@@ -1,13 +1,81 @@
-//! Saving frames, with their edits, as one XYZ file. Frame by frame, so that a
-//! long trajectory doesn't hold up the UI. The file appears, or replaces the one
-//! that was there, only once all of it is written.
+//! Saving frames, with their edits, as an XYZ or ASE trajectory (.traj) file.
+//! Frame by frame, so that a long trajectory doesn't hold up the UI. The file
+//! appears, or replaces the one that was there, only once all of it is written.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Frame = @import("core/structure.zig").Frame;
 const EditSession = @import("edit.zig").EditSession;
-const Source = @import("source.zig").Source;
+const source_mod = @import("source.zig");
+const Source = source_mod.Source;
 const xyz = @import("formats/xyz.zig");
+const traj = @import("formats/traj.zig");
+
+pub const Format = enum {
+    xyz,
+    traj,
+
+    pub fn label(f: Format) [:0]const u8 {
+        return switch (f) {
+            .xyz => "XYZ",
+            .traj => "ASE trajectory",
+        };
+    }
+
+    pub fn extension(f: Format) [:0]const u8 {
+        return switch (f) {
+            .xyz => "xyz",
+            .traj => "traj",
+        };
+    }
+
+    /// Filter order for the save dialog: ASE `.traj` first when the open file
+    /// is already one, otherwise XYZ first.
+    pub fn dialogOrder(source_format: source_mod.Format) [2]Format {
+        return if (source_format == .ase_traj) .{ .traj, .xyz } else .{ .xyz, .traj };
+    }
+};
+
+/// Hartree to eV (CODATA 2018/2022, matching ASE's `ase.units.Hartree`).
+pub const hartree_to_ev: f64 = 27.211386245988;
+
+pub const Options = struct {
+    format: Format = .xyz,
+    /// Multiplied into `Frame.energy` when writing `.traj` (e.g. Eh -> eV).
+    energy_scale: f64 = 1,
+};
+
+/// Choose output format from `path`'s extension, falling back to `default`
+/// when `path` has no recognised save extension.
+pub fn formatForPath(path: []const u8, default: Format) Format {
+    const ext = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(ext, ".traj")) return .traj;
+    if (std.ascii.eqlIgnoreCase(ext, ".xyz") or std.ascii.eqlIgnoreCase(ext, ".extxyz")) return .xyz;
+    return default;
+}
+
+/// Choose output format from a save dialog's returned `path` and selected
+/// `filter` index into `order` (or `< 0` if the platform did not report one).
+///
+/// If the user explicitly switched the filter away from the default (`filter > 0`),
+/// honour the chosen filter even if the platform kept the pre-filled extension;
+/// otherwise let an explicit `.xyz`/`.traj` extension override the default filter.
+pub fn resolveDialog(path: []const u8, filter: i32, order: [2]Format) Format {
+    if (filter > 0 and filter < order.len) return order[@intCast(filter)];
+    return formatForPath(path, order[0]);
+}
+
+/// Energy multiplier when writing frames from `source_format` into `out_format`.
+/// ASE `.traj` stores energies in eV, so Hartree QM outputs are converted.
+pub fn energyScale(source_format: source_mod.Format, out_format: Format) f64 {
+    return switch (out_format) {
+        .xyz => 1,
+        .traj => switch (source_format) {
+            .gaussian_input, .gaussian_output, .orca_input, .orca_output => hartree_to_ev,
+            .ase_traj, .xyz => 1,
+        },
+    };
+}
 
 pub const What = union(enum) {
     frame: usize,
@@ -25,9 +93,11 @@ pub const Saving = struct {
     source: *const Source,
     session: *EditSession,
     path: []u8,
+    energy_scale: f64,
     atomic: Io.File.Atomic,
     buf: [64 * 1024]u8,
     writer: Io.File.Writer,
+    backend: Backend,
     /// Which frames (null = all of them from `first` on).
     list: ?[]usize,
     first: usize = 0,
@@ -39,10 +109,28 @@ pub const Saving = struct {
     /// Edited frames as they were written.
     written: std.ArrayList(Written) = .empty,
 
+    const Backend = union(Format) {
+        xyz: void,
+        traj: traj.Writer,
+    };
+
     const Written = struct { index: usize, hash: u64 };
 
     /// Until `deinit`, the source and session stay where they are.
     pub fn start(gpa: Allocator, io: Io, source: *const Source, session: *EditSession, what: What, path: []const u8) !*Saving {
+        return startWith(gpa, io, source, session, what, path, .{ .format = formatForPath(path, .xyz) });
+    }
+
+    /// Until `deinit`, the source and session stay where they are.
+    pub fn startWith(
+        gpa: Allocator,
+        io: Io,
+        source: *const Source,
+        session: *EditSession,
+        what: What,
+        path: []const u8,
+        options: Options,
+    ) !*Saving {
         const s = try gpa.create(Saving);
         errdefer gpa.destroy(s);
         const own_path = try gpa.dupe(u8, path);
@@ -65,19 +153,30 @@ pub const Saving = struct {
             .source = source,
             .session = session,
             .path = own_path,
+            .energy_scale = options.energy_scale,
             .atomic = atomic,
             .buf = undefined,
             .writer = undefined,
+            .backend = .xyz,
             .list = list,
             .first = first,
             .total = if (list) |l| l.len else count,
         };
+        errdefer s.atomic.deinit(io);
         s.writer = s.atomic.file.writer(io, &s.buf);
+        s.backend = switch (options.format) {
+            .xyz => .xyz,
+            .traj => .{ .traj = try traj.Writer.init(gpa, &s.writer.interface) },
+        };
         return s;
     }
 
     /// Without having finished, nothing is left of the file.
     pub fn deinit(s: *Saving) void {
+        switch (s.backend) {
+            .xyz => {},
+            .traj => |*tw| tw.deinit(),
+        }
         s.atomic.deinit(s.io);
         s.written.deinit(s.gpa);
         if (s.list) |l| s.gpa.free(l);
@@ -94,7 +193,10 @@ pub const Saving = struct {
         }
         if (s.next < s.total) return false;
         if (s.skipped == s.total) return error.NothingToSave;
-        try s.writer.interface.flush();
+        switch (s.backend) {
+            .xyz => try s.writer.interface.flush(),
+            .traj => |*tw| try tw.finish(s.io, s.atomic.file),
+        }
         try s.atomic.replace(s.io);
         for (s.written.items) |w| s.session.markSaved(w.index, w.hash);
         return true;
@@ -103,7 +205,7 @@ pub const Saving = struct {
     fn writeFrame(s: *Saving, index: usize) !void {
         if (s.session.current(index)) |f| {
             if (s.session.isEdited(index)) try s.written.append(s.gpa, .{ .index = index, .hash = EditSession.contentHash(f) });
-            return xyz.write(&s.writer.interface, f);
+            return s.emitFrame(f);
         }
         var f = s.source.loadFrame(s.io, s.gpa, index) catch |e| switch (e) {
             error.OutOfMemory => return e,
@@ -113,7 +215,18 @@ pub const Saving = struct {
             },
         };
         defer f.deinit(s.gpa);
-        try xyz.write(&s.writer.interface, f);
+        try s.emitFrame(f);
+    }
+
+    fn emitFrame(s: *Saving, f: Frame) !void {
+        switch (s.backend) {
+            .xyz => return xyz.write(&s.writer.interface, f),
+            .traj => |*tw| {
+                var out = f;
+                if (out.energy) |e| out.energy = e * s.energy_scale;
+                return tw.writeFrame(out);
+            },
+        }
     }
 };
 
@@ -314,4 +427,107 @@ test "an edit made while saving is still unsaved" {
     while (!try s.step()) {}
     try t.expectSaved(&.{ 5, 1, 2 });
     try t.expectUnsaved(&.{0});
+}
+
+test "formatForPath, dialogOrder, resolveDialog, and energyScale" {
+    try testing.expectEqual(Format.traj, formatForPath("out.traj", .xyz));
+    try testing.expectEqual(Format.traj, formatForPath("dir/RUN.TRAJ", .xyz));
+    try testing.expectEqual(Format.xyz, formatForPath("out.xyz", .traj));
+    try testing.expectEqual(Format.xyz, formatForPath("out.EXTXYZ", .traj));
+    try testing.expectEqual(Format.traj, formatForPath("out", .traj));
+    try testing.expectEqual(Format.xyz, formatForPath("out", .xyz));
+
+    try testing.expectEqual([2]Format{ .traj, .xyz }, Format.dialogOrder(.ase_traj));
+    try testing.expectEqual([2]Format{ .xyz, .traj }, Format.dialogOrder(.xyz));
+    try testing.expectEqual([2]Format{ .xyz, .traj }, Format.dialogOrder(.gaussian_output));
+
+    const xyz_first = Format.dialogOrder(.xyz);
+    try testing.expectEqual(Format.xyz, resolveDialog("a_frame1.xyz", 0, xyz_first));
+    try testing.expectEqual(Format.traj, resolveDialog("a_frame1.traj", 0, xyz_first));
+    // Switching dropdown filter to ASE trajectory honours the filter even if portal kept ".xyz".
+    try testing.expectEqual(Format.traj, resolveDialog("a_frame1.xyz", 1, xyz_first));
+    try testing.expectEqual(Format.traj, resolveDialog("a_frame1", 1, xyz_first));
+    try testing.expectEqual(Format.traj, resolveDialog("a_frame1.traj", -1, xyz_first));
+    try testing.expectEqual(Format.xyz, resolveDialog("a_frame1", -1, xyz_first));
+
+    const traj_first = Format.dialogOrder(.ase_traj);
+    try testing.expectEqual(Format.traj, resolveDialog("m_frame1.traj", 0, traj_first));
+    try testing.expectEqual(Format.xyz, resolveDialog("m_frame1.xyz", 0, traj_first));
+    try testing.expectEqual(Format.xyz, resolveDialog("m_frame1.traj", 1, traj_first));
+
+    try testing.expectApproxEqAbs(hartree_to_ev, energyScale(.gaussian_output, .traj), 1e-12);
+    try testing.expectApproxEqAbs(hartree_to_ev, energyScale(.orca_output, .traj), 1e-12);
+    try testing.expectEqual(@as(f64, 1), energyScale(.ase_traj, .traj));
+    try testing.expectEqual(@as(f64, 1), energyScale(.xyz, .traj));
+    try testing.expectEqual(@as(f64, 1), energyScale(.gaussian_output, .xyz));
+}
+
+test "saving as ASE traj: frames, edits, energy scaling, and OOM leaves old file intact" {
+    var t: TestSaving = try .init();
+    defer t.deinit();
+    t.source.memory[0].energy = -1.0;
+    t.source.memory[1].energy = -2.0;
+    t.source.memory[2].energy = -3.0;
+    const traj_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/out.traj", .{&t.tmp.sub_path});
+    defer testing.allocator.free(traj_path);
+
+    const expectTraj = struct {
+        fn check(path: []const u8, want_x: []const f32, want_e: []const ?f64) !void {
+            const file = try Io.Dir.cwd().openFile(testing.io, path, .{});
+            var tr = try traj.Traj.open(testing.io, testing.allocator, file);
+            defer tr.deinit(testing.io, testing.allocator);
+            try testing.expectEqual(want_x.len, tr.frameCount());
+            for (want_x, want_e, 0..) |wx, we, i| {
+                var f = try tr.loadFrame(testing.io, testing.allocator, i);
+                defer f.deinit(testing.allocator);
+                try testing.expectApproxEqAbs(wx, f.positions[0][0], 1e-6);
+                if (we) |e| {
+                    try testing.expectApproxEqAbs(e, f.energy.?, 1e-10);
+                } else {
+                    try testing.expectEqual(@as(?f64, null), f.energy);
+                }
+            }
+        }
+    }.check;
+
+    // Save whole trajectory with Hartree -> eV conversion.
+    {
+        const s = try Saving.startWith(testing.allocator, testing.io, &t.source, &t.session, .all, traj_path, .{
+            .format = .traj,
+            .energy_scale = hartree_to_ev,
+        });
+        defer s.deinit();
+        while (!try s.step()) {}
+    }
+    try expectTraj(traj_path, &.{ 0, 1, 2 }, &.{ -hartree_to_ev, -2 * hartree_to_ev, -3 * hartree_to_ev });
+
+    // Edit frame 0 (clears its energy), verify interrupted save & OOM preserve existing file and unsaved state.
+    try t.edit(0, 5);
+    {
+        const s = try Saving.startWith(testing.allocator, testing.io, &t.source, &t.session, .all, traj_path, .{ .format = .traj });
+        try testing.expect(!try s.step());
+        s.deinit();
+        try expectTraj(traj_path, &.{ 0, 1, 2 }, &.{ -hartree_to_ev, -2 * hartree_to_ev, -3 * hartree_to_ev });
+        try t.expectUnsaved(&.{0});
+    }
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+        const s = Saving.startWith(failing.allocator(), testing.io, &t.source, &t.session, .all, traj_path, .{ .format = .traj }) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        defer s.deinit();
+        const failed = while (true) {
+            const done = s.step() catch break true;
+            if (done) break false;
+        };
+        if (!failed) break;
+        try expectTraj(traj_path, &.{ 0, 1, 2 }, &.{ -hartree_to_ev, -2 * hartree_to_ev, -3 * hartree_to_ev });
+        try t.expectUnsaved(&.{0});
+    }
+    try testing.expect(fail_index > 0);
+    try expectTraj(traj_path, &.{ 5, 1, 2 }, &.{ null, -2.0, -3.0 });
+    try t.expectUnsaved(&.{});
 }

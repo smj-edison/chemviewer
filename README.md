@@ -33,7 +33,7 @@ ImGui (via cimgui) doing the heavy lifting.
 - **Measure and edit.** Click two to four atoms to get a distance, angle or
   dihedral in the bottom bar. Type a new value (degrees or radians for
   angles) and the attached group moves with it, Chemcraft-style. Edits are per
-  frame, undoable (reverting to the file too), and can be saved as XYZ.
+  frame, undoable (reverting to the file too), and can be saved as XYZ or ASE `.traj`.
 - **XYZ clipboard.** Ctrl+C copies the selected atoms (or the whole frame) as
   XYZ, with the source in the comment line. Ctrl+V pastes XYZ, bare
   `El x y z` lines, or a Gaussian/ORCA input into the current structure as a
@@ -164,7 +164,7 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | Shift + wheel / middle drag on the timeline | pan |
 | Z | show every frame on the timeline |
 | + / - | zoom the timeline in / out at the playhead |
-| Shift + drag on the timeline | mark a range: min and max of each plot over it, and File > Save range as XYZ; a click or Esc clears it |
+| Shift + drag on the timeline | mark a range: min and max of each plot over it, and File > Save range (XYZ or ASE `.traj`); a click or Esc clears it |
 | Drag the top edge of a plot, or of the timeline | make it higher or lower; double-click to reset |
 | Triangle left of a plot | collapse / open it |
 | Space | play / pause |
@@ -182,7 +182,7 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | Delete / Backspace | delete the selected atoms |
 | Ctrl+Z | undo the last edit, selection or cut (including deletes, pastes and reverts) |
 | Ctrl+Shift+Z / Ctrl+Y | redo what was undone |
-| Ctrl+S | save current frame (with edits) as XYZ |
+| Ctrl+S | save current frame (with edits) as XYZ or ASE `.traj` |
 | Ctrl+O | open file (or drop a file on the window) |
 | Ctrl+Shift+N | new window |
 | F5 | reload the file and its data, keeping lanes, positions and axis |

@@ -11,6 +11,9 @@ pub const Frame = struct {
     numbers: []u8,
     /// Lattice vectors as rows (a, b, c) in Å, if periodic.
     cell: ?[3]Vec3 = null,
+    /// Per-axis periodicity when explicitly specified (e.g. ASE `.traj` slabs).
+    /// When null, periodic along all three axes iff `cell != null`.
+    pbc: ?[3]bool = null,
     /// Total energy in the file's native unit (Hartree for QM codes, eV for ASE).
     energy: ?f64 = null,
     /// Free-form comment (XYZ line 2, Gaussian title, ...). Owned.
@@ -53,6 +56,7 @@ pub const Frame = struct {
         @memcpy(r.positions, f.positions);
         @memcpy(r.numbers, f.numbers);
         r.cell = f.cell;
+        r.pbc = f.pbc;
         r.energy = f.energy;
         r.path = f.path;
         r.comment = if (f.comment.len > 0) try gpa.dupe(u8, f.comment) else "";
@@ -68,6 +72,7 @@ pub const Frame = struct {
             r.numbers[i] = f.numbers[a];
         }
         r.cell = f.cell;
+        r.pbc = f.pbc;
         return r;
     }
 
@@ -87,6 +92,7 @@ pub const Frame = struct {
             k += 1;
         }
         r.cell = f.cell;
+        r.pbc = f.pbc;
         r.comment = if (f.comment.len > 0) try gpa.dupe(u8, f.comment) else "";
         return r;
     }
@@ -102,6 +108,7 @@ pub const Frame = struct {
         for (r.positions[n..], extra.positions) |*d, p| d.* = p + offset;
         @memcpy(r.numbers[n..], extra.numbers);
         r.cell = f.cell;
+        r.pbc = f.pbc;
         r.comment = if (f.comment.len > 0) try gpa.dupe(u8, f.comment) else "";
         return r;
     }
@@ -117,6 +124,10 @@ pub const Frame = struct {
 
     pub fn len(f: Frame) usize {
         return f.positions.len;
+    }
+
+    pub fn effectivePbc(f: Frame) [3]bool {
+        return f.pbc orelse if (f.cell != null) .{ true, true, true } else .{ false, false, false };
     }
 
     /// Approximate heap footprint, used by the frame cache's byte budget.

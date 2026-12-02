@@ -155,10 +155,14 @@ something is picked up.
   It's actually super confusing to have scrolling up zoom in, but right clicking
   and moving up zoom out, so I've decided to keep it as is.
   *Won't fix, by the user's choice (triage 2026-12-01).*
-- [ ] Saving as an ASE trajectory (.traj), as well as XYZ.
+- [x] Saving as an ASE trajectory (.traj), as well as XYZ.
   *Asked for in conversation, 2026-11-24; for later.*
   *Triage 2026-12-01: medium, ready for an agent; the reader exists, so writing is
   well defined.*
+  *Done 2026-12-02: ULM v3 `.traj` streaming writer (`src/formats/traj.zig`) wired into
+  `File > Save frame/edited frames/trajectory/range...`, the save dialog filter (defaulting
+  to `.traj` when the open file is `.traj`), and CLI `--save OUT.traj`. Preserves cell,
+  per-axis `pbc`, and energy (converting Hartree QM outputs to eV); verified with ASE 3.29.*
 - [ ] Search for constraint criteria. Look into lua or python integration? So
   you can use custom filters. Maybe lua would be better because of luajit and
   embedding, but also python is more familiar to computational chemists.

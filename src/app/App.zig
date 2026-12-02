@@ -137,10 +137,15 @@ frame_times: cv.frame_times.FrameTimes = .{},
 dialog_path: [4096]u8 = undefined,
 dialog_ready: std.atomic.Value(bool) = .init(false),
 save_path: [4096]u8 = undefined,
+save_filter: std.atomic.Value(i32) = .init(-1),
 save_ready: std.atomic.Value(bool) = .init(false),
 save_dialog_open: std.atomic.Value(bool) = .init(false),
 /// What the save dialog was opened for.
-save_what: struct { what: cv.saving.What, document: u64 } = .{ .what = .all, .document = 0 },
+save_what: struct {
+    what: cv.saving.What,
+    document: u64,
+    filter_formats: [2]cv.saving.Format = .{ .xyz, .traj },
+} = .{ .what = .all, .document = 0 },
 saving: ?*cv.saving.Saving = null,
 /// What the user is being asked about (see `leave`).
 leaving: ?Leaving = null,
@@ -582,15 +587,7 @@ pub fn update(app: *App) void {
         app.dialog_ready.store(false, .release);
         app.leaveToOpen(copy[0..p.len]);
     }
-    if (app.save_ready.load(.acquire)) {
-        const p = std.mem.sliceTo(&app.save_path, 0);
-        var copy: [4096]u8 = undefined;
-        @memcpy(copy[0..p.len], p);
-        app.save_ready.store(false, .release);
-        app.save_dialog_open.store(false, .release);
-        // Another file may have been opened meanwhile.
-        if (app.save_what.document == app.documents_opened) app.startSaving(app.save_what.what, copy[0..p.len]);
-    }
+    app.finishSaveDialog();
     app.saveSome(0.01);
     data_mod.update(app);
 
@@ -1909,35 +1906,56 @@ pub fn saveDialogFor(app: *App, what: cv.saving.What) void {
     if (app.saving != null) return app.refuse("Already saving; Esc stops it", .{});
     // One dialog at a time: its answer is for `save_what`.
     if (app.save_dialog_open.swap(true, .acq_rel)) return app.refuse("A save dialog is already open", .{});
-    app.save_what = .{ .what = what, .document = app.documents_opened };
-    const filters = [_]c.SDL_DialogFileFilter{.{ .name = "XYZ", .pattern = "xyz" }};
-    // Suggest <name>_frameN.xyz next to the source file.
+    const order = cv.saving.Format.dialogOrder(d.format);
+    const filters = [2]c.SDL_DialogFileFilter{
+        .{ .name = order[0].label(), .pattern = order[0].extension() },
+        .{ .name = order[1].label(), .pattern = order[1].extension() },
+    };
+    const ext = order[0].extension();
+    app.save_what = .{ .what = what, .document = app.documents_opened, .filter_formats = order };
+    // Suggest <name>_frameN.<ext> next to the source file.
     var buf: [4096]u8 = undefined;
     const stem = std.fs.path.stem(d.path);
     const dir = std.fs.path.dirname(d.path) orelse ".";
     const suggestion = switch (what) {
-        .frame => |i| ui.printZ(&buf, "{s}/{s}_frame{d}.xyz", .{ dir, stem, i + 1 }),
-        .unsaved => ui.printZ(&buf, "{s}/{s}_edited.xyz", .{ dir, stem }),
-        .all => ui.printZ(&buf, "{s}/{s}_all.xyz", .{ dir, stem }),
-        .range => |r| ui.printZ(&buf, "{s}/{s}_frames{d}-{d}.xyz", .{ dir, stem, r[0] + 1, r[1] + 1 }),
+        .frame => |i| ui.printZ(&buf, "{s}/{s}_frame{d}.{s}", .{ dir, stem, i + 1, ext }),
+        .unsaved => ui.printZ(&buf, "{s}/{s}_edited.{s}", .{ dir, stem, ext }),
+        .all => ui.printZ(&buf, "{s}/{s}_all.{s}", .{ dir, stem, ext }),
+        .range => |r| ui.printZ(&buf, "{s}/{s}_frames{d}-{d}.{s}", .{ dir, stem, r[0] + 1, r[1] + 1, ext }),
     } catch null;
     c.SDL_ShowSaveFileDialog(saveCallback, app, app.window, &filters, filters.len, if (suggestion) |s| s.ptr else null);
 }
 
 fn saveCallback(userdata: ?*anyopaque, filelist: [*c]const [*c]const u8, filter: c_int) callconv(.c) void {
-    _ = filter;
     const app: *App = @ptrCast(@alignCast(userdata));
     // Cancelled, or no answer that can be used. Otherwise it counts as open
-    // until `update` has taken the answer.
+    // until `finishSaveDialog` has taken the answer.
     if (filelist == null or filelist[0] == null) return app.save_dialog_open.store(false, .release);
     const p = std.mem.span(filelist[0]);
     if (p.len >= app.save_path.len) return app.save_dialog_open.store(false, .release);
     @memcpy(app.save_path[0..p.len], p);
     app.save_path[p.len] = 0;
+    app.save_filter.store(@intCast(filter), .release);
     app.save_ready.store(true, .release);
 }
 
-/// Write the shown frame (including edits) as XYZ, all at once.
+fn finishSaveDialog(app: *App) void {
+    if (!app.save_ready.load(.acquire)) return;
+    const p = std.mem.sliceTo(&app.save_path, 0);
+    const filter = app.save_filter.load(.acquire);
+    var copy: [4096]u8 = undefined;
+    @memcpy(copy[0..p.len], p);
+    app.save_ready.store(false, .release);
+    app.save_dialog_open.store(false, .release);
+    // Another file may have been opened meanwhile.
+    if (app.save_what.document == app.documents_opened) {
+        const path = copy[0..p.len];
+        const fmt = cv.saving.resolveDialog(path, filter, app.save_what.filter_formats);
+        app.startSavingAs(app.save_what.what, path, fmt);
+    }
+}
+
+/// Write the shown frame (including edits) as XYZ or ASE .traj, all at once.
 pub fn saveFrame(app: *App, path: []const u8) void {
     const d = app.doc orelse return;
     app.startSaving(.{ .frame = d.display.real.index }, path);
@@ -1945,9 +1963,17 @@ pub fn saveFrame(app: *App, path: []const u8) void {
 }
 
 fn startSaving(app: *App, what: cv.saving.What, path: []const u8) void {
+    app.startSavingAs(what, path, cv.saving.formatForPath(path, .xyz));
+}
+
+fn startSavingAs(app: *App, what: cv.saving.What, path: []const u8, format: cv.saving.Format) void {
     const d = app.doc orelse return;
     if (app.saving != null) return app.refuse("Already saving; Esc stops it", .{});
-    app.saving = cv.saving.Saving.start(app.gpa, app.io, d.source, &app.session, what, path) catch |e|
+    const opts: cv.saving.Options = .{
+        .format = format,
+        .energy_scale = cv.saving.energyScale(d.format, format),
+    };
+    app.saving = cv.saving.Saving.startWith(app.gpa, app.io, d.source, &app.session, what, path, opts) catch |e|
         return app.fail("Could not save {s}: {t}", .{ std.fs.path.basename(path), e });
 }
 
@@ -2145,14 +2171,14 @@ fn menuBar(app: *App) void {
         if (c.igMenuItem_Bool("New window", "Ctrl+Shift+N", false, true)) app.newWindow();
         if (c.igMenuItem_Bool("Open...", "Ctrl+O", false, true)) app.openDialog();
         const has_frame = app.doc != null and app.doc.?.display.real.frame != null;
-        if (c.igMenuItem_Bool("Save frame as XYZ...", "Ctrl+S", false, has_frame)) app.saveDialog();
-        if (c.igMenuItem_Bool("Save edited frames as XYZ...", null, false, app.session.anyUnsaved())) app.saveDialogFor(.unsaved);
+        if (c.igMenuItem_Bool("Save frame...", "Ctrl+S", false, has_frame)) app.saveDialog();
+        if (c.igMenuItem_Bool("Save edited frames...", null, false, app.session.anyUnsaved())) app.saveDialogFor(.unsaved);
         ui.tooltip("Only the frames with edits that aren't saved yet, in one file.");
-        if (c.igMenuItem_Bool("Save trajectory as XYZ...", null, false, has_frame and app.doc.?.frameCount() > 1)) app.saveDialogFor(.all);
-        const range = plot_mod.markedRange(app);
-        if (c.igMenuItem_Bool("Save range as XYZ...", null, false, range != null)) app.saveDialogFor(.{ .range = range.? });
-        ui.tooltip("The frames marked on the timeline with Shift+drag, with their edits.");
+        if (c.igMenuItem_Bool("Save trajectory...", null, false, has_frame and app.doc.?.frameCount() > 1)) app.saveDialogFor(.all);
         ui.tooltip("Every frame, with its edits.");
+        const range = plot_mod.markedRange(app);
+        if (c.igMenuItem_Bool("Save range...", null, false, range != null)) app.saveDialogFor(.{ .range = range.? });
+        ui.tooltip("The frames marked on the timeline with Shift+drag, with their edits.");
         if (c.igMenuItem_Bool("Attach data...", null, false, app.doc != null)) data_mod.fileDialog(app);
         if (c.igMenuItem_Bool("Reload", "F5", false, app.doc != null and app.doc.?.remembered_as != null)) app.leave(.reload);
         ui.tooltip("Read the file and its data again, keeping the lanes, positions and axis.");
@@ -2436,7 +2462,7 @@ const help = .{
         .{ "Ctrl+C", "copy selection (or whole frame) as XYZ" },
         .{ "Ctrl+V", "paste as a fragment into the current structure" },
         .{ "Ctrl+Shift+V", "paste as a new structure" },
-        .{ "Ctrl+S", "save current frame (with edits) as XYZ" },
+        .{ "Ctrl+S", "save current frame (with edits) as XYZ or ASE .traj" },
         .{ "Ctrl+O", "open file (or drop a file on the window)" },
         .{ "Ctrl+Shift+N", "new window" },
         .{ "F5", "reload the file and its data, keeping what was made of them" },
@@ -5751,6 +5777,40 @@ test "a frame that was saved isn't asked about, and one that couldn't be is" {
     try expect(!t.app.session.anyUnsaved());
     t.app.leave(.quit);
     try expect(t.app.quit_requested);
+}
+
+test "saving as ASE .traj writes a readable trajectory and honours dialog filter" {
+    var t: TestApp = try .init(2);
+    defer t.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf1: [128]u8 = undefined;
+    const traj_path = try std.fmt.bufPrint(&buf1, ".zig-cache/tmp/{s}/out.traj", .{&tmp.sub_path});
+    try t.show(0);
+    t.setDistance(3.5);
+    t.app.saveFrame(traj_path);
+    try expectEqual(.info, t.app.messages.last.?.kind);
+    try expect(!t.app.session.anyUnsaved());
+
+    // Reopen the saved .traj and confirm format and edited geometry.
+    t.app.openFile(traj_path);
+    try expectEqual(cv.source.Format.ase_traj, t.app.doc.?.format);
+    try t.show(0);
+    const pos = t.app.doc.?.display.real.frame.?.positions;
+    try std.testing.expectApproxEqAbs(@as(f32, 3.5), cv.math.length(pos[1] - pos[0]), 1e-5);
+
+    // Switching the dialog filter to ASE trajectory honours the filter even if the path kept ".xyz".
+    var buf2: [128]u8 = undefined;
+    const switched = try ui.printZ(&buf2, ".zig-cache/tmp/{s}/chosen.xyz", .{&tmp.sub_path});
+    t.app.save_what = .{ .what = .all, .document = t.app.documents_opened, .filter_formats = .{ .xyz, .traj } };
+    var list = [_][*c]const u8{ switched.ptr, null };
+    saveCallback(&t.app, &list, 1);
+    t.app.finishSaveDialog();
+    while (t.app.saving != null) t.app.saveSome(1);
+    // Open via content magic (confirming ULM v3 bytes were written).
+    const saved_bytes = try std.Io.Dir.cwd().readFileAlloc(TestApp.io, switched, TestApp.gpa, .unlimited);
+    defer TestApp.gpa.free(saved_bytes);
+    try expect(std.mem.startsWith(u8, saved_bytes, "- of Ulm"));
 }
 
 test "Alt-dragging a bond is refused" {

@@ -5,7 +5,7 @@
 //!                   [--play] [--interpolate] [--fps N] [--atom-numbers]
 //!                   [--no-bg-pattern] [--backdrop none|cells|space] [--bg-blur K]
 //!                   [--orbit DX,DY] [--zoom STEPS] [--pan DX,DY] [--profile FRAMES] [--profile-static] [--lock-rotation]
-//!                   [--select I,J[,K[,L]]] [--set VALUE] [--save OUT.xyz]
+//!                   [--select I,J[,K[,L]]] [--set VALUE] [--save OUT.xyz|.traj]
 //!                   [--cut I,J]... [--add FRAGMENT_FILE]
 //!
 //! `--screenshot` renders once the requested frame is loaded, writes a PNG and
@@ -83,7 +83,7 @@ const Args = struct {
     pan: ?[2]f32 = null,
     atom_numbers: bool = false,
     /// Startup script: select atoms (1-based), set their distance (Å) or
-    /// angle/dihedral (degrees), save the frame as XYZ.
+    /// angle/dihedral (degrees), save the frame as XYZ or ASE .traj.
     select: [4]u32 = undefined,
     select_len: usize = 0,
     set_value: ?f64 = null,
@@ -264,7 +264,7 @@ pub fn main(init: std.process.Init) !void {
             \\                  [--play] [--interpolate] [--fps N] [--atom-numbers]
             \\                  [--no-bg-pattern] [--backdrop none|cells|space] [--bg-blur K]
             \\                  [--orbit DX,DY] [--zoom STEPS] [--pan DX,DY] [--profile FRAMES] [--profile-static] [--lock-rotation]
-            \\                  [--select I,J[,K[,L]]] [--set VALUE] [--save OUT.xyz]
+            \\                  [--select I,J[,K[,L]]] [--set VALUE] [--save OUT.xyz|.traj]
             \\                  [--cut I,J]... [--add FRAGMENT_FILE]
             \\
         , .{});

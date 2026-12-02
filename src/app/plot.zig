@@ -916,7 +916,7 @@ fn rangeMenu(app: *App, axis: Axis) void {
     defer c.igEndPopup();
     const r = markedRange(app) orelse return c.igCloseCurrentPopup();
     ui.textDisabled("Frames {d} to {d}", .{ r[0] + 1, r[1] + 1 });
-    if (c.igMenuItem_Bool("Save range as XYZ...", null, false, true)) app.saveDialogFor(.{ .range = r });
+    if (c.igMenuItem_Bool("Save range...", null, false, true)) app.saveDialogFor(.{ .range = r });
     if (c.igMenuItem_Bool("Clear range", "Esc", false, true)) s.range = null;
 }
 

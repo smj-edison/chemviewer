@@ -28,6 +28,7 @@ pub const Traj = struct {
     /// Atomic numbers from frame 0, used when a frame doesn't carry its own.
     numbers: []u8,
     cell: ?[3]Vec3,
+    pbc: ?[3]bool = null,
 
     pub fn open(io: Io, gpa: Allocator, file: Io.File) !Traj {
         var header: [48]u8 = undefined;
@@ -56,6 +57,7 @@ pub const Traj = struct {
             t.numbers = f0.numbers;
             f0.numbers = &.{};
             t.cell = f0.cell;
+            t.pbc = f0.pbc;
             f0.deinit(gpa);
         }
         return t;
@@ -130,6 +132,7 @@ pub const Traj = struct {
         } else return error.InvalidTraj;
 
         frame.cell = if (getKey(obj, "cell")) |cv| try parseCell(ctx, cv) else t.cell;
+        frame.pbc = if (getKey(obj, "pbc")) |pv| parsePbc(pv) else t.pbc;
 
         if (getKey(obj, "calculator")) |calc| {
             if (calc == .object) {
@@ -155,6 +158,19 @@ fn numberOf(v: json.Value) ?f64 {
         .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
         else => null,
     };
+}
+
+fn parsePbc(v: json.Value) ?[3]bool {
+    if (v != .array or v.array.items.len != 3) return null;
+    var pbc: [3]bool = undefined;
+    for (v.array.items, 0..) |item, i| {
+        pbc[i] = switch (item) {
+            .bool => |b| b,
+            .integer => |n| n != 0,
+            else => return null,
+        };
+    }
+    return pbc;
 }
 
 fn parseCell(ctx: ArrayCtx, v: json.Value) !?[3]Vec3 {
@@ -243,6 +259,181 @@ fn flatten(arena: Allocator, out: *std.ArrayList(f64), v: json.Value) !void {
     }
 }
 
+/// ASE trajectory (.traj, ULM format v3) streaming writer.
+///
+/// Writes one frame at a time into `out` (which must back `file` starting at offset 0),
+/// then writes the offset table and backpatches the 48-byte header in `finish`.
+pub const Writer = struct {
+    gpa: Allocator,
+    out: *Io.Writer,
+    pos: u64 = 0,
+    offsets: std.ArrayList(u64) = .empty,
+    first_numbers: []u8 = &.{},
+    first_pbc: [3]bool = .{ false, false, false },
+    multiple_headers: bool = false,
+    json_buf: Io.Writer.Allocating,
+
+    const header_len = 48;
+    const magic = "- of Ulm";
+    const tag = "ASE-Trajectory  ";
+
+    pub fn init(gpa: Allocator, out: *Io.Writer) !Writer {
+        var w: Writer = .{
+            .gpa = gpa,
+            .out = out,
+            .json_buf = .init(gpa),
+        };
+        const zeros: [header_len]u8 = @splat(0);
+        try w.writeBytes(&zeros);
+        return w;
+    }
+
+    pub fn deinit(w: *Writer) void {
+        w.offsets.deinit(w.gpa);
+        w.gpa.free(w.first_numbers);
+        w.json_buf.deinit();
+    }
+
+    pub fn writeFrame(w: *Writer, frame: Frame) !void {
+        const is_first = w.offsets.items.len == 0;
+        const pbc = frame.effectivePbc();
+        try w.offsets.ensureUnusedCapacity(w.gpa, 1);
+        var first_nums: ?[]u8 = null;
+        errdefer if (first_nums) |n| w.gpa.free(n);
+        if (is_first) first_nums = try w.gpa.dupe(u8, frame.numbers);
+
+        const next_multiple = if (is_first)
+            false
+        else
+            w.multiple_headers or !std.mem.eql(bool, &pbc, &w.first_pbc) or !std.mem.eql(u8, frame.numbers, w.first_numbers);
+        const write_header = is_first or next_multiple;
+
+        // Precompute aligned offsets and build JSON before writing any bytes so
+        // an allocation error leaves `w` and `w.out` unchanged.
+        var cursor = w.pos;
+        var numbers_off: u64 = 0;
+        if (write_header) {
+            cursor = alignUp8(cursor);
+            numbers_off = cursor;
+            cursor += @as(u64, frame.numbers.len) * 8;
+        }
+        cursor = alignUp8(cursor);
+        const positions_off = cursor;
+
+        w.json_buf.clearRetainingCapacity();
+        const jw = &w.json_buf.writer;
+        writeItemJson(jw, frame, pbc, is_first, write_header, numbers_off, positions_off) catch return error.OutOfMemory;
+        const json_bytes = w.json_buf.written();
+
+        if (write_header) {
+            try w.align8();
+            std.debug.assert(w.pos == numbers_off);
+            for (frame.numbers) |z| try w.writeI64(@intCast(z));
+        }
+        try w.align8();
+        std.debug.assert(w.pos == positions_off);
+        for (frame.positions) |p| {
+            inline for (0..3) |k| try w.writeF64(@floatCast(p[k]));
+        }
+
+        try w.align8();
+        const item_off = w.pos;
+        try w.writeI64(@intCast(json_bytes.len));
+        try w.writeBytes(json_bytes);
+        w.offsets.appendAssumeCapacity(item_off);
+        if (first_nums) |n| {
+            w.first_numbers = n;
+            w.first_pbc = pbc;
+            first_nums = null;
+        }
+        w.multiple_headers = next_multiple;
+    }
+
+    /// Write the offset table, flush `out`, and fill in the 48-byte header at offset 0.
+    pub fn finish(w: *Writer, io: Io, file: Io.File) !void {
+        try w.align8();
+        const pos0 = w.pos;
+        for (w.offsets.items) |off| try w.writeI64(@intCast(off));
+        try w.out.flush();
+
+        var header: [header_len]u8 = undefined;
+        @memcpy(header[0..8], magic);
+        @memcpy(header[8..24], tag);
+        std.mem.writeInt(i64, header[24..32], 3, .little);
+        std.mem.writeInt(i64, header[32..40], @intCast(w.offsets.items.len), .little);
+        std.mem.writeInt(i64, header[40..48], @intCast(pos0), .little);
+        try file.writePositionalAll(io, &header, 0);
+    }
+
+    fn alignUp8(pos: u64) u64 {
+        const rem = pos % 8;
+        return if (rem == 0) pos else pos + (8 - rem);
+    }
+
+    fn writeBytes(w: *Writer, bytes: []const u8) Io.Writer.Error!void {
+        try w.out.writeAll(bytes);
+        w.pos += bytes.len;
+    }
+
+    fn align8(w: *Writer) Io.Writer.Error!void {
+        const rem = w.pos % 8;
+        if (rem == 0) return;
+        const pad = "########";
+        try w.writeBytes(pad[0 .. 8 - rem]);
+    }
+
+    fn writeI64(w: *Writer, v: i64) Io.Writer.Error!void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(i64, &b, v, .little);
+        try w.writeBytes(&b);
+    }
+
+    fn writeF64(w: *Writer, v: f64) Io.Writer.Error!void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, @bitCast(v), .little);
+        try w.writeBytes(&b);
+    }
+
+    fn writeItemJson(
+        jw: *Io.Writer,
+        frame: Frame,
+        pbc: [3]bool,
+        is_first: bool,
+        write_header: bool,
+        numbers_off: u64,
+        positions_off: u64,
+    ) Io.Writer.Error!void {
+        try jw.writeByte('{');
+        if (is_first) try jw.writeAll("\"version\":1,");
+        if (write_header) {
+            try jw.print("\"pbc\":[{},{},{}],", .{ pbc[0], pbc[1], pbc[2] });
+            try jw.print("\"numbers.\":{{\"ndarray\":[[{d}],\"int64\",{d}]}},", .{ frame.len(), numbers_off });
+        }
+        try jw.print("\"positions.\":{{\"ndarray\":[[{d},3],\"float64\",{d}]}},", .{ frame.len(), positions_off });
+        try jw.writeAll("\"cell\":[");
+        const cell: [3]Vec3 = frame.cell orelse .{ @splat(0), @splat(0), @splat(0) };
+        for (cell, 0..) |row, r| {
+            if (r > 0) try jw.writeByte(',');
+            try jw.writeByte('[');
+            inline for (0..3) |k| {
+                if (k > 0) try jw.writeByte(',');
+                const val: f64 = if (std.math.isFinite(row[k])) @floatCast(row[k]) else 0;
+                try json.Stringify.value(val, .{}, jw);
+            }
+            try jw.writeByte(']');
+        }
+        try jw.writeByte(']');
+        if (frame.energy) |e| {
+            if (std.math.isFinite(e)) {
+                try jw.writeAll(",\"calculator.\":{\"name\":\"chemviewer\",\"parameters\":{},\"energy\":");
+                try json.Stringify.value(e, .{}, jw);
+                try jw.writeByte('}');
+            }
+        }
+        try jw.writeByte('}');
+    }
+};
+
 fn openFixture(tmp: *std.testing.TmpDir, comptime name: []const u8) !Io.File {
     const io = std.testing.io;
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = @embedFile("../testdata/" ++ name) });
@@ -282,4 +473,160 @@ test "read periodic ASE trajectory with calculator" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.832766), f.positions[1][0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 5.4), f.cell.?[0][1], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 0.695731063651845), f.energy.?, 1e-12);
+}
+
+fn writeTrajToTmp(tmp: *std.testing.TmpDir, name: []const u8, frames: []const Frame) !Io.File {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const out = try tmp.dir.createFile(io, name, .{ .read = true, .truncate = true });
+    errdefer out.close(io);
+    var buf: [4096]u8 = undefined;
+    var fw = out.writer(io, &buf);
+    var w = try Writer.init(gpa, &fw.interface);
+    defer w.deinit();
+    for (frames) |f| try w.writeFrame(f);
+    try w.finish(io, out);
+    return out;
+}
+
+test "write and read back periodic and non-periodic trajectories with energy" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var pos0 = [_]Vec3{ .{ 0, 0, 0 }, .{ 0, 0, 0.74 } };
+    var pos1 = [_]Vec3{ .{ 0.1, -0.2, 0.3 }, .{ 0.5, 0.6, 1.25 } };
+    var nums = [_]u8{ 1, 8 };
+    const cell: [3]Vec3 = .{ .{ 10, 0, 0 }, .{ 0, 11.5, 0 }, .{ 0, 0, 12.25 } };
+
+    const frames = [_]Frame{
+        .{ .positions = &pos0, .numbers = &nums, .cell = cell, .energy = -14.25 },
+        .{ .positions = &pos1, .numbers = &nums, .cell = cell, .energy = -13.75 },
+    };
+
+    const file = try writeTrajToTmp(&tmp, "periodic.traj", &frames);
+    var t = try Traj.open(io, gpa, file);
+    defer t.deinit(io, gpa);
+
+    try std.testing.expectEqual(@as(usize, 2), t.frameCount());
+    try std.testing.expectApproxEqAbs(@as(f64, -14.25), (try t.loadEnergy(io, gpa, 0)).?, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, -13.75), (try t.loadEnergy(io, gpa, 1)).?, 1e-12);
+
+    var f1 = try t.loadFrame(io, gpa, 1);
+    defer f1.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &nums, f1.numbers);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), f1.positions[1][0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), f1.positions[1][2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 11.5), f1.cell.?[1][1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, -13.75), f1.energy.?, 1e-12);
+
+    // Verify ULM v3 header magic, tag, version, and 8-byte aligned offsets.
+    var hdr: [48]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 48), try t.file.readPositionalAll(io, &hdr, 0));
+    try std.testing.expectEqualStrings("- of Ulm", hdr[0..8]);
+    try std.testing.expectEqualStrings("ASE-Trajectory  ", hdr[8..24]);
+    try std.testing.expectEqual(@as(i64, 3), std.mem.readInt(i64, hdr[24..32], .little));
+    try std.testing.expectEqual(@as(i64, 2), std.mem.readInt(i64, hdr[32..40], .little));
+    try std.testing.expectEqual(@as(i64, 0), @mod(std.mem.readInt(i64, hdr[40..48], .little), 8));
+}
+
+test "write trajectory with changing atom counts, elements, cell, and non-finite energy" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var p0 = [_]Vec3{ .{ 0, 0, 0 }, .{ 1, 0, 0 } };
+    var n0 = [_]u8{ 6, 8 };
+    var p1 = [_]Vec3{.{ 2, 3, 4 }};
+    var n1 = [_]u8{7};
+    var p2 = [_]Vec3{};
+    var n2 = [_]u8{};
+    const cell: [3]Vec3 = .{ .{ 8, 0, 0 }, .{ 0, 8, 0 }, .{ 0, 0, 8 } };
+
+    const frames = [_]Frame{
+        .{ .positions = &p0, .numbers = &n0, .cell = null, .energy = std.math.nan(f64) },
+        .{ .positions = &p1, .numbers = &n1, .cell = cell, .energy = -5.5 },
+        .{ .positions = &p2, .numbers = &n2, .cell = null, .energy = std.math.inf(f64) },
+    };
+
+    const file = try writeTrajToTmp(&tmp, "varying.traj", &frames);
+    var t = try Traj.open(io, gpa, file);
+    defer t.deinit(io, gpa);
+
+    try std.testing.expectEqual(@as(usize, 3), t.frameCount());
+
+    var f0 = try t.loadFrame(io, gpa, 0);
+    defer f0.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &n0, f0.numbers);
+    try std.testing.expectEqual(@as(?[3]Vec3, null), f0.cell);
+    try std.testing.expectEqual(@as(?f64, null), f0.energy);
+
+    var f1 = try t.loadFrame(io, gpa, 1);
+    defer f1.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &n1, f1.numbers);
+    try std.testing.expectApproxEqAbs(@as(f32, 3), f1.positions[0][1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 8), f1.cell.?[0][0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, -5.5), f1.energy.?, 1e-12);
+
+    var f2 = try t.loadFrame(io, gpa, 2);
+    defer f2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), f2.len());
+    try std.testing.expectEqual(@as(?[3]Vec3, null), f2.cell);
+    try std.testing.expectEqual(@as(?f64, null), f2.energy);
+}
+
+test "per-axis pbc (2D slab and boxed molecule) round-trips" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var p = [_]Vec3{.{ 0, 0, 0 }};
+    var n = [_]u8{79};
+    const cell: [3]Vec3 = .{ .{ 10, 0, 0 }, .{ 0, 10, 0 }, .{ 0, 0, 20 } };
+    const frames = [_]Frame{
+        .{ .positions = &p, .numbers = &n, .cell = cell, .pbc = .{ true, true, false } },
+        .{ .positions = &p, .numbers = &n, .cell = cell, .pbc = .{ false, false, false } },
+    };
+
+    const file = try writeTrajToTmp(&tmp, "slab.traj", &frames);
+    var t = try Traj.open(io, gpa, file);
+    defer t.deinit(io, gpa);
+
+    var f0 = try t.loadFrame(io, gpa, 0);
+    defer f0.deinit(gpa);
+    try std.testing.expectEqual([3]bool{ true, true, false }, f0.pbc.?);
+
+    var f1 = try t.loadFrame(io, gpa, 1);
+    defer f1.deinit(gpa);
+    try std.testing.expectEqual([3]bool{ false, false, false }, f1.pbc.?);
+}
+
+test "Writer.writeFrame OOM leaves writer and output unchanged" {
+    var out_buf: [4096]u8 = undefined;
+    var fixed: Io.Writer = .fixed(&out_buf);
+    var pos = [_]Vec3{ .{ 0, 0, 0 }, .{ 1, 2, 3 } };
+    var nums = [_]u8{ 6, 8 };
+    const frame: Frame = .{ .positions = &pos, .numbers = &nums, .energy = -1.5 };
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        fixed.end = 0;
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var w = try Writer.init(failing.allocator(), &fixed);
+        defer w.deinit();
+        const pos_before = w.pos;
+        const end_before = fixed.end;
+        w.writeFrame(frame) catch |e| {
+            try std.testing.expectEqual(error.OutOfMemory, e);
+            try std.testing.expectEqual(pos_before, w.pos);
+            try std.testing.expectEqual(end_before, fixed.end);
+            try std.testing.expectEqual(@as(usize, 0), w.offsets.items.len);
+            continue;
+        };
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
 }
