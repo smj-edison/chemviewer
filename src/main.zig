@@ -344,6 +344,7 @@ pub fn main(init: std.process.Init) !void {
     // ---- App
     var app = try App.init(io, gpa, window, gpu);
     defer app.deinit();
+    app.remembers_window = args.replay == null;
     if (pref_dir) |dir| {
         app.loadSettings(std.mem.span(dir));
         // Nor replays: what a trajectory brings back would make them differ.

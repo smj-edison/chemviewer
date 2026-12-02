@@ -148,6 +148,8 @@ pub const Energy = struct {
     /// The file that says it, or that is unclear.
     file: Name = .{},
     unclear: bool = false,
+    /// It and another file say different units.
+    disagree: bool = false,
 
     /// PLUMED's own unless a file says otherwise.
     pub fn name(e: *const Energy) []const u8 {
@@ -156,7 +158,7 @@ pub const Energy = struct {
 
     /// Where it is from.
     pub fn why(e: *const Energy, buf: []u8) []const u8 {
-        if (e.unclear) return std.fmt.bufPrint(buf, "{s} isn't clear: PLUMED's default taken", .{e.file.text()}) catch "";
+        if (e.unclear) return std.fmt.bufPrint(buf, "{s} {s}: PLUMED's default taken", .{ e.file.text(), if (e.disagree) "and another file beside it disagree" else "isn't clear" }) catch "";
         if (e.unit.len > 0) return std.fmt.bufPrint(buf, "from {s}", .{e.file.text()}) catch "";
         return "PLUMED's default";
     }
@@ -295,7 +297,7 @@ pub fn find(io: Io, gpa: Allocator, path: []const u8) error{ OutOfMemory, Cancel
             .nothing => {},
             .unclear => energy = .{ .file = name, .unclear = true },
             .unit => |u| if (energy.unit.len > 0) {
-                if (!std.mem.eql(u8, energy.unit.text(), u.text())) energy = .{ .file = energy.file, .unclear = true };
+                if (!std.mem.eql(u8, energy.unit.text(), u.text())) energy = .{ .file = energy.file, .unclear = true, .disagree = true };
             } else {
                 energy = .{ .unit = u, .file = name };
             },
@@ -438,4 +440,9 @@ test "the energy unit of biases, from PLUMED's log or input, or its default" {
     e = got.energy;
     try testing.expectEqualStrings("kcal/mol", e.name());
     try testing.expectEqualStrings("from plumed.log", e.why(&buf));
+    // Another file says otherwise: neither is taken, and it says why.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "x", .data = "UNITS ENERGY=eV\n" });
+    e = (try find(testing.io, testing.allocator, try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{&tmp.sub_path}))).energy;
+    try testing.expectEqualStrings("kJ/mol", e.name());
+    try testing.expect(std.mem.endsWith(u8, e.why(&buf), "and another file beside it disagree: PLUMED's default taken"));
 }

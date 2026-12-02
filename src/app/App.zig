@@ -103,6 +103,9 @@ settings: cv.settings.Settings = .{},
 settings_changed: bool = false,
 /// The last attempt to save them failed.
 settings_unsaved: bool = false,
+/// Whether the window's size is the user's to remember: not during a replay, which
+/// resizes it as the recording did.
+remembers_window: bool = true,
 /// The looks when `rememberLooks` was last there.
 looks_seen: ?cv.settings.Settings = null,
 /// Where they are kept (null = nowhere).
@@ -2538,6 +2541,7 @@ fn resetLooks(app: *App, comptime names: []const []const u8) void {
 /// kept only while it isn't maximized, so that un-maximizing then gives it back. Saved
 /// with the next change or at the end, not with each step of a resize.
 fn rememberWindow(app: *App) void {
+    if (!app.remembers_window) return;
     const flags = c.SDL_GetWindowFlags(app.window);
     const maximized = (flags & c.SDL_WINDOW_MAXIMIZED) != 0;
     var s = app.settings;
