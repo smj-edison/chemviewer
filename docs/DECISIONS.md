@@ -494,10 +494,15 @@ replace it, and it is remembered.
 - **Fit** fits the selection if there is one, else everything, with at least 3 Å around
   it; no new key. The menu says "Fit to selection" while something is selected.
 - **The rotation lock** holds still the atoms selected when it is switched on; with none,
-  a robust fit of all atoms (reweighted, so that the part that stays rigid decides).
-  Fitting every atom equally swung the view by up to 5° a frame where the molecule changes
-  shape (mlip/snapshot, frames 7690–9090: RMSD to the anchor up to 4.9 Å, the eigenvalue
-  gap of Horn's matrix down to 0.08), though atoms moved 0.08 Å.
+  all atoms alike, as before. Fitting every atom equally swung the view by up to 5° a frame
+  where the molecule changes shape (mlip/snapshot, frames 7690–9090: RMSD to the anchor up
+  to 4.9 Å, the eigenvalue gap of Horn's matrix down to 0.08), though atoms moved 0.08 Å.
+  A robust fit was agreed for when nothing is selected, and dropped once measured there:
+  with no part staying rigid, it chose a different "rigid part" from frame to frame, and
+  turned the view by up to 125° between samples two frames apart (93° starting each from
+  the last one's weights), where the even fit turned at most 7.7°. Pulling the fit toward
+  the last rotation when it is ambiguous turned it at most 4.0° (6.1° with a weaker pull),
+  at the cost of a view that depends on the path to a frame: left to the user.
 - **Ctrl+Shift+N** and File > New window start another chemviewer, empty.
 - **The window** remembers its size and whether it was maximized, in the settings; the
   first run is maximized. KWin's xdg-session-management would restore it, but SDL doesn't

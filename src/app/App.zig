@@ -948,7 +948,7 @@ fn followRotationLock(app: *App) void {
     const numbering = app.numberingOf(d.display.real.index, f);
     if (app.diff) |*df| if (app.rotation_lock == null) {
         // On from where the reference is now.
-        app.rotation_lock = cv.lock.RotationLock.init(app.gpa, df.reference.frame.?.positions, df.numbering()) catch return;
+        app.rotation_lock = cv.lock.RotationLock.init(app.gpa, df.reference.frame.?.positions, df.numbering(), app.selected()) catch return;
         app.rotation_lock.?.current = df.placement.inverse();
     };
     if (app.rotation_lock) |*l| {
@@ -967,7 +967,7 @@ fn followRotationLock(app: *App) void {
         }
         app.dropRotationLock();
     }
-    app.rotation_lock = cv.lock.RotationLock.init(app.gpa, pos, numbering) catch return;
+    app.rotation_lock = cv.lock.RotationLock.init(app.gpa, pos, numbering, app.selected()) catch return;
     app.lock_followed = now;
 }
 

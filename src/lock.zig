@@ -17,21 +17,34 @@ pub const RotationLock = struct {
     origins: ?[]u32,
     /// Superposition of what was followed last onto the anchor.
     current: align_.Transform = .identity,
+    /// 1 for the atoms held still, 0 for the rest (D35); unused if none are.
+    weights: []f32,
+    held: bool,
 
-    /// Start with these positions as the anchor.
-    pub fn init(gpa: Allocator, positions: []const Vec3, numbering: Numbering) !RotationLock {
+    /// Start with these positions as the anchor. `held` (indices) are the atoms to keep
+    /// still; none, and all of them count alike.
+    pub fn init(gpa: Allocator, positions: []const Vec3, numbering: Numbering, held: []const u32) !RotationLock {
         const anchor = try gpa.dupe(Vec3, positions);
         errdefer gpa.free(anchor);
         const numbers = try gpa.dupe(u8, numbering.numbers);
         errdefer gpa.free(numbers);
         const origins = if (numbering.origins) |o| try gpa.dupe(u32, o) else null;
-        return .{ .anchor = anchor, .numbers = numbers, .origins = origins };
+        errdefer if (origins) |o| gpa.free(o);
+        const weights = try gpa.alloc(f32, positions.len);
+        var any = false;
+        @memset(weights, 0);
+        for (held) |i| if (i < weights.len) {
+            weights[i] = 1;
+            any = true;
+        };
+        return .{ .anchor = anchor, .numbers = numbers, .origins = origins, .weights = weights, .held = any };
     }
 
     pub fn deinit(l: *RotationLock, gpa: Allocator) void {
         gpa.free(l.anchor);
         gpa.free(l.numbers);
         if (l.origins) |o| gpa.free(o);
+        gpa.free(l.weights);
         l.* = undefined;
     }
 
@@ -41,7 +54,7 @@ pub const RotationLock = struct {
     pub fn follow(l: *RotationLock, positions: []const Vec3, numbering: Numbering) ?Motion {
         const anchored: Numbering = .{ .numbers = l.numbers, .origins = l.origins };
         if (!anchored.eql(numbering)) return null;
-        const next = align_.superpose(l.anchor, positions, null).transform;
+        const next = align_.superpose(l.anchor, positions, if (l.held) l.weights else null).transform;
         const motion = between(l.current, next);
         l.current = next;
         return motion;
@@ -82,7 +95,7 @@ fn turned(angle: f32) [4]Vec3 {
 }
 
 test "a motion maps each atom to where it was before" {
-    var l: RotationLock = try .init(test_gpa, &turned(0), test_numbering);
+    var l: RotationLock = try .init(test_gpa, &turned(0), test_numbering, &.{});
     defer l.deinit(test_gpa);
     var before = turned(0);
     for ([_]f32{ 0.4, 2.5, -1, 0 }) |angle| {
@@ -94,7 +107,7 @@ test "a motion maps each atom to where it was before" {
 }
 
 test "other atoms aren't followed" {
-    var l: RotationLock = try .init(test_gpa, &turned(0), test_numbering);
+    var l: RotationLock = try .init(test_gpa, &turned(0), test_numbering, &.{});
     defer l.deinit(test_gpa);
     const now = turned(1);
     try testing.expect(l.follow(&now, .{ .numbers = &.{ 1, 6, 7, 7 } }) == null);
@@ -106,10 +119,21 @@ test "other atoms aren't followed" {
     for (before, now) |b, p| try testing.expect(math.length(m.rot.mulVec(p - m.from) + m.to - b) < 1e-4);
 }
 
+test "the atoms held still are, whatever the others do" {
+    var l: RotationLock = try .init(test_gpa, &turned(0), test_numbering, &.{ 0, 1, 2 });
+    defer l.deinit(test_gpa);
+    const before = turned(0);
+    var now = turned(0.8);
+    // The last atom swings away.
+    now[3] += Vec3{ 4, -3, 2 };
+    const m = l.follow(&now, test_numbering).?;
+    for (before[0..3], now[0..3]) |b, p| try testing.expect(math.length(m.rot.mulVec(p - m.from) + m.to - b) < 1e-4);
+}
+
 test "starting is all or nothing" {
     const run = struct {
         fn run(a: Allocator) !void {
-            var l: RotationLock = try .init(a, &turned(0), .{ .numbers = &.{ 1, 6, 7, 8 }, .origins = &.{ 0, 1, 2, 9 } });
+            var l: RotationLock = try .init(a, &turned(0), .{ .numbers = &.{ 1, 6, 7, 8 }, .origins = &.{ 0, 1, 2, 9 } }, &.{1});
             l.deinit(a);
         }
     }.run;

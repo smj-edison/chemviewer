@@ -111,7 +111,16 @@ pub fn draw(app: *App, h: f32) void {
         } else app.unlocked_at = null;
     }
     if (c.igCheckbox("Lock rotation", &lock)) app.setLockRotation(lock);
-    ui.tooltip("Turn the view with each frame so the structure keeps its orientation: every frame is superposed onto the frame shown when this was switched on, or onto the reference of a diff. Your own rotations still apply. Editing the structure switches it off.");
+    if (c.igIsItemHovered(0) and c.igBeginTooltip()) {
+        defer c.igEndTooltip();
+        c.igPushTextWrapPos(c.igGetFontSize() * 30);
+        defer c.igPopTextWrapPos();
+        ui.textWrapped("Turn the view with each frame so the structure keeps its orientation: every frame is superposed onto the frame shown when this was switched on, or onto the reference of a diff. Your own rotations still apply. Editing the structure switches it off.", .{});
+        const held = if (app.rotation_lock) |l| (if (l.held) std.mem.count(f32, l.weights, &.{1}) else 0) else app.selected().len;
+        if (held > 0) {
+            ui.textWrapped("Holds still: the {d} atom{s} selected when it was switched on.", .{ held, if (held == 1) "" else "s" });
+        } else ui.textWrapped("Holds still: all atoms alike. Where the structure changes shape a lot, that can swing the view; select a part that stays rigid before switching it on to hold that still instead.", .{});
+    }
     c.igEndDisabled();
     c.igSameLine(0, -1);
     if (c.igButton("+ Data", ui.v2(0, 0))) app.data.show_panel = !app.data.show_panel;
