@@ -214,14 +214,19 @@ pub fn reach(app: *App) [2]f64 {
 pub fn attach(app: *App, path: []const u8) void {
     const name = std.fs.path.basename(path);
     if (app.doc == null) return app.refuse("Open a trajectory first, then its data", .{});
-    _ = add(app, path, null) catch |e| return switch (e) {
+    _ = add(app, path, null) catch |e| return tellNotAttached(app, name, e);
+    app.data.show_panel = true;
+    app.inform("Attached {s}", .{name});
+}
+
+/// Why `add` didn't attach the file called `name`.
+pub fn tellNotAttached(app: *App, name: []const u8, e: anyerror) void {
+    switch (e) {
         error.Attached => app.refuse("{s} is attached already", .{name}),
         error.NotATable => app.refuse("{s} has no named variables", .{name}),
         error.NotAFile => app.refuse("{s} isn't a file", .{name}),
         else => app.fail("Could not attach {s}: {t}", .{ name, e }),
-    };
-    app.data.show_panel = true;
-    app.inform("Attached {s}", .{name});
+    }
 }
 
 /// Attaches a file at `place` among the sources (null = last), by its absolute path.
@@ -630,12 +635,12 @@ fn unitChoice(a: *Attached) void {
         for (std.enums.values(cv.units.TimeUnit)) |u| {
             if (c.igSelectable_Bool(@tagName(u).ptr, a.unit.unit == u, 0, ui.v2(0, 0))) a.unit = .{ .unit = u, .origin = .user };
         }
-        if (c.igSelectable_Bool("unknown", a.unit.unit == null, 0, ui.v2(0, 0))) a.unit = .{ .problem = "you said so" };
+        if (c.igSelectable_Bool("unknown", a.unit.unit == null, 0, ui.v2(0, 0))) a.unit = .{ .origin = .user };
         c.igEndCombo();
     }
     ui.tooltip("Of its times. With both units known, a file can be lined up by the clock of another.");
     c.igSameLine(0, -1);
-    if (a.unit.unit != null) {
+    if (a.unit.unit != null or a.unit.origin == .user) {
         ui.textDisabled("{s}", .{a.unit.why(&buf)});
     } else ui.textWrapped("Choose it: {s}", .{a.unit.why(&buf)});
 }
@@ -697,6 +702,6 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
     if (c.igCheckbox(label.ptr, &on)) s.toggleLane(app.gpa, a, k) catch |e| app.fail("Could not show {s}: {t}", .{ name, e });
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());
-        _ = c.igCheckbox("points##switch", &s.lanes.items[i].points);
+        _ = c.igCheckbox("dots##switch", &s.lanes.items[i].points);
     }
 }

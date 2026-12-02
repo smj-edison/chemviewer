@@ -469,3 +469,22 @@ Reload (F5) reads the trajectory and its data again, through the question about
 unsaved edits, and keeps the frame. Unlike opening again, what was confirmed stays
 confirmed: confirming means nothing found later changes it, and a file that grew is
 expected to have changed.
+
+### D34 — The whole test run, at full speed
+*Decided and implemented 2026-12-01.* `--profile FRAMES` with `--lane`s measures the
+timeline instead of the GPU: whole frames while files and energies are read, then while it
+pans, zooms and plays, each for FRAMES frames; then peak memory and how each file was lined
+up. `--lane VARIABLE` (repeatable), which came in with the lanes, gives a variable a lane
+from the command line, for screenshots and profiles.
+
+Measured in a release build at 1600x1000 (Intel Iris Xe). The test run (metad.traj, 492,963
+frames, with md.log, COLVAR and HILLS, 8 lanes): md.log by matching energies, COLVAR and
+HILLS by its clock, with no hand edits; 220 fps panning, 474 zooming, 226 playing; the
+slowest frame while reading 9 ms; 55 MB at most. 8 lanes of a million samples, with as many
+frames: 110, 206 and 155 fps; the slowest frame while reading 34 ms; 131 MB at most. Matching
+energies, which runs on the UI thread a slice per frame, takes 200,000 values per frame (about
+2 ms), not a million: with a million, panning fell to 74 fps.
+
++ and - zoom the timeline at the playhead (the spec's "zoom ... by keys"). Choosing
+"unknown" as a time unit is the user's choice like any other: a unit found later doesn't
+replace it, and it is remembered.

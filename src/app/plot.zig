@@ -257,6 +257,16 @@ pub fn showAll(app: *App, n: usize) void {
     resetScales(app);
 }
 
+/// Zoom in (`factor` > 1) or out by a key, at the playhead if it is in view.
+pub fn zoomKey(app: *App, factor: f64) void {
+    const d = &(app.doc orelse return);
+    const s = &app.timeline;
+    const n = d.frameCount();
+    const head = s.place(playhead(app, d));
+    const at = if (head != null and s.window.containsAt(head.?)) head.? else s.window.middle();
+    s.window = s.window.zoomed(at, factor, n);
+}
+
 fn resetScales(app: *App) void {
     app.timeline.fitted = null;
     for (app.data.lanes.items) |*l| l.fitted = null;

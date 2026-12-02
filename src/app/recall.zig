@@ -25,7 +25,8 @@ pub fn save(app: *App) void {
 /// Write what couldn't be written before, at the end.
 pub fn flush(app: *App) void {
     const k = &(app.keeper orelse return);
-    k.flush() catch {};
+    // Nothing is shown any more: the log says it.
+    k.flush() catch |e| std.log.err("could not remember the data of trajectories in {s}: {t}", .{ k.path, e });
 }
 
 /// What there is to remember of the open trajectory, in `arena`. Null if it isn't a
@@ -107,7 +108,7 @@ fn sourceOf(a: *Attached, arena: std.mem.Allocator) !recall.Source {
         .stamp = .{ .size = a.size, .mtime = a.mtime },
         .alignment = a.alignment,
         .preferred = a.preferred,
-        .unit = if (a.unit.origin == .user) a.unit.unit else null,
+        .unit = if (a.unit.origin != .user) null else if (a.unit.unit) |u| .{ .known = u } else .unknown,
     };
 }
 
@@ -256,7 +257,7 @@ fn apply(a: *Attached, src: recall.Source, how: How) bool {
         if (changed) x.confirmed = false;
         a.alignment = x;
     }
-    if (src.unit) |u| a.unit = .{ .unit = u, .origin = .user };
+    if (src.unit) |u| a.unit = .{ .unit = if (u == .known) u.known else null, .origin = .user };
     return changed;
 }
 
@@ -333,18 +334,19 @@ pub fn locate(app: *App, i: usize, path: []const u8) void {
     const m = &s.missing.items[i];
     const name = std.fs.path.basename(path);
     // Among the attached ones, where it was among all of them.
-    const a = data_mod.add(app, path, m.place -| i) catch |e| return switch (e) {
-        error.Attached => app.refuse("{s} is attached already", .{name}),
-        error.NotATable => app.refuse("{s} has no named variables", .{name}),
-        error.NotAFile => app.refuse("{s} isn't a file", .{name}),
-        else => app.fail("Could not attach {s}: {t}", .{ name, e }),
+    const a = data_mod.add(app, path, m.place -| i) catch |e| return data_mod.tellNotAttached(app, name, e);
+    // Room for its lanes first: all of it comes back, or none.
+    s.lanes.ensureUnusedCapacity(app.gpa, m.lanes.len) catch |e| {
+        for (s.sources.items, 0..) |x, k| if (x == a) s.detach(k);
+        return app.fail("Could not attach {s}: {t}", .{ name, e });
     };
     // Another file may be in its place: it is checked as one that changed.
     const changed = apply(a, m.source, .reopen);
     var gone: Gone = .{};
     for (m.lanes, m.lane_places) |l, place| addLane(app, a, l, place) catch |err| switch (err) {
         error.NoColumn => gone.add("{s}", .{l.column}),
-        else => app.fail("Could not bring back {s}: {t}", .{ l.column, err }),
+        // There is room for it.
+        error.OutOfMemory => unreachable,
     };
     if (m.axis) |axis| if (s.axis == null) {
         s.axis = axisOf(a, axis);

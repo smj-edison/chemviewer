@@ -162,6 +162,7 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | Ctrl + wheel on the timeline | zoom at the mouse |
 | Shift + wheel / middle drag on the timeline | pan |
 | Z | show every frame on the timeline |
+| + / - | zoom the timeline in / out at the playhead |
 | Drag the top edge of a plot, or of the timeline | make it higher or lower; double-click to reset |
 | Triangle left of a plot | collapse / open it |
 | Space | play / pause |

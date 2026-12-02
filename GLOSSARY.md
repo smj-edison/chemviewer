@@ -40,7 +40,7 @@ The part of the timeline's axis that is visible.
 _Avoid_: Range, zoom (for the part)
 
 **Source**:
-An attached data file, as read. Never changed.
+An attached data file, as read, with where its samples are among the frames. The file is never changed.
 
 **Variable**:
 One column of a source: a value per sample. _Avoid_ in the UI: column, series, quantity
@@ -59,6 +59,12 @@ One plot of the timeline below the energy, with a variable. It and the energy's 
 
 **Coordinate**:
 What the timeline's axis measures: the frame, a variable that only goes one way, or a reaction path's coordinate.
+
+**Stale**:
+Of a value that describes a frame that has since been edited: a sample at that frame, or the file's energy of it. Kept and marked, never saved or copied.
+
+**Remembered**:
+What is kept of a trajectory between runs, by its absolute path, size and modification time: its sources, their alignments, the lanes, the coordinate and the view window (`data/recall.zig`). A **missing** source is a remembered one that isn't where it was; it keeps its place until it is located or forgotten.
 
 **Reaction path**:
 Frames that are points of an IRC, in the order of the path. Point 0 is where it starts, and need not be its highest point.

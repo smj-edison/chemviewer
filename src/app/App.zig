@@ -1068,6 +1068,8 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 c.SDLK_F => app.requestFit(),
                 c.SDLK_F12 => app.show_frame_times = !app.show_frame_times,
                 c.SDLK_F5 => if (!held and d.remembered_as != null) app.leave(.reload),
+                c.SDLK_EQUALS, c.SDLK_PLUS, c.SDLK_KP_PLUS => plot_mod.zoomKey(app, 1.5),
+                c.SDLK_MINUS, c.SDLK_KP_MINUS => plot_mod.zoomKey(app, 1.0 / 1.5),
                 c.SDLK_Z => if ((ev.key.mod & c.SDL_KMOD_CTRL) == 0) {
                     plot_mod.showAll(app, n);
                 },
@@ -2336,6 +2338,7 @@ const help = .{
         .{ "Ctrl + wheel on the timeline", "zoom at the mouse" },
         .{ "Shift + wheel, or middle drag, on the timeline", "pan" },
         .{ "Z", "show every frame on the timeline" },
+        .{ "+ / -", "zoom the timeline in / out at the playhead" },
     } },
     .{ "Files", .{
         .{ "Ctrl+C", "copy selection (or whole frame) as XYZ" },
@@ -4080,6 +4083,23 @@ test "plots from the top: the energy, if shown, then the lanes" {
     try expect(s.show_energy and !s.energy_slot.collapsed);
 }
 
+test "+ and - zoom the timeline at the playhead, if it is in view" {
+    var t: TestApp = try .init(101);
+    defer t.deinit();
+    const s = &t.app.timeline;
+    s.window = .all(101);
+    try t.show(80);
+    plot_mod.zoomKey(&t.app, 2);
+    try expectEqual(50, s.window.span());
+    try expect(s.window.containsAt(80));
+    plot_mod.zoomKey(&t.app, 0.5);
+    try expectEqual(100, s.window.span());
+    // Out of view, at the middle.
+    s.window = .between(0, 20, 101);
+    plot_mod.zoomKey(&t.app, 2);
+    try expectEqual([2]f64{ 5, 15 }, [2]f64{ s.window.lo, s.window.hi });
+}
+
 /// Files for remembering tests, in a folder of their own.
 const RecallFiles = struct {
     tmp: std.testing.TmpDir,
@@ -4167,6 +4187,8 @@ test "a trajectory brings back its data, lanes, axis and window; a changed file 
         a.confirm(11);
     }
     t.app.timeline.initial = .{ 2, 8 };
+    // The user said its unit isn't known, which is a choice too.
+    sourceNamed(&t.app, "hills").?.unit = .{ .origin = .user };
     t.app.closeDocument();
 
     // Since: one changed, one gone.
@@ -4184,6 +4206,7 @@ test "a trajectory brings back its data, lanes, axis and window; a changed file 
     const hills = sourceNamed(&t.app, "hills").?;
     try expect(colvar.aligned(11).confirmed and !colvar.changed);
     try expect(!hills.aligned(11).confirmed and hills.changed);
+    try expect(hills.unit.origin == .user and hills.unit.unit == null);
     try expectEqual(2, s.lanes.items.len);
     try expectEqual(7, s.lanes.items[0].slot.height);
     try expect(s.lanes.items[1].points);

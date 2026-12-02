@@ -38,8 +38,25 @@ pub const Source = struct {
     alignment: ?Alignment = null,
     /// The rule preferred, not confirmed.
     preferred: ?Rule = null,
-    /// A time unit the user chose.
-    unit: ?TimeUnit = null,
+    /// A time unit the user chose, which may be that it is unknown.
+    unit: ?UserUnit = null,
+};
+
+pub const UserUnit = union(enum) {
+    known: TimeUnit,
+    unknown,
+
+    fn parse(word: []const u8) ?UserUnit {
+        if (std.mem.eql(u8, word, "unknown")) return .unknown;
+        return .{ .known = TimeUnit.parse(word) orelse return null };
+    }
+
+    fn name(u: UserUnit) []const u8 {
+        return switch (u) {
+            .known => |t| @tagName(t),
+            .unknown => "unknown",
+        };
+    }
 };
 
 pub const Plot = struct {
@@ -192,7 +209,7 @@ const EntryReader = struct {
         } else if (std.mem.eql(u8, key, "prefer")) {
             (try r.lastSource()).preferred = try f.enumOf(Rule);
         } else if (std.mem.eql(u8, key, "unit")) {
-            (try r.lastSource()).unit = try f.enumOf(TimeUnit);
+            (try r.lastSource()).unit = UserUnit.parse(f.next() orelse return error.Unreadable) orelse return error.Unreadable;
         } else if (std.mem.eql(u8, key, "lane")) {
             const source = try f.int(usize);
             const points = try f.flag();
@@ -309,7 +326,7 @@ fn writeEntry(e: Entry, w: *Io.Writer) Io.Writer.Error!void {
             try w.writeByte('\n');
         }
         if (s.preferred) |rule| try w.print("prefer {t}\n", .{rule});
-        if (s.unit) |u| try w.print("unit {t}\n", .{u});
+        if (s.unit) |u| try w.print("unit {s}\n", .{u.name()});
     }
     for (e.lanes) |l| {
         try w.print("lane {d} {d} ", .{ l.source, @intFromBool(l.points) });
@@ -427,8 +444,8 @@ const testing = std.testing;
 fn example() Entry {
     const S = struct {
         const sources = [_]Source{
-            .{ .path = "/runs/a b/COLVAR", .stamp = .{ .size = 120, .mtime = 1_700_000_000_123_456_789 }, .alignment = .{ .rule = .energies, .offset = -2.5, .frames_per_row = 10, .confirmed = true, .matched = 8, .clock = .of("md.log") }, .unit = .fs },
-            .{ .path = "/runs/a b/HILLS", .stamp = .{ .size = 7, .mtime = -3 }, .preferred = .whole },
+            .{ .path = "/runs/a b/COLVAR", .stamp = .{ .size = 120, .mtime = 1_700_000_000_123_456_789 }, .alignment = .{ .rule = .energies, .offset = -2.5, .frames_per_row = 10, .confirmed = true, .matched = 8, .clock = .of("md.log") }, .unit = .{ .known = .fs } },
+            .{ .path = "/runs/a b/HILLS", .stamp = .{ .size = 7, .mtime = -3 }, .preferred = .whole, .unit = .unknown },
         };
         const lanes = [_]Lane{
             .{ .source = 0, .column = "d1", .plot = .{ .height = 6.5 } },
