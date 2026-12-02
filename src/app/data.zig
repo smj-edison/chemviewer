@@ -52,10 +52,10 @@ pub const Missing = struct {
 pub const State = struct {
     sources: std.ArrayList(*Attached) = .empty,
     missing: std.ArrayList(Missing) = .empty,
-    /// Data files beside the trajectory, offered in the bar. Owned paths.
-    beside: std.ArrayList([]u8) = .empty,
     /// Files beside it were offered, now or before.
     offered_beside: bool = false,
+    /// What is offered was found beside the trajectory, not in a folder the user chose.
+    found_beside: bool = false,
     /// The missing file a dialog is locating.
     dialog_locate: ?usize = null,
     /// From the top, under the energy.
@@ -87,7 +87,6 @@ pub const State = struct {
         s.lanes.clearRetainingCapacity();
         s.axis = null;
         s.clearOffered(gpa);
-        s.clearBeside(gpa);
         s.offered_beside = false;
         s.dialog_locate = null;
         s.show_energy = true;
@@ -100,17 +99,12 @@ pub const State = struct {
         s.missing.deinit(gpa);
         s.lanes.deinit(gpa);
         s.offered.deinit(gpa);
-        s.beside.deinit(gpa);
     }
 
     fn clearOffered(s: *State, gpa: std.mem.Allocator) void {
         for (s.offered.items) |p| gpa.free(p);
         s.offered.clearRetainingCapacity();
-    }
-
-    pub fn clearBeside(s: *State, gpa: std.mem.Allocator) void {
-        for (s.beside.items) |p| gpa.free(p);
-        s.beside.clearRetainingCapacity();
+        s.found_beside = false;
     }
 
     pub fn forget(s: *State, i: usize) void {
@@ -123,15 +117,13 @@ pub const State = struct {
 
     /// Don't offer this file any more.
     fn withdraw(s: *State, app: *App, path: []const u8) void {
-        for ([_]*std.ArrayList([]u8){ &s.offered, &s.beside }) |list| {
-            var i = list.items.len;
-            while (i > 0) {
-                i -= 1;
-                const offer = list.items[i];
-                // `path` may be the offer itself.
-                if (offer.ptr == path.ptr or !sameFile(app, offer, path)) continue;
-                app.gpa.free(list.orderedRemove(i));
-            }
+        var i = s.offered.items.len;
+        while (i > 0) {
+            i -= 1;
+            const offer = s.offered.items[i];
+            // `path` may be the offer itself.
+            if (offer.ptr == path.ptr or !sameFile(app, offer, path)) continue;
+            app.gpa.free(s.offered.orderedRemove(i));
         }
     }
 
@@ -312,8 +304,8 @@ fn offerFolder(app: *App, path: []const u8) bool {
     return true;
 }
 
-/// Find the data files in the trajectory's folder that aren't attached, to offer
-/// them in the bar.
+/// Offer the data files in the trajectory's folder that aren't attached, in the Data
+/// panel, which opens for them.
 pub fn lookBeside(app: *App, trajectory: []const u8) void {
     const s = &app.data;
     const folder = std.fs.path.dirname(trajectory) orelse ".";
@@ -326,43 +318,13 @@ pub fn lookBeside(app: *App, trajectory: []const u8) void {
         found.deinit(app.gpa);
         return;
     };
-    s.clearBeside(app.gpa);
-    s.beside.deinit(app.gpa);
-    s.beside = found;
-    if (found.items.len > 0) s.offered_beside = true;
-}
-
-/// The files beside the trajectory, in one line of the bar. False if there are none.
-pub fn besideLine(app: *App) bool {
-    const s = &app.data;
-    if (s.beside.items.len == 0) return false;
-    const fs = c.igGetFontSize();
-    c.igAlignTextToFramePadding();
-    var buf: [256]u8 = undefined;
-    var w: Io.Writer = .fixed(&buf);
-    w.print("Data beside it: ", .{}) catch {};
-    for (s.beside.items, 0..) |p, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", std.fs.path.basename(p) }) catch break;
-    ui.text("{s}", .{w.buffered()});
-    c.igSameLine(0, fs);
-    const all = c.igSmallButton(if (s.beside.items.len == 1) "Attach" else "Attach all");
-    c.igSameLine(0, -1);
-    const choose = c.igSmallButton("Choose...");
-    ui.tooltip("Show them in the Data panel, to attach some of them.");
-    c.igSameLine(0, -1);
-    const dismiss = c.igSmallButton("Not now");
-    ui.tooltip("They won't be offered again for this trajectory. The Data panel can look in its folder.");
-    if (all) {
-        while (s.beside.items.len > 0) {
-            const path = s.beside.orderedRemove(0);
-            defer app.gpa.free(path);
-            attach(app, path);
-        }
-    } else if (choose) {
-        s.clearOffered(app.gpa);
-        std.mem.swap(std.ArrayList([]u8), &s.offered, &s.beside);
-        s.show_panel = true;
-    } else if (dismiss) s.clearBeside(app.gpa);
-    return true;
+    if (found.items.len == 0) return found.deinit(app.gpa);
+    s.clearOffered(app.gpa);
+    s.offered.deinit(app.gpa);
+    s.offered = found;
+    s.offered_beside = true;
+    s.found_beside = true;
+    s.show_panel = true;
 }
 
 /// Not a whole disk, if someone drops that.
@@ -491,8 +453,13 @@ pub fn panel(app: *App, timeline_h: f32) void {
     const fs = c.igGetFontSize();
     const cond = app.layoutCond();
     const h = fs * 24;
-    c.igSetNextWindowPos(ui.v2(vp.*.Pos.x + vp.*.Size.x - fs * 28 - 8, vp.*.Pos.y + vp.*.Size.y - timeline_h - 8), cond, ui.v2(0, 1));
-    c.igSetNextWindowSize(ui.v2(fs * 28, @min(h, vp.*.Size.y - timeline_h - 4 * fs)), cond);
+    const room = vp.*.Size.y - timeline_h - 4 * fs;
+    const right = vp.*.Pos.x + vp.*.Size.x - fs * 28 - 8;
+    // In the top-right corner, unless the Diff panel is there: then above the timeline.
+    if (!app.show_diff) {
+        c.igSetNextWindowPos(ui.v2(right, vp.*.Pos.y + c.igGetFrameHeight() + 8), cond, ui.v2(0, 0));
+    } else c.igSetNextWindowPos(ui.v2(right, vp.*.Pos.y + vp.*.Size.y - timeline_h - 8), cond, ui.v2(0, 1));
+    c.igSetNextWindowSize(ui.v2(fs * 28, @min(h, room)), cond);
     defer c.igEnd();
     if (!c.igBegin("Data", &s.show_panel, 0)) return;
     app.cover();
@@ -545,7 +512,7 @@ fn missingRow(app: *App, i: usize) bool {
 fn offers(app: *App) void {
     const s = &app.data;
     c.igSeparator();
-    ui.text("Found:", .{});
+    ui.text("{s}", .{if (s.found_beside) "Found beside it:" else "Found:"});
     var chosen: ?usize = null;
     for (s.offered.items, 0..) |path, i| {
         c.igPushID_Int(@intCast(i));

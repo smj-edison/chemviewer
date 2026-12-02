@@ -4244,11 +4244,12 @@ test "a trajectory brings back its data, lanes, axis and window; a changed file 
 
     t.app.openFile(try f.path("run.xyz"));
     try expectEqual(11, t.app.doc.?.frameCount());
-    // Offered, not attached.
-    try expectEqual(3, t.app.data.beside.items.len);
+    // Offered in the Data panel, which opens for them; not attached.
+    try expectEqual(3, t.app.data.offered.items.len);
+    try expect(t.app.data.found_beside and t.app.data.show_panel);
     try expectEqual(0, t.app.data.sources.items.len);
     for ([_][]const u8{ "colvar", "hills", "gone" }) |name| data_mod.attach(&t.app, try f.path(name));
-    try expectEqual(0, t.app.data.beside.items.len);
+    try expectEqual(0, t.app.data.offered.items.len);
     try readAll(&t.app);
     const s = &t.app.data;
     for ([_][]const u8{ "d1", "height", "g" }) |name| try expect(try s.addLane(TestApp.gpa, name));
@@ -4275,7 +4276,7 @@ test "a trajectory brings back its data, lanes, axis and window; a changed file 
     try expectEqual(2, s.missing.items[0].place);
     try expectEqual(1, s.missing.items[0].lanes.len);
     // Not offered again.
-    try expectEqual(0, s.beside.items.len);
+    try expectEqual(0, s.offered.items.len);
     const colvar = sourceNamed(&t.app, "colvar").?;
     const hills = sourceNamed(&t.app, "hills").?;
     try expect(colvar.aligned(11).confirmed and !colvar.changed);
@@ -4331,7 +4332,7 @@ test "reload keeps what still exists, says what doesn't, and what was confirmed 
     // Without remembering, as in scripted runs.
     t.app.openFile(try f.path("run.xyz"));
     try expect(t.app.doc.?.remembered_as != null);
-    try expectEqual(0, t.app.data.beside.items.len);
+    try expectEqual(0, t.app.data.offered.items.len);
     data_mod.attach(&t.app, try f.path("colvar"));
     try readAll(&t.app);
     const s = &t.app.data;
