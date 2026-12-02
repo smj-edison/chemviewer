@@ -563,6 +563,10 @@ fn sourceTree(app: *App, a: *Attached) bool {
     if (t.rewinds > 0) ui.textWrapped("Time went back {d} time{s}: later samples were kept", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
     const frames = app.doc.?.frameCount();
     if (t.time != null) unitChoice(a);
+    if (a.hasEnergies()) {
+        var why: [128]u8 = undefined;
+        ui.textDisabled("Energies in {s}, {s}", .{ a.energy.name(), a.energy.why(&why) });
+    }
     position(a, frames);
     const al = a.aligned(frames);
     const before = al.rowsBefore(t.rows);
@@ -664,7 +668,7 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
     defer c.igPopID();
     const s = &app.data;
     var buf: [256]u8 = undefined;
-    const label = (if (a.table.columns[k].unit) |u| ui.printZ(&buf, "{s} ({s})", .{ name, u }) else ui.printZ(&buf, "{s}", .{name})) catch "?";
+    const label = (if (a.unitOf(k)) |u| ui.printZ(&buf, "{s} ({s})", .{ name, u }) else ui.printZ(&buf, "{s}", .{name})) catch "?";
     var on = s.laneOf(a, k) != null;
     if (c.igCheckbox(label.ptr, &on)) s.toggleLane(app.gpa, a, k) catch |e| app.fail("Could not show {s}: {t}", .{ name, e });
     if (s.laneOf(a, k)) |i| {

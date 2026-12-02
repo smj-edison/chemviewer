@@ -104,10 +104,11 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
         c.ImDrawList_PushClipRect(dl, ui.v2(axis.x0 - 4, top), ui.v2(axis.x0 + axis.width + 4, top + h), true);
         curve(dl, lane.points, a.state != .reading, values, pyramid, al, scale, axis, n, top, h, 4, color(app, i), Edited{ .app = app });
         c.ImDrawList_PopClipRect(dl);
+        const unit = a.unitOf(lane.column);
         const label = ui.printZ(&buf, "{s}: {s}{s}{s}{s}{s}  {s}{s}{s}", .{
             name,                                  column,
-            if (col.unit != null) " (" else "",    cut(col.unit orelse "", 20),
-            if (col.unit != null) ")" else "",     if (lane.fitted != null) "  fitted" else "",
+            if (unit != null) " (" else "",        cut(unit orelse "", 20),
+            if (unit != null) ")" else "",         if (lane.fitted != null) "  fitted" else "",
             if (al.confirmed) "" else "position ", if (al.confirmed) "" else al.standing(),
             if (al.confirmed) "" else ": ",
         }) catch "";

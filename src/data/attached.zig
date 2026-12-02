@@ -33,8 +33,8 @@ pub const Attached = struct {
     state: State = .reading,
     /// Bytes behind us. Guarded by `mutex`.
     read: u64 = 0,
-    /// The time unit, once the worker has looked for it. Guarded by `mutex`.
-    found: ?units.Found = null,
+    /// The units, once the worker has looked for them. Guarded by `mutex`.
+    found: ?units.Units = null,
     /// Whether the user has been told that it failed. Used only by the UI.
     told: bool = false,
 
@@ -53,6 +53,8 @@ pub const Attached = struct {
     search: ?Search = null,
     /// Of the time column.
     unit: units.Found = .{},
+    /// Of PLUMED's energies: biases, and the heights of HILLS (D35).
+    energy: units.Energy = .{},
     /// It isn't the file that was remembered: it was changed since.
     changed: bool = false,
 
@@ -176,7 +178,23 @@ pub const Attached = struct {
     /// What a column is in, if that is known.
     pub fn unitOf(a: *const Attached, column: usize) ?[]const u8 {
         if (a.table.time == column) return if (a.unit.unit) |u| @tagName(u) else null;
+        if (a.isEnergy(column)) return a.energy.name();
         return a.table.columns[column].unit;
+    }
+
+    /// Whether a column of PLUMED's is an energy: a bias (`metad.bias`, `uwall.bias`,
+    /// `metad.rbias`), `metad.rct`, or the height of HILLS.
+    pub fn isEnergy(a: *const Attached, column: usize) bool {
+        if (a.table.kind != .plumed) return false;
+        const name = a.table.columns[column].name;
+        for ([_][]const u8{ ".bias", ".rbias", ".rct" }) |end| if (std.mem.endsWith(u8, name, end)) return true;
+        return a.table.isHills() and std.mem.eql(u8, name, "height");
+    }
+
+    /// Whether it has any energies, whose unit is then worth saying.
+    pub fn hasEnergies(a: *const Attached) bool {
+        for (0..a.table.columns.len) |k| if (a.isEnergy(k)) return true;
+        return false;
     }
 
     /// Call locked. It is what it is from now on, whatever is found.
@@ -325,8 +343,7 @@ pub const Attached = struct {
 
     /// What PLUMED's other files say. It can take a while.
     fn findUnit(a: *Attached) !void {
-        if (a.table.kind != .plumed or a.table.time == null) return;
-        if (a.table.columns[a.table.time.?].unit != null) return;
+        if (a.table.kind != .plumed) return;
         const found = try units.find(a.io, a.gpa, std.fs.path.dirname(a.path) orelse ".");
         a.lock();
         defer a.unlock();
@@ -337,8 +354,11 @@ pub const Attached = struct {
     fn adoptUnit(a: *Attached) void {
         const found = a.found orelse return;
         a.found = null;
+        a.energy = found.energy;
+        // A time unit in the header is better than one found beside it.
+        if (a.table.time != null and a.table.columns[a.table.time.?].unit != null) return;
         // Not if the user has said what it is meanwhile.
-        if (a.unit.origin != .user) a.unit = found;
+        if (a.unit.origin != .user) a.unit = found.time;
     }
 
     fn readAll(a: *Attached) !void {
