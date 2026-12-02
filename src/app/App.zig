@@ -2663,24 +2663,31 @@ fn diffPanel(app: *App) void {
     ui.textWrapped("Line up a reference frame with the current one (same atoms, same order).", .{});
     if (c.igButton("Use current frame as reference", ui.v2(-1, 0))) app.setReference();
     const df = &(app.diff orelse return);
+    c.igAlignTextToFramePadding();
     ui.text("Reference: frame {d}", .{df.reference.index + 1});
+    c.igSameLine(0, -1);
+    if (c.igSmallButton("Jump to it")) app.setFrame(df.reference.index);
     c.igSameLine(0, -1);
     if (c.igSmallButton("Clear")) {
         app.clearDiff();
         return;
     }
-    if (c.igSmallButton("Jump to reference")) app.setFrame(df.reference.index);
+    // What of the reference is drawn: both start off.
     _ = c.igCheckbox("Overlay", &df.overlay);
-    inline for (.{ .{ "reference", reference_color }, .{ "current", current_color } }) |o| {
-        c.igSameLine(0, fs);
-        ui.swatch(o[1], fs * 0.75);
-        c.igSameLine(0, fs * 0.3);
-        ui.text(o[0], .{});
-    }
-    if (c.igSmallButton("Show file positions")) app.resetPlacement();
-    ui.tooltip("Show both frames at their file positions, and switch Lock rotation off. Lock rotation lines them up again.");
+    ui.tooltip("Draw the reference frame over the current one, lined up with it.");
+    c.igSameLine(0, fs);
     _ = c.igCheckbox("Bonds of the reference", &df.frozen_bonds);
     ui.tooltip("Draw the reference frame's bonds on every frame, in the colours they had there: only their length and direction follow the atoms. Shows whether the bonds from before still make sense. Moving and selecting go by them too.");
+    if (df.overlay) {
+        inline for (.{ .{ "reference", reference_color }, .{ "current", current_color } }, 0..) |o, k| {
+            if (k > 0) c.igSameLine(0, fs);
+            ui.swatch(o[1], fs * 0.75);
+            c.igSameLine(0, fs * 0.3);
+            ui.text(o[0], .{});
+        }
+    }
+    if (c.igSmallButton("Show unaligned")) app.resetPlacement();
+    ui.tooltip("Show both frames where the file has them, without lining the reference up with the current one. This switches Lock rotation off; switching it on lines them up again.");
     if (app.frozenBonds()) {
         const d = &app.doc.?;
         // Of those that are drawn, on both sides: one too weak to be drawn in the
@@ -3169,6 +3176,7 @@ test "a delete followed at once by a click in a diff overlay" {
     defer t.deinit();
     try t.openRow(1);
     t.app.setReference();
+    t.app.diff.?.overlay = true;
     try t.deleteAtom(0);
     try t.click(1);
     try t.expectSelected(&.{1});
@@ -5333,6 +5341,7 @@ test "fitting a diff overlay includes the reference" {
     try t.openText("3\n\nH 0 0 0\nH 3 0 0\nH 0 4 0\n" ++ "3\n\nH 50 0 0\nH 53 0 0\nH 50 4 0\n");
     try t.show(0);
     t.app.setReference();
+    t.app.diff.?.overlay = true;
     try t.show(1);
     t.app.resetPlacement();
     t.app.fitCamera();
@@ -5372,12 +5381,16 @@ test "whatever changes what is drawn makes a new scene, and nothing else does" {
                 19 => {
                     try t.show(0);
                     app.setReference();
+                    app.diff.?.overlay = true;
                 },
                 20 => app.diff.?.overlay = false,
                 21 => app.diff.?.overlay = true,
                 22 => app.diff.?.place(.{ .rot = cv.align_.Transform.identity.rot, .from_center = @splat(0), .to_center = @splat(1) }),
                 // The same frame again, but another diff.
-                23 => app.setReference(),
+                23 => {
+                    app.setReference();
+                    app.diff.?.overlay = true;
+                },
                 24 => app.clearDiff(),
                 25 => {
                     app.interpolate = true;

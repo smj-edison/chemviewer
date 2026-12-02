@@ -18,7 +18,7 @@ pub const Diff = struct {
     placement: Transform = .identity,
     /// Whether the rotation was locked before the diff.
     was_locked: bool,
-    overlay: bool = true,
+    overlay: bool = false,
     /// Draw the reference's bonds on the current frame, in the colours they had there;
     /// only their shape follows the atoms (D35).
     frozen_bonds: bool = false,
