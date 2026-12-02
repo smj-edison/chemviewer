@@ -4207,6 +4207,22 @@ test "a trajectory brings back its data, lanes, axis and window; a changed file 
     try std.testing.expectEqualStrings("g", s.lanes.items[2].source.table.columns[s.lanes.items[2].column].name);
     // Not the file that was remembered.
     try expect(!s.lanes.items[2].source.aligned(11).confirmed);
+
+    // The trajectory changed: none of them is surely in its place.
+    for (s.sources.items) |a| {
+        a.lock();
+        defer a.unlock();
+        a.confirm(11);
+    }
+    t.app.closeDocument();
+    var text: Io.Writer.Allocating = .init(TestApp.gpa);
+    defer text.deinit();
+    for (0..12) |i| try text.writer.print("3\nenergy={d}\nH 0 0 0\nH 0 0 1\nH 0 0 2\n", .{i});
+    try f.tmp.dir.writeFile(TestApp.io, .{ .sub_path = "run.xyz", .data = text.written() });
+    t.app.openFile(try f.path("run.xyz"));
+    try readAll(&t.app);
+    try expectEqual(3, s.sources.items.len);
+    for (s.sources.items) |a| try expect(a.changed and !a.aligned(12).confirmed);
 }
 
 test "reload keeps what still exists, says what doesn't, and what was confirmed stays so" {

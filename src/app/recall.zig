@@ -168,7 +168,11 @@ pub fn restore(app: *App, e: recall.Entry, how: How) void {
     var placed = std.ArrayList(?*Attached).initCapacity(app.gpa, e.sources.len) catch |err| return app.fail("Could not bring back the data: {t}", .{err});
     defer placed.deinit(app.gpa);
     var changed: usize = 0;
-    for (e.sources, 0..) |src, i| {
+    // Its frames may not be where they were: nothing is surely in its place.
+    const all_changed = how == .reopen and !std.meta.eql(e.stamp, app.doc.?.stamp);
+    for (e.sources, 0..) |src_as_was, i| {
+        var src = src_as_was;
+        if (all_changed) src.stamp = .{ .size = std.math.maxInt(u64), .mtime = 0 };
         const a = data_mod.add(app, src.path, null) catch |err| blk: {
             if (err != error.FileNotFound) gone.add("{s} ({t})", .{ std.fs.path.basename(src.path), err });
             keepMissing(app, e, i) catch |oom| app.fail("Could not keep {s}: {t}", .{ std.fs.path.basename(src.path), oom });
