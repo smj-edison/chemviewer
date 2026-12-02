@@ -233,6 +233,13 @@ fn sdlFail(what: []const u8) error{SdlError} {
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
+    // Zig's I/O looks through the environment the first time stderr is locked, as it
+    // was when the process started. SDL takes XDG_ACTIVATION_TOKEN out of it on
+    // Wayland, which leaves a hole there: an app opened from the desktop would panic
+    // at its first log line, and again while saying so. So it looks now, before SDL.
+    _ = std.debug.lockStderr(&.{});
+    std.debug.unlockStderr();
+    if (io.lockStderr(&.{}, null)) |_| io.unlockStderr() else |_| {}
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     var args = parseArgs(argv) catch |e| {
         std.debug.print(
