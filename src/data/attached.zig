@@ -389,8 +389,9 @@ pub const Attached = struct {
     }
 };
 
-/// Values to go through per UI frame, for all sources together.
-const most_cost = 1_000_000;
+/// Values to go through per UI frame, for all sources together: about 2 ms in a release
+/// build, so that a frame with 8 lanes of a million points still takes less than 16.
+const most_cost = 200_000;
 
 /// Look for evidence of where the rows of `sources` are among the frames of `stream`.
 /// Call once per UI frame: there is more of it while they are being read.

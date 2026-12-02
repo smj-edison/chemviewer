@@ -65,6 +65,14 @@ pub const Pyramid = struct {
         var r: Range = .{};
         var i = a;
         while (i < b) {
+            // Up to where a block could start, value by value: a draw asks for
+            // thousands of short stretches.
+            if (i % block != 0 or i + block > b or i / block >= p.levels[0].items.len) {
+                const stop = @min(b, (i / block + 1) * block);
+                for (values[i..stop]) |v| r.add(v);
+                i = stop;
+                continue;
+            }
             // The largest block that starts here and fits.
             var size: usize = 1;
             var found: ?Range = null;
