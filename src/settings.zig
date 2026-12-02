@@ -11,6 +11,11 @@ pub const Settings = struct {
     display_open: bool = true,
 
     ui_scale: f32 = 1,
+    /// The window as the user left it (D35): its size when not maximized (0 = never
+    /// seen), and whether it was. The first run is maximized.
+    window_width: f32 = 0,
+    window_height: f32 = 0,
+    maximized: bool = true,
     cutoff_factor: f32 = (bonds.Params{}).cutoff_factor,
 
     // Named as in `Renderer.Style`, with the same defaults.
@@ -32,6 +37,8 @@ pub const Settings = struct {
     /// As the sliders allow.
     const ranges = struct {
         const ui_scale = [2]f32{ 0.5, 2 };
+        const window_width = [2]f32{ 0, 1e5 };
+        const window_height = [2]f32{ 0, 1e5 };
         const cutoff_factor = [2]f32{ 1, 1.8 };
         const outline_px = [2]f32{ 0, 4 };
         const atom_scale = [2]f32{ 0.2, 3 };
@@ -66,6 +73,12 @@ pub const Settings = struct {
         return s;
     }
 
+    /// The window's size to open with, if one was seen that is big enough to use.
+    pub fn windowSize(s: Settings) ?[2]c_int {
+        if (s.window_width < 320 or s.window_height < 240) return null;
+        return .{ @intFromFloat(s.window_width), @intFromFloat(s.window_height) };
+    }
+
     pub fn write(s: Settings, w: *Io.Writer) Io.Writer.Error!void {
         const default: Settings = .{};
         inline for (@typeInfo(Settings).@"struct".field_names) |name| {
@@ -92,6 +105,15 @@ test "defaults aren't written" {
     var w: Io.Writer = .fixed(&buf);
     try (Settings{ .theme = .dark }).write(&w);
     try std.testing.expectEqualStrings("theme=dark\n", w.buffered());
+}
+
+test "the window opens as it was left, if that was a usable size" {
+    try std.testing.expectEqual(null, (Settings{}).windowSize());
+    try std.testing.expect((Settings{}).maximized);
+    const s = Settings.parse("window_width=1600\nwindow_height=1000\nmaximized=0\n");
+    try std.testing.expectEqual([2]c_int{ 1600, 1000 }, s.windowSize().?);
+    try std.testing.expect(!s.maximized);
+    try std.testing.expectEqual(null, Settings.parse("window_width=10\nwindow_height=1000\n").windowSize());
 }
 
 test "settings that can't be read are left at their defaults" {

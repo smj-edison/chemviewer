@@ -1002,6 +1002,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
             }
         },
         c.SDL_EVENT_WINDOW_FOCUS_LOST => if (app.fine_scrub != null) app.endFineScrub(),
+        c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_MAXIMIZED, c.SDL_EVENT_WINDOW_RESTORED => app.rememberWindow(),
         c.SDL_EVENT_MOUSE_BUTTON_UP => {
             if (app.fine_scrub != null) {
                 if (ev.button.button == c.SDL_BUTTON_RIGHT) app.endFineScrub();
@@ -2512,6 +2513,27 @@ fn resetLooks(app: *App, comptime names: []const []const u8) void {
     const default: cv.settings.Settings = .{};
     inline for (names) |name| @field(s, name) = @field(default, name);
     app.applyLooks(s);
+}
+
+/// The window's size and whether it is maximized, for the next run (D35). Its size is
+/// kept only while it isn't maximized, so that un-maximizing then gives it back. Saved
+/// with the next change or at the end, not with each step of a resize.
+fn rememberWindow(app: *App) void {
+    const flags = c.SDL_GetWindowFlags(app.window);
+    const maximized = (flags & c.SDL_WINDOW_MAXIMIZED) != 0;
+    var s = app.settings;
+    s.maximized = maximized;
+    if (!maximized and (flags & c.SDL_WINDOW_FULLSCREEN) == 0) {
+        var w: c_int = 0;
+        var h: c_int = 0;
+        if (c.SDL_GetWindowSize(app.window, &w, &h)) {
+            s.window_width = @floatFromInt(w);
+            s.window_height = @floatFromInt(h);
+        }
+    }
+    if (std.meta.eql(s, app.settings)) return;
+    app.settings = s;
+    app.settings_unsaved = true;
 }
 
 fn saveSettings(app: *App) void {

@@ -225,6 +225,15 @@ fn parseArgs(argv: []const []const u8) !Args {
     return a;
 }
 
+/// The settings kept in `dir`, or the defaults.
+fn readSettings(io: Io, dir: []const u8) cv.settings.Settings {
+    var path_buf: [4096]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}{s}settings", .{ dir, if (std.mem.endsWith(u8, dir, std.fs.path.sep_str)) "" else std.fs.path.sep_str }) catch return .{};
+    var buf: [4096]u8 = undefined;
+    const text = Io.Dir.cwd().readFile(io, path, &buf) catch return .{};
+    return .parse(text);
+}
+
 fn sdlFail(what: []const u8) error{SdlError} {
     std.log.err("{s}: {s}", .{ what, c.SDL_GetError() });
     return error.SdlError;
@@ -284,8 +293,20 @@ pub fn main(init: std.process.Init) !void {
     };
     var player: ?cv.recording.Player = if (replay) |r| .{ .events = r.events } else null;
 
-    const win_flags = c.SDL_WINDOW_VULKAN | c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY |
+    // Not for scripted runs, which look the same everywhere.
+    const pref_dir: ?[*:0]u8 = if (args.screenshot == null and args.profile == null) c.SDL_GetPrefPath(null, "chemviewer") else null;
+    defer if (pref_dir) |p| c.SDL_free(p);
+    var win_flags = c.SDL_WINDOW_VULKAN | c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY |
         (if (args.screenshot != null or args.profile != null) c.SDL_WINDOW_HIDDEN else 0);
+    // As the user left it, unless the command line or a replay says otherwise.
+    if (pref_dir) |p| if (!args.size_given and args.replay == null) {
+        const s = readSettings(io, std.mem.span(p));
+        if (s.windowSize()) |size| {
+            args.width = size[0];
+            args.height = size[1];
+        }
+        if (s.maximized) win_flags |= c.SDL_WINDOW_MAXIMIZED;
+    };
     const window = c.SDL_CreateWindow("chemviewer", args.width, args.height, win_flags) orelse
         return sdlFail("SDL_CreateWindow");
     defer c.SDL_DestroyWindow(window);
@@ -323,9 +344,7 @@ pub fn main(init: std.process.Init) !void {
     // ---- App
     var app = try App.init(io, gpa, window, gpu);
     defer app.deinit();
-    // Not for scripted runs, which look the same everywhere.
-    if (args.screenshot == null and args.profile == null) if (c.SDL_GetPrefPath(null, "chemviewer")) |dir| {
-        defer c.SDL_free(dir);
+    if (pref_dir) |dir| {
         app.loadSettings(std.mem.span(dir));
         // Nor replays: what a trajectory brings back would make them differ.
         if (args.replay == null) {
@@ -333,7 +352,7 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(path);
             app.keeper = try .init(io, gpa, path);
         }
-    };
+    }
     if (args.ui_scale) |u| app.ui_scale = u;
     if (args.light) app.style.theme = .light;
     if (args.dark) app.style.theme = .dark;
