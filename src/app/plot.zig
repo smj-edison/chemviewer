@@ -61,6 +61,9 @@ pub const State = struct {
     range_document: u64 = 0,
     /// Where a Shift+drag began.
     range_from: ?usize = null,
+    /// A right click on the plots that hasn't been looked at yet: a right press that
+    /// didn't move.
+    right_click: bool = false,
     /// The title of the frame the tooltip was last about, read once.
     title: struct { document: u64 = 0, index: usize = std.math.maxInt(usize), buf: [80]u8 = undefined, len: usize = 0 } = .{},
 
@@ -778,6 +781,7 @@ fn plot(app: *App, d: *App.Document) void {
     }
 
     rangeBand(app, dl, axis, p0.y, p1.y);
+    rangeMenu(app, axis);
     // Diff reference marker and playhead.
     if (n > 1) {
         if (app.diff) |df| if (axis.xOf(df.reference.index)) |x| {
@@ -851,7 +855,7 @@ fn plot(app: *App, d: *App.Document) void {
             }
             if (d.reaction_path) |p| if (p.highest == i) ui.text("highest point of the path", .{});
             for (marks) |m| if (m.index == i) markText(m);
-            if (markedRange(app)) |r| ui.textDisabled("Frames {d} to {d} are marked: File > Save range as XYZ. A click clears them.", .{ r[0] + 1, r[1] + 1 });
+            if (markedRange(app)) |r| ui.textDisabled("Frames {d} to {d} are marked: right-click the band, or File, to save them. A click clears them.", .{ r[0] + 1, r[1] + 1 });
             c.igEndTooltip();
         }
     }
@@ -869,21 +873,47 @@ pub fn markedRange(app: *const App) ?[2]usize {
     return r;
 }
 
-/// The band of a marked range across the plots, from the top to the bottom given.
-fn rangeBand(app: *const App, dl: *c.ImDrawList, axis: Axis, top: f32, bottom: f32) void {
-    const r = markedRange(app) orelse return;
-    const a = axis.place(@floatFromInt(r[0])) orelse return;
-    const b = axis.place(@floatFromInt(r[1])) orelse return;
+/// Where the band of a marked range is across the plots, if it is in view; and whether
+/// each of its ends is.
+const Band = struct { x0: f32, x1: f32, lo_shown: bool, hi_shown: bool };
+
+fn bandOf(app: *const App, axis: Axis) ?Band {
+    const r = markedRange(app) orelse return null;
+    const a = axis.place(@floatFromInt(r[0])) orelse return null;
+    const b = axis.place(@floatFromInt(r[1])) orelse return null;
     const lo = @max(a, axis.window.lo);
     const hi = @min(b, axis.window.hi);
-    if (hi < lo) return;
+    if (hi < lo) return null;
     const x0 = axis.window.toX(lo, axis.x0, axis.width);
-    const x1 = @max(axis.window.toX(hi, axis.x0, axis.width), x0 + 2);
+    return .{ .x0 = x0, .x1 = @max(axis.window.toX(hi, axis.x0, axis.width), x0 + 2), .lo_shown = a >= axis.window.lo, .hi_shown = b <= axis.window.hi };
+}
+
+/// The band of a marked range across the plots, from the top to the bottom given.
+fn rangeBand(app: *const App, dl: *c.ImDrawList, axis: Axis, top: f32, bottom: f32) void {
+    const band = bandOf(app, axis) orelse return;
     const ac = app.style.theme.accent();
-    c.ImDrawList_AddRectFilled(dl, ui.v2(x0, top), ui.v2(x1, bottom), ui.rgba(ac[0], ac[1], ac[2], 0.14), 0, 0);
+    c.ImDrawList_AddRectFilled(dl, ui.v2(band.x0, top), ui.v2(band.x1, bottom), ui.rgba(ac[0], ac[1], ac[2], 0.14), 0, 0);
     const edge = ui.rgba(ac[0], ac[1], ac[2], 0.7);
-    if (a >= axis.window.lo) c.ImDrawList_AddLine(dl, ui.v2(x0, top), ui.v2(x0, bottom), edge, 1, 0);
-    if (b <= axis.window.hi) c.ImDrawList_AddLine(dl, ui.v2(x1, top), ui.v2(x1, bottom), edge, 1, 0);
+    if (band.lo_shown) c.ImDrawList_AddLine(dl, ui.v2(band.x0, top), ui.v2(band.x0, bottom), edge, 1, 0);
+    if (band.hi_shown) c.ImDrawList_AddLine(dl, ui.v2(band.x1, top), ui.v2(band.x1, bottom), edge, 1, 0);
+}
+
+/// A right click on the band opens its menu (a right drag scrubs finely).
+fn rangeMenu(app: *App, axis: Axis) void {
+    const s = &app.timeline;
+    if (s.right_click) {
+        s.right_click = false;
+        if (bandOf(app, axis)) |band| {
+            const x = c.igGetMousePos().x;
+            if (x >= band.x0 - 2 and x <= band.x1 + 2) _ = c.igOpenPopup_Str("##range menu", 0);
+        }
+    }
+    if (!c.igBeginPopup("##range menu", 0)) return;
+    defer c.igEndPopup();
+    const r = markedRange(app) orelse return c.igCloseCurrentPopup();
+    ui.textDisabled("Frames {d} to {d}", .{ r[0] + 1, r[1] + 1 });
+    if (c.igMenuItem_Bool("Save range as XYZ...", null, false, true)) app.saveDialogFor(.{ .range = r });
+    if (c.igMenuItem_Bool("Clear range", "Esc", false, true)) s.range = null;
 }
 
 /// What frame `i` is called in its file, read when it is first asked for.

@@ -521,8 +521,8 @@ replace it, and it is remembered.
 - **Shift+drag** on the plots marks a range, a band on every plot; a click or Esc over the
   timeline clears it. "Save range as XYZ..." in the File menu saves it with edits. Min and
   max over it show under each plot's label. Not on the strip yet, whose drags pan and
-  zoom; and no right-click menu on the band, since a right drag scrubs finely. `--range
-  A,B` marks one from the command line.
+  zoom. A right click on the band (a right press let go within 2 px; a right drag scrubs
+  finely) opens its menu: save, or clear. `--range A,B` marks one from the command line.
 - **Frozen bonds**: "Bonds of the reference" in the Diff panel draws the reference frame's
   bonds on every frame, by atom number, in the colours they had there; only their shape
   follows the atoms. Bonds that would form instead aren't drawn, and are counted (of those

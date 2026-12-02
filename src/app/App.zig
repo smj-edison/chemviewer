@@ -65,6 +65,8 @@ loop_playback: bool = true,
 /// Right-drag scrubbing on the timeline (null = not scrubbing): pixels moved
 /// that don't add up to a whole frame yet.
 fine_scrub: ?f32 = null,
+/// How far the mouse went, in pixels, while scrubbing finely.
+fine_scrub_travel: f32 = 0,
 /// The playhead rests this far past a frame. Everything floors: what is shown and edited
 /// is the frame's.
 rest: ?struct { frame: usize, part: f64 } = null,
@@ -488,6 +490,7 @@ pub fn addFragmentFile(app: *App, path: []const u8) !void {
 pub fn beginFineScrub(app: *App) void {
     if (app.doc == null) return;
     app.fine_scrub = 0;
+    app.fine_scrub_travel = 0;
     _ = c.SDL_SetWindowRelativeMouseMode(app.window, true);
 }
 
@@ -497,6 +500,7 @@ fn endFineScrub(app: *App) void {
 }
 
 fn fineScrubMotion(app: *App, dx: f32) void {
+    app.fine_scrub_travel += @abs(dx);
     const d = app.doc orelse return;
     const moved = app.fine_scrub.? + dx;
     const whole = @trunc(moved);
@@ -1010,7 +1014,11 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
         c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_MAXIMIZED, c.SDL_EVENT_WINDOW_RESTORED => app.rememberWindow(),
         c.SDL_EVENT_MOUSE_BUTTON_UP => {
             if (app.fine_scrub != null) {
-                if (ev.button.button == c.SDL_BUTTON_RIGHT) app.endFineScrub();
+                if (ev.button.button == c.SDL_BUTTON_RIGHT) {
+                    // Pressed and let go where it was: a right click, for the timeline's menu.
+                    if (app.fine_scrub_travel < 2) app.timeline.right_click = true;
+                    app.endFineScrub();
+                }
                 return;
             }
             if (app.aborted_button == ev.button.button) {
@@ -1890,7 +1898,7 @@ pub fn saveDialog(app: *App) void {
     app.saveDialogFor(.{ .frame = d.display.real.index });
 }
 
-fn saveDialogFor(app: *App, what: cv.saving.What) void {
+pub fn saveDialogFor(app: *App, what: cv.saving.What) void {
     const d = app.doc orelse return;
     app.endDrag(false);
     if (app.saving != null) return app.refuse("Already saving; Esc stops it", .{});
@@ -4223,6 +4231,27 @@ test "F fits the selection, with room around one atom, or everything without one
     t.app.fitIfAsked();
     try std.testing.expectApproxEqAbs(all.distance, t.app.camera.distance, 1e-4);
     try expect(!t.app.doc.?.fit_selection);
+}
+
+test "a right press let go where it was is a click, for the timeline's menu; a right drag isn't" {
+    var t: TestApp = try .init(20);
+    defer t.deinit();
+    var up = std.mem.zeroes(c.SDL_Event);
+    up.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
+    up.button.button = c.SDL_BUTTON_RIGHT;
+    var move = std.mem.zeroes(c.SDL_Event);
+    move.type = c.SDL_EVENT_MOUSE_MOTION;
+    move.motion.state = c.SDL_BUTTON_RMASK;
+    for ([_]f32{ 0, 0.5, 5 }) |dx| {
+        t.app.timeline.right_click = false;
+        t.app.fine_scrub = 0;
+        t.app.fine_scrub_travel = 0;
+        move.motion.xrel = dx;
+        if (dx > 0) t.app.handleEvent(&move, true, false);
+        t.app.handleEvent(&up, true, false);
+        try expect(t.app.fine_scrub == null);
+        try expectEqual(dx < 2, t.app.timeline.right_click);
+    }
 }
 
 test "the reference's bonds, frozen, are the ones drawn, in the colours they had there" {
