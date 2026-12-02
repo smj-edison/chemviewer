@@ -502,9 +502,13 @@ replace it, and it is remembered.
   turned the view by up to 125° between samples two frames apart (93° starting each from
   the last one's weights), where the even fit turned at most 7.7°. Pulling the fit toward
   the last rotation when it is ambiguous turned it at most 4.0° (6.1° with a weaker pull),
-  at the cost of a view that depends on the path to a frame: left to the user. On the
-  user's run (mlip/15930379, the same frames): 8.4° even, 4.7° pulled, 3.7° holding the
-  gold's neighbours still (which then turns the view 840° over the stretch, with them).
+  at the cost of a view that depends on the path to a frame. On the user's run
+  (mlip/15930379, the same frames): 8.4° even, 4.7° pulled, 3.7° holding the gold's
+  neighbours still (which then turns the view 840° over the stretch, with them). The user
+  took the pull: it is the view, never the atoms, so depending on the path is fine. It
+  acts only as far as the fit is unclear (`align.superposeNear`: none once the best
+  eigenvalue stands out from the next by half of it), so a rigid motion is still followed
+  exactly; that way it turns at most 4.9° on the user's run and 4.2° on the snapshot.
 - **Ctrl+Shift+N** and File > New window start another chemviewer, empty.
 - **The window** remembers its size and whether it was maximized, in the settings; the
   first run is maximized. KWin's xdg-session-management would restore it, but SDL doesn't

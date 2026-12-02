@@ -123,7 +123,7 @@ pub fn draw(app: *App, h: f32) void {
         const held = if (app.rotation_lock) |l| (if (l.held) std.mem.count(f32, l.weights, &.{1}) else 0) else app.selected().len;
         if (held > 0) {
             ui.textWrapped("Holds still: the {d} atom{s} selected when it was switched on.", .{ held, if (held == 1) "" else "s" });
-        } else ui.textWrapped("Holds still: all atoms alike. Where the structure changes shape a lot, that can swing the view; select a part that stays rigid before switching it on to hold that still instead.", .{});
+        } else ui.textWrapped("Holds still: all atoms alike. Where the structure has changed shape so much that several orientations fit about as well, it keeps the one nearest the last, so the view doesn't swing. Select a part that stays rigid before switching it on to hold that still instead.", .{});
     }
     c.igEndDisabled();
     c.igSameLine(0, -1);

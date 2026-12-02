@@ -20,6 +20,12 @@ pub const RotationLock = struct {
     /// 1 for the atoms held still, 0 for the rest (D35); unused if none are.
     weights: []f32,
     held: bool,
+    /// The rotation followed last, as a quaternion.
+    last: ?[4]f64 = null,
+
+    /// How strongly the last rotation holds where the atoms don't decide (measured on
+    /// mlip runs: the largest turn between frames halved; D35).
+    const pull = 0.3;
 
     /// Start with these positions as the anchor. `held` (indices) are the atoms to keep
     /// still; none, and all of them count alike.
@@ -54,7 +60,15 @@ pub const RotationLock = struct {
     pub fn follow(l: *RotationLock, positions: []const Vec3, numbering: Numbering) ?Motion {
         const anchored: Numbering = .{ .numbers = l.numbers, .origins = l.origins };
         if (!anchored.eql(numbering)) return null;
-        const next = align_.superpose(l.anchor, positions, if (l.held) l.weights else null).transform;
+        // Without atoms held, where the shape has changed so much that several rotations
+        // fit, the one nearest the last is kept: the view depends a little on the path
+        // to a frame, but doesn't swing (D35). The atoms aren't touched either way.
+        const fit = if (l.held)
+            align_.superpose(l.anchor, positions, l.weights)
+        else
+            align_.superposeNear(l.anchor, positions, null, if (l.last) |q| .{ .quat = q, .pull = pull } else null);
+        l.last = fit.quat;
+        const next = fit.transform;
         const motion = between(l.current, next);
         l.current = next;
         return motion;

@@ -49,12 +49,33 @@ pub const Result = struct {
     /// Maps `mobile` onto `reference`.
     transform: Transform,
     rmsd: f64,
+    /// Its rotation as a unit quaternion (w, x, y, z), the sign that of `Near.quat`.
+    quat: [4]f64 = .{ 1, 0, 0, 0 },
+};
+
+/// A rotation to stay close to where the best one isn't clear.
+pub const Near = struct {
+    quat: [4]f64,
+    /// Against the strength of the fit itself (its largest eigenvalue).
+    pull: f64,
 };
 
 /// Find the rotation + translation minimising RMSD of `mobile` onto
 /// `reference`. Both slices must have the same length and ordering.
 /// `weights` (optional) weight each atom, e.g. by mass or a selection mask.
 pub fn superpose(reference: []const Vec3, mobile: []const Vec3, weights: ?[]const f32) Result {
+    return superposeNear(reference, mobile, weights, null);
+}
+
+/// The gap between the best two eigenvalues, against the best, from which a fit is clear
+/// enough not to be pulled. Frames of a molecule changing its shape went down to 0.08;
+/// ordinary ones are near 0.9.
+const clear_enough = 0.5;
+
+/// As `superpose`, but pulled toward `near`: where several rotations fit about as well,
+/// as when a molecule has changed its shape, the one closest to it wins, so that a
+/// rotation followed frame by frame doesn't swing between them.
+pub fn superposeNear(reference: []const Vec3, mobile: []const Vec3, weights: ?[]const f32, near: ?Near) Result {
     std.debug.assert(reference.len == mobile.len);
     const n = reference.len;
     if (n == 0) return .{ .transform = .identity, .rmsd = 0 };
@@ -99,15 +120,33 @@ pub fn superpose(reference: []const Vec3, mobile: []const Vec3, weights: ?[]cons
     };
     var vecs: [4][4]f64 = undefined;
     var vals: [4]f64 = undefined;
+    if (near) |to| {
+        // λ q qᵀ, only as far as the best rotation isn't clear: by how little the best
+        // eigenvalue stands out from the next. A clear fit is left exactly as it is.
+        var copy = nm;
+        jacobiEigen(4, &copy, &vals, &vecs);
+        std.mem.sort(f64, &vals, {}, std.sort.desc(f64));
+        const top = @abs(vals[0]);
+        const clear = if (top > 0) (vals[0] - vals[1]) / top else 0;
+        const lambda = to.pull * top * std.math.clamp(1 - clear / clear_enough, 0, 1);
+        for (0..4) |i| for (0..4) |j| {
+            nm[i][j] += lambda * to.quat[i] * to.quat[j];
+        };
+    }
     jacobiEigen(4, &nm, &vals, &vecs);
     var best: usize = 0;
     for (1..4) |i| if (vals[i] > vals[best]) {
         best = i;
     };
-    const w = vecs[0][best];
-    const x = vecs[1][best];
-    const y = vecs[2][best];
-    const z = vecs[3][best];
+    var quat: [4]f64 = .{ vecs[0][best], vecs[1][best], vecs[2][best], vecs[3][best] };
+    // q and -q are the same rotation: the one on the side of `near`.
+    if (near) |to| if (quat[0] * to.quat[0] + quat[1] * to.quat[1] + quat[2] * to.quat[2] + quat[3] * to.quat[3] < 0) {
+        for (&quat) |*v| v.* = -v.*;
+    };
+    const w = quat[0];
+    const x = quat[1];
+    const y = quat[2];
+    const z = quat[3];
     const rot: [3][3]f64 = .{
         .{ w * w + x * x - y * y - z * z, 2 * (x * y - w * z), 2 * (x * z + w * y) },
         .{ 2 * (x * y + w * z), w * w - x * x + y * y - z * z, 2 * (y * z - w * x) },
@@ -121,7 +160,7 @@ pub fn superpose(reference: []const Vec3, mobile: []const Vec3, weights: ?[]cons
         const d: Vec3d = @floatCast(t.apply(mobile[i]) - reference[i]);
         sq += wi * @reduce(.Add, d * d);
     }
-    return .{ .transform = t, .rmsd = @sqrt(sq / wsum) };
+    return .{ .transform = t, .rmsd = @sqrt(sq / wsum), .quat = quat };
 }
 
 /// Cyclic Jacobi eigenvalue iteration for a small symmetric matrix.
@@ -165,6 +204,34 @@ fn jacobiEigen(comptime n: usize, a: *[n][n]f64, vals: *[n]f64, vecs: *[n][n]f64
         };
     }
     for (0..n) |i| vals[i] = a[i][i];
+}
+
+fn angleBetween(a: [4]f64, b: [4]f64) f64 {
+    const d = @abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+    return 2 * std.math.acos(@min(d, 1));
+}
+
+fn quatOf(q: math.Quat) [4]f64 {
+    return .{ q.w, q.x, q.y, q.z };
+}
+
+test "pulled toward a rotation: a clear fit hardly moves, a free one goes to it" {
+    const exact = math.Quat.fromAxisAngle(.{ 0.3, -1, 0.5 }, 1.1);
+    const ref = [_]Vec3{ .{ 0, 0, 0 }, .{ 1.5, 0, 0 }, .{ 0, 2, 0.3 }, .{ -1, 0.4, 1.7 }, .{ 0.2, -0.8, -0.6 } };
+    var mob: [ref.len]Vec3 = undefined;
+    for (ref, &mob) |p, *m| m.* = exact.rotate(p);
+    const free = superpose(&ref, &mob, null);
+    const off = math.Quat.fromAxisAngle(.{ 1, 0, 0 }, 0.35).mul(math.Quat.fromAxisAngle(.{ 0.3, -1, 0.5 }, -1.1));
+    const pulled = superposeNear(&ref, &mob, null, .{ .quat = quatOf(off), .pull = 0.3 });
+    // Less than a quarter of the way to a rotation 20° away: followed frame by frame,
+    // the last one is much closer than that.
+    try std.testing.expect(angleBetween(free.quat, pulled.quat) < 0.25 * angleBetween(free.quat, quatOf(off)));
+    // Atoms on a line leave the turn about it free: the pull decides it.
+    const line = [_]Vec3{ .{ -2, 0, 0 }, .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 3, 0, 0 } };
+    const about_x = math.Quat.fromAxisAngle(.{ 1, 0, 0 }, 0.7);
+    const on_line = superposeNear(&line, &line, null, .{ .quat = quatOf(about_x), .pull = 0.3 });
+    try std.testing.expect(angleBetween(on_line.quat, quatOf(about_x)) < 1e-6);
+    try std.testing.expect(on_line.rmsd < 1e-6);
 }
 
 test "recovers a known rigid transform" {
