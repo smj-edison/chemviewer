@@ -20,6 +20,8 @@ pub const State = struct {
     document: u64 = 0,
     /// Window of the next file that is opened, in frames.
     initial: ?[2]f64 = null,
+    /// Its fitted energy scale.
+    initial_fitted: ?Scale = null,
     /// It, until the axis is what it is for.
     opened_with: ?[2]f64 = null,
     /// Where the playhead was, to follow it.
@@ -223,7 +225,8 @@ pub const State = struct {
                 s.opened_with = r;
             } else s.showFrames(r, n);
             s.initial = null;
-            s.fitted = null;
+            s.fitted = s.initial_fitted;
+            s.initial_fitted = null;
             s.pan_x = null;
             s.grab = null;
         } else if (app.plot_drag == null and s.grab == null) {

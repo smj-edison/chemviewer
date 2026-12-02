@@ -6,6 +6,7 @@ const c = @import("c");
 const cv = @import("chemviewer");
 const ui = @import("ui.zig");
 const App = @import("App.zig");
+const recall_mod = @import("recall.zig");
 const Attached = cv.attached.Attached;
 const Scale = cv.scale.Scale;
 
@@ -30,8 +31,33 @@ pub const AxisChoice = union(enum) {
     variable: Column,
 };
 
+/// A remembered file that isn't where it was. It keeps its place until it is found
+/// or forgotten.
+pub const Missing = struct {
+    arena: std.heap.ArenaAllocator,
+    source: cv.recall.Source,
+    /// Where it was among the sources.
+    place: usize,
+    /// Its lanes (`source` unused), and where each was among the lanes.
+    lanes: []cv.recall.Lane,
+    lane_places: []usize,
+    /// Its column that was the axis.
+    axis: ?[]const u8 = null,
+
+    pub fn deinit(m: *Missing) void {
+        m.arena.deinit();
+    }
+};
+
 pub const State = struct {
     sources: std.ArrayList(*Attached) = .empty,
+    missing: std.ArrayList(Missing) = .empty,
+    /// Data files beside the trajectory, offered in the bar. Owned paths.
+    beside: std.ArrayList([]u8) = .empty,
+    /// Files beside it were offered, now or before.
+    offered_beside: bool = false,
+    /// The missing file a dialog is locating.
+    dialog_locate: ?usize = null,
     /// From the top, under the energy.
     lanes: std.ArrayList(Lane) = .empty,
     show_energy: bool = true,
@@ -56,9 +82,14 @@ pub const State = struct {
     pub fn clear(s: *State, gpa: std.mem.Allocator) void {
         for (s.sources.items) |a| a.deinit();
         s.sources.clearRetainingCapacity();
+        for (s.missing.items) |*m| m.deinit();
+        s.missing.clearRetainingCapacity();
         s.lanes.clearRetainingCapacity();
         s.axis = null;
         s.clearOffered(gpa);
+        s.clearBeside(gpa);
+        s.offered_beside = false;
+        s.dialog_locate = null;
         s.show_energy = true;
         s.energy_slot = .{};
     }
@@ -66,8 +97,10 @@ pub const State = struct {
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         s.clear(gpa);
         s.sources.deinit(gpa);
+        s.missing.deinit(gpa);
         s.lanes.deinit(gpa);
         s.offered.deinit(gpa);
+        s.beside.deinit(gpa);
     }
 
     fn clearOffered(s: *State, gpa: std.mem.Allocator) void {
@@ -75,15 +108,30 @@ pub const State = struct {
         s.offered.clearRetainingCapacity();
     }
 
+    pub fn clearBeside(s: *State, gpa: std.mem.Allocator) void {
+        for (s.beside.items) |p| gpa.free(p);
+        s.beside.clearRetainingCapacity();
+    }
+
+    pub fn forget(s: *State, i: usize) void {
+        var m = s.missing.orderedRemove(i);
+        m.deinit();
+        if (s.dialog_locate) |k| {
+            if (k == i) s.dialog_locate = null else if (k > i) s.dialog_locate = k - 1;
+        }
+    }
+
     /// Don't offer this file any more.
     fn withdraw(s: *State, app: *App, path: []const u8) void {
-        var i = s.offered.items.len;
-        while (i > 0) {
-            i -= 1;
-            const offer = s.offered.items[i];
-            // `path` may be the offer itself.
-            if (offer.ptr == path.ptr or !sameFile(app, offer, path)) continue;
-            app.gpa.free(s.offered.orderedRemove(i));
+        for ([_]*std.ArrayList([]u8){ &s.offered, &s.beside }) |list| {
+            var i = list.items.len;
+            while (i > 0) {
+                i -= 1;
+                const offer = list.items[i];
+                // `path` may be the offer itself.
+                if (offer.ptr == path.ptr or !sameFile(app, offer, path)) continue;
+                app.gpa.free(list.orderedRemove(i));
+            }
         }
     }
 
@@ -166,23 +214,32 @@ pub fn reach(app: *App) [2]f64 {
 pub fn attach(app: *App, path: []const u8) void {
     const name = std.fs.path.basename(path);
     if (app.doc == null) return app.refuse("Open a trajectory first, then its data", .{});
-    const s = &app.data;
-    for (s.sources.items) |a| if (sameFile(app, a.path, path)) {
-        s.withdraw(app, path);
-        return app.refuse("{s} is attached already", .{name});
-    };
-    const a = Attached.start(app.io, app.gpa, path) catch |e| return switch (e) {
+    _ = add(app, path, null) catch |e| return switch (e) {
+        error.Attached => app.refuse("{s} is attached already", .{name}),
         error.NotATable => app.refuse("{s} has no named variables", .{name}),
         error.NotAFile => app.refuse("{s} isn't a file", .{name}),
         else => app.fail("Could not attach {s}: {t}", .{ name, e }),
     };
-    s.sources.append(app.gpa, a) catch |e| {
-        a.deinit();
-        return app.fail("Could not attach {s}: {t}", .{ name, e });
-    };
-    s.withdraw(app, path);
-    s.show_panel = true;
+    app.data.show_panel = true;
     app.inform("Attached {s}", .{name});
+}
+
+/// Attaches a file at `place` among the sources (null = last), by its absolute path.
+/// It isn't offered any more.
+pub fn add(app: *App, path: []const u8, place: ?usize) !*Attached {
+    const s = &app.data;
+    for (s.sources.items) |a| if (sameFile(app, a.path, path)) {
+        s.withdraw(app, path);
+        return error.Attached;
+    };
+    // Remembered by where it is, however it was named.
+    const full: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(app.io, path, app.gpa) catch null;
+    defer if (full) |f| app.gpa.free(f);
+    const a = try Attached.start(app.io, app.gpa, full orelse path);
+    errdefer a.deinit();
+    try s.sources.insert(app.gpa, @min(place orelse s.sources.items.len, s.sources.items.len), a);
+    s.withdraw(app, path);
+    return a;
 }
 
 /// However the paths are written.
@@ -250,6 +307,59 @@ fn offerFolder(app: *App, path: []const u8) bool {
     return true;
 }
 
+/// Find the data files in the trajectory's folder that aren't attached, to offer
+/// them in the bar.
+pub fn lookBeside(app: *App, trajectory: []const u8) void {
+    const s = &app.data;
+    const folder = std.fs.path.dirname(trajectory) orelse ".";
+    var dir = Io.Dir.cwd().openDir(app.io, folder, .{ .iterate = true }) catch return;
+    defer dir.close(app.io);
+    var found: std.ArrayList([]u8) = .empty;
+    _ = findData(app, dir, folder, &found) catch {
+        // Nothing is offered, then: it is only a suggestion.
+        for (found.items) |p| app.gpa.free(p);
+        found.deinit(app.gpa);
+        return;
+    };
+    s.clearBeside(app.gpa);
+    s.beside.deinit(app.gpa);
+    s.beside = found;
+    if (found.items.len > 0) s.offered_beside = true;
+}
+
+/// The files beside the trajectory, in one line of the bar. False if there are none.
+pub fn besideLine(app: *App) bool {
+    const s = &app.data;
+    if (s.beside.items.len == 0) return false;
+    const fs = c.igGetFontSize();
+    c.igAlignTextToFramePadding();
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    w.print("Data beside it: ", .{}) catch {};
+    for (s.beside.items, 0..) |p, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", std.fs.path.basename(p) }) catch break;
+    ui.text("{s}", .{w.buffered()});
+    c.igSameLine(0, fs);
+    const all = c.igSmallButton(if (s.beside.items.len == 1) "Attach" else "Attach all");
+    c.igSameLine(0, -1);
+    const choose = c.igSmallButton("Choose...");
+    ui.tooltip("Show them in the Data panel, to attach some of them.");
+    c.igSameLine(0, -1);
+    const dismiss = c.igSmallButton("Not now");
+    ui.tooltip("They won't be offered again for this trajectory. The Data panel can look in its folder.");
+    if (all) {
+        while (s.beside.items.len > 0) {
+            const path = s.beside.orderedRemove(0);
+            defer app.gpa.free(path);
+            attach(app, path);
+        }
+    } else if (choose) {
+        s.clearOffered(app.gpa);
+        std.mem.swap(std.ArrayList([]u8), &s.offered, &s.beside);
+        s.show_panel = true;
+    } else if (dismiss) s.clearBeside(app.gpa);
+    return true;
+}
+
 /// Not a whole disk, if someone drops that.
 const most_files = 5000;
 
@@ -285,13 +395,23 @@ fn findData(app: *App, dir: Io.Dir, path: []const u8, found: *std.ArrayList([]u8
 pub fn fileDialog(app: *App) void {
     if (app.data.dialog_open.swap(true, .acq_rel)) return;
     app.data.dialog_document = app.documents_opened;
+    app.data.dialog_locate = null;
     c.SDL_ShowOpenFileDialog(dialogCallback, app, app.window, null, 0, null, true);
 }
 
 pub fn folderDialog(app: *App) void {
     if (app.data.dialog_open.swap(true, .acq_rel)) return;
     app.data.dialog_document = app.documents_opened;
+    app.data.dialog_locate = null;
     c.SDL_ShowOpenFolderDialog(dialogCallback, app, app.window, null, false);
+}
+
+/// Where a missing file is now.
+fn locateDialog(app: *App, i: usize) void {
+    if (app.data.dialog_open.swap(true, .acq_rel)) return;
+    app.data.dialog_document = app.documents_opened;
+    app.data.dialog_locate = i;
+    c.SDL_ShowOpenFileDialog(dialogCallback, app, app.window, null, 0, null, false);
 }
 
 fn dialogCallback(userdata: ?*anyopaque, filelist: [*c]const [*c]const u8, filter: c_int) callconv(.c) void {
@@ -325,7 +445,10 @@ pub fn update(app: *App) void {
     // Another file may have been opened meanwhile.
     if (s.dialog_document == app.documents_opened) {
         var it = std.mem.tokenizeScalar(u8, s.dialog_paths[0..s.dialog_len], 0);
-        while (it.next()) |path| if (!offerFolder(app, path)) attach(app, path);
+        if (s.dialog_locate) |i| {
+            s.dialog_locate = null;
+            if (it.next()) |path| recall_mod.locate(app, i, path);
+        } else while (it.next()) |path| if (!offerFolder(app, path)) attach(app, path);
         if (s.dialog_left_out > 0) app.fail("Too many files at once: {d} not attached", .{s.dialog_left_out});
     }
     s.dialog_ready.store(false, .release);
@@ -378,12 +501,40 @@ pub fn panel(app: *App, timeline_h: f32) void {
     _ = c.igCheckbox("Energy (trajectory)", &s.show_energy);
 
     var remove: ?usize = null;
-    for (s.sources.items, 0..) |a, i| {
+    var forget: ?usize = null;
+    // Missing files where they were, the rest at the end.
+    var m: usize = 0;
+    for (0..s.sources.items.len + s.missing.items.len) |place| {
+        if (m < s.missing.items.len and (s.missing.items[m].place <= place or place - m >= s.sources.items.len)) {
+            c.igPushID_Int(@intCast(-1 - @as(i32, @intCast(m))));
+            defer c.igPopID();
+            if (missingRow(app, m)) forget = m;
+            m += 1;
+            continue;
+        }
+        const i = place - m;
         c.igPushID_Int(@intCast(i));
         defer c.igPopID();
-        if (sourceTree(app, a)) remove = i;
+        if (sourceTree(app, s.sources.items[i])) remove = i;
     }
     if (remove) |i| s.detach(i);
+    if (forget) |i| s.forget(i);
+}
+
+/// True to forget it.
+fn missingRow(app: *App, i: usize) bool {
+    const m = &app.data.missing.items[i];
+    var buf: [256]u8 = undefined;
+    const label = ui.printZ(&buf, "{s} (missing)###missing", .{std.fs.path.basename(m.source.path)}) catch return false;
+    const open = c.igTreeNodeEx_Str(label.ptr, c.ImGuiTreeNodeFlags_DefaultOpen | c.ImGuiTreeNodeFlags_Framed);
+    if (!open) return false;
+    defer c.igTreePop();
+    ui.textWrapped("Not found at {s}. Its position and {d} plot{s} are kept until it is found.", .{ m.source.path, m.lanes.len, if (m.lanes.len == 1) "" else "s" });
+    if (c.igSmallButton("Locate...")) locateDialog(app, i);
+    c.igSameLine(0, -1);
+    const forget = c.igSmallButton("Forget");
+    ui.tooltip("Stop keeping its place, its position and its plots.");
+    return forget;
 }
 
 fn offers(app: *App) void {
@@ -435,6 +586,7 @@ fn sourceTree(app: *App, a: *Attached) bool {
         .done => ui.textDisabled("{s}, {d} samples", .{ t.kind.label(), t.rows }),
         .failed => |e| ui.textWrapped("{s}, {d} samples, then: {s}", .{ t.kind.label(), t.rows, reason(e) }),
     }
+    if (a.changed) ui.textWrapped("Changed since it was last open: check its position, and confirm it again.", .{});
     if (t.skipped > 0) ui.textWrapped("{d} line{s} skipped: not numbers for every variable, or cut short", .{ t.skipped, if (t.skipped == 1) "" else "s" });
     if (t.rewinds > 0) ui.textWrapped("Time went back {d} time{s}: later samples were kept", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
     const frames = app.doc.?.frameCount();

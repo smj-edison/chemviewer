@@ -319,6 +319,12 @@ pub fn main(init: std.process.Init) !void {
     if (args.screenshot == null and args.profile == null) if (c.SDL_GetPrefPath(null, "chemviewer")) |dir| {
         defer c.SDL_free(dir);
         app.loadSettings(std.mem.span(dir));
+        // Nor replays: what a trajectory brings back would make them differ.
+        if (args.replay == null) {
+            const path = try std.fs.path.join(gpa, &.{ std.mem.span(dir), "remembered" });
+            defer gpa.free(path);
+            app.keeper = try .init(io, gpa, path);
+        }
     };
     if (args.ui_scale) |u| app.ui_scale = u;
     if (args.light) app.style.theme = .light;

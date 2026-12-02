@@ -22,6 +22,8 @@ pub const Attached = struct {
     path: []u8,
     file: Io.File,
     size: u64,
+    /// When it was last changed, as it was opened; nanoseconds since 1970.
+    mtime: i128,
     worker: ?Io.Future(Io.Cancelable!void) = null,
 
     mutex: Io.Mutex = .init,
@@ -51,6 +53,8 @@ pub const Attached = struct {
     search: ?Search = null,
     /// Of the time column.
     unit: units.Found = .{},
+    /// It isn't the file that was remembered: it was changed since.
+    changed: bool = false,
 
     /// How much there was when energies were compared last.
     const Tried = struct { rows: usize = 0, frames: usize = 0, all: bool = false };
@@ -62,7 +66,8 @@ pub const Attached = struct {
     /// Fails at once if the file isn't a table.
     pub fn start(io: Io, gpa: Allocator, path: []const u8) !*Attached {
         // Opening a pipe could wait for ever.
-        if ((try Io.Dir.cwd().statFile(io, path, .{})).kind != .file) return error.NotAFile;
+        const stat = try Io.Dir.cwd().statFile(io, path, .{});
+        if (stat.kind != .file) return error.NotAFile;
         const file = try Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
         var table = try readHeader(io, gpa, file);
@@ -76,7 +81,7 @@ pub const Attached = struct {
         @memset(pyramids, .{});
         const a = try gpa.create(Attached);
         errdefer gpa.destroy(a);
-        a.* = .{ .io = io, .gpa = gpa, .path = own_path, .file = file, .size = size, .table = table, .pyramids = pyramids, .unit = unit };
+        a.* = .{ .io = io, .gpa = gpa, .path = own_path, .file = file, .size = size, .mtime = stat.mtime.nanoseconds, .table = table, .pyramids = pyramids, .unit = unit };
         a.worker = try io.concurrent(run, .{a});
         return a;
     }
@@ -179,6 +184,7 @@ pub const Attached = struct {
         var al = a.aligned(frames);
         al.confirmed = true;
         a.alignment = al;
+        a.changed = false;
     }
 
     fn headerUnit(table: *const Table) units.Found {

@@ -448,3 +448,24 @@ inspector shows the file's energy as "E (stale)". Anything combined from a stale
 is stale (`data/stale.zig`). Saving and copying an edited frame write no energy. An
 edited frame's mark names the step that last edited it.
 
+
+### D33 — Finding it again
+*Decided and implemented 2026-12-01.* Closing a trajectory remembers, by its absolute path
+with size and modification time, what is attached (each by the same), how each is lined
+up, units the user chose, the lanes, the axis, the energy plot, the panel height and the
+view window (in frames). It is kept in one file, `remembered`, in the app's config
+folder, newest first, at most 200 trajectories; it is written whole (to a new file,
+then renamed), and what could not be written is kept and written with the next. A
+damaged entry is left out; another version of the file is ignored. Screenshots,
+profiling and replays neither read nor write it.
+
+Opening the trajectory again brings it back. A file that is gone keeps its place, its
+plots and its axis in the Data panel, with Locate... and Forget. One that changed, or
+one located in its place, is marked and its position is unconfirmed again. Columns
+that no longer exist are named in the bar. Data files beside a trajectory are offered
+once, in the bar while nothing is selected, and never attached by themselves.
+
+Reload (F5) reads the trajectory and its data again, through the question about
+unsaved edits, and keeps the frame. Unlike opening again, what was confirmed stays
+confirmed: confirming means nothing found later changes it, and a file that grew is
+expected to have changed.

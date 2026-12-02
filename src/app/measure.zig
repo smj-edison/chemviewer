@@ -8,6 +8,7 @@ const App = @import("App.zig");
 const drag = @import("drag.zig");
 const messages = @import("messages.zig");
 const plot = @import("plot.zig");
+const data_mod = @import("data.zig");
 const geom = cv.geometry;
 const occlusion = @import("occlusion.zig");
 
@@ -134,6 +135,8 @@ pub fn bar(app: *App) void {
     if (hintReplacesRow()) return gestureHint(app, f.numbers, true);
     if (mouseHintReplacesRow(app)) |hint| return ui.textDisabled("{s}", .{hint});
     if (sel.len == 0) {
+        // Offered once, while nothing else is wanted here.
+        if (data_mod.besideLine(app)) return rowTail(app, f.numbers);
         ui.textDisabled("Click atoms to select; Ctrl+drag: lasso; Ctrl+A: molecule, then all.", .{});
         rowTail(app, f.numbers);
         return;

@@ -17,6 +17,9 @@ ImGui (via cimgui) doing the heavy lifting.
   and others ("+ Data", or drop a file or folder) get lanes on the same axis,
   and one that only goes one way, such as the time, can be the axis (the button at its left end). Gaussian IRCs
   open at their highest point, with the reaction coordinate as the axis.
+  Opening a trajectory again brings back its data, positions, lanes, axis and
+  view (kept in chemviewer's own config, never beside your files); data files
+  beside it are offered once. F5 reloads the file and its data.
   Large trajectories are streamed from disk with background prefetch.
   **Lock rotation** (next to Loop) turns the view with each frame so a
   tumbling structure keeps its orientation: every frame is superposed onto
@@ -178,6 +181,7 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | Ctrl+Shift+Z / Ctrl+Y | redo what was undone |
 | Ctrl+S | save current frame (with edits) as XYZ |
 | Ctrl+O | open file (or drop a file on the window) |
+| F5 | reload the file and its data, keeping lanes, positions and axis |
 
 ## When something is slow or wrong
 

@@ -11,6 +11,7 @@ const ui = @import("ui.zig");
 const timeline_mod = @import("timeline.zig");
 const plot_mod = @import("plot.zig");
 const data_mod = @import("data.zig");
+const recall_mod = @import("recall.zig");
 const measure = @import("measure.zig");
 const lasso = @import("lasso.zig");
 const drag_mod = @import("drag.zig");
@@ -34,6 +35,10 @@ pub const Document = struct {
     /// What is on screen (its frame may lag `current` while that loads).
     display: cv.display.DisplayedGeometry = .{},
     needs_fit: bool = true,
+    /// Its absolute path, if it is a file: what is remembered of it is under this.
+    remembered_as: ?[]u8 = null,
+    /// Which version of the file it is.
+    stamp: cv.recall.Stamp = .{ .size = 0, .mtime = 0 },
 
     pub fn frameCount(d: *const Document) usize {
         return d.stream.frameCount();
@@ -49,6 +54,8 @@ style: Renderer.Style = .{},
 bond_params: cv.bonds.Params = .{},
 doc: ?Document = null,
 diff: ?cv.diff.Diff = null,
+/// Where the data of trajectories is remembered (null = not at all, as in scripted runs).
+keeper: ?cv.recall.Keeper = null,
 
 playing: bool = false,
 fps: f32 = 15,
@@ -170,6 +177,8 @@ fn deinitState(app: *App) void {
     app.setHoverGroup(null, &.{});
     app.timeline.deinit(app.gpa);
     app.closeDocument();
+    recall_mod.flush(app);
+    if (app.keeper) |*k| k.deinit();
     app.data.deinit(app.gpa);
     app.session.deinit();
     app.picks.deinit(app.gpa);
@@ -208,6 +217,7 @@ pub fn seconds(app: *const App) f64 {
 /// Also resets everything about the open file: edits, history, selection,
 /// cuts, gestures in progress, playback and diff.
 pub fn closeDocument(app: *App) void {
+    recall_mod.save(app);
     app.stopSaving();
     app.data.clear(app.gpa);
     app.endDrag(false);
@@ -229,22 +239,40 @@ pub fn closeDocument(app: *App) void {
     app.gpa.destroy(d.source);
     d.display.deinit(app.gpa);
     app.gpa.free(d.path);
+    if (d.remembered_as) |p| app.gpa.free(p);
     if (d.reaction_path) |*p| p.deinit(app.gpa);
     app.doc = null;
     app.unlockRotation();
 }
 
+/// With what was remembered of it.
 pub fn openFile(app: *App, path: []const u8) void {
+    if (app.openFileAs(path)) recall_mod.opened(app);
+}
+
+/// Without what was remembered of it. False if it couldn't be opened: it says why.
+pub fn openFileAs(app: *App, path: []const u8) bool {
     app.endDrag(false);
     app.openFileInner(path) catch |e| {
         app.fail("Could not open {s}: {t}", .{ std.fs.path.basename(path), e });
+        return false;
     };
+    return true;
 }
 
 fn openFileInner(app: *App, path: []const u8) !void {
+    const full: ?[]u8 = blk: {
+        const z = Io.Dir.cwd().realPathFileAlloc(app.io, path, app.gpa) catch break :blk null;
+        defer app.gpa.free(z);
+        break :blk try app.gpa.dupe(u8, z);
+    };
+    errdefer if (full) |f| app.gpa.free(f);
+    const stamp: cv.recall.Stamp = cv.recall.Stamp.of(app.io, path) catch .{ .size = 0, .mtime = 0 };
     var opened = try cv.source.open(app.io, app.gpa, .cwd(), path);
     errdefer opened.source.deinit(app.io, app.gpa);
     try app.install(opened, path);
+    app.doc.?.remembered_as = full;
+    app.doc.?.stamp = stamp;
 }
 
 /// Make `opened` the current document (takes ownership of its source).
@@ -1039,6 +1067,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 c.SDLK_END => app.keyFrame(n - 1, held),
                 c.SDLK_F => app.requestFit(),
                 c.SDLK_F12 => app.show_frame_times = !app.show_frame_times,
+                c.SDLK_F5 => if (!held and d.remembered_as != null) app.leave(.reload),
                 c.SDLK_Z => if ((ev.key.mod & c.SDL_KMOD_CTRL) == 0) {
                     plot_mod.showAll(app, n);
                 },
@@ -1878,6 +1907,8 @@ pub const Leaving = union(enum) {
     open: struct { buf: [4096]u8, len: usize },
     /// Pastes as a new structure.
     paste,
+    /// Reads the file and its data again.
+    reload,
 };
 
 /// Do that, after asking if there are unsaved edits or a save isn't finished.
@@ -1914,6 +1945,7 @@ fn leaveNow(app: *App) void {
         .close => app.closeDocument(),
         .open => |path| app.openFile(path.buf[0..path.len]),
         .paste => app.pasteXyz(true),
+        .reload => recall_mod.reload(app),
     }
 }
 
@@ -2030,6 +2062,8 @@ fn menuBar(app: *App) void {
         if (c.igMenuItem_Bool("Save trajectory as XYZ...", null, false, has_frame and app.doc.?.frameCount() > 1)) app.saveDialogFor(.all);
         ui.tooltip("Every frame, with its edits.");
         if (c.igMenuItem_Bool("Attach data...", null, false, app.doc != null)) data_mod.fileDialog(app);
+        if (c.igMenuItem_Bool("Reload", "F5", false, app.doc != null and app.doc.?.remembered_as != null)) app.leave(.reload);
+        ui.tooltip("Read the file and its data again, keeping the lanes, positions and axis.");
         if (c.igMenuItem_Bool("Close", null, false, app.doc != null)) app.leave(.close);
         c.igSeparator();
         if (c.igMenuItem_Bool("Quit", "Ctrl+Q", false, true)) app.leave(.quit);
@@ -2309,6 +2343,7 @@ const help = .{
         .{ "Ctrl+Shift+V", "paste as a new structure" },
         .{ "Ctrl+S", "save current frame (with edits) as XYZ" },
         .{ "Ctrl+O", "open file (or drop a file on the window)" },
+        .{ "F5", "reload the file and its data, keeping what was made of them" },
         .{ "Drop a data file or a folder", "attach data to the timeline" },
     } },
 };
@@ -4043,6 +4078,193 @@ test "plots from the top: the energy, if shown, then the lanes" {
     s.energy_slot.collapsed = true;
     try t.open(3);
     try expect(s.show_energy and !s.energy_slot.collapsed);
+}
+
+/// Files for remembering tests, in a folder of their own.
+const RecallFiles = struct {
+    tmp: std.testing.TmpDir,
+    bufs: [8][160]u8 = undefined,
+    used: usize = 0,
+
+    fn init() !RecallFiles {
+        var f: RecallFiles = .{ .tmp = std.testing.tmpDir(.{}) };
+        errdefer f.tmp.cleanup();
+        var text: Io.Writer.Allocating = .init(TestApp.gpa);
+        defer text.deinit();
+        for (0..11) |i| try text.writer.print("3\nenergy={d}\nH 0 0 0\nH 0 0 1\nH 0 0 2\n", .{i});
+        try f.tmp.dir.writeFile(TestApp.io, .{ .sub_path = "run.xyz", .data = text.written() });
+        return f;
+    }
+
+    fn deinit(f: *RecallFiles) void {
+        f.tmp.cleanup();
+    }
+
+    /// A table of 11 rows with these columns.
+    fn table(f: *RecallFiles, name: []const u8, header: []const u8) !void {
+        var text: Io.Writer.Allocating = .init(TestApp.gpa);
+        defer text.deinit();
+        try text.writer.print("{s}\n", .{header});
+        const columns = std.mem.count(u8, header, " ") + 1;
+        for (0..11) |i| {
+            for (0..columns) |k| try text.writer.print("{s}{d}", .{ if (k > 0) " " else "", i * (k + 1) });
+            try text.writer.writeAll("\n");
+        }
+        try f.tmp.dir.writeFile(TestApp.io, .{ .sub_path = name, .data = text.written() });
+    }
+
+    fn path(f: *RecallFiles, name: []const u8) ![]const u8 {
+        defer f.used = (f.used + 1) % f.bufs.len;
+        return std.fmt.bufPrint(&f.bufs[f.used], ".zig-cache/tmp/{s}/{s}", .{ &f.tmp.sub_path, name });
+    }
+
+    fn keeper(f: *RecallFiles) !cv.recall.Keeper {
+        return .init(TestApp.io, TestApp.gpa, try f.path("remembered"));
+    }
+};
+
+fn readAll(app: *App) !void {
+    for (0..5000) |_| {
+        // As each UI frame does.
+        data_mod.update(app);
+        if (!app.data.reading()) return;
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimeout;
+}
+
+fn sourceNamed(app: *App, name: []const u8) ?*cv.attached.Attached {
+    for (app.data.sources.items) |a| if (std.mem.eql(u8, std.fs.path.basename(a.path), name)) return a;
+    return null;
+}
+
+test "a trajectory brings back its data, lanes, axis and window; a changed file is unconfirmed, a missing one keeps its place" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    try f.table("colvar", "time d1");
+    try f.table("hills", "time height");
+    try f.table("gone", "time g");
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    t.app.keeper = try f.keeper();
+
+    t.app.openFile(try f.path("run.xyz"));
+    try expectEqual(11, t.app.doc.?.frameCount());
+    // Offered, not attached.
+    try expectEqual(3, t.app.data.beside.items.len);
+    try expectEqual(0, t.app.data.sources.items.len);
+    for ([_][]const u8{ "colvar", "hills", "gone" }) |name| data_mod.attach(&t.app, try f.path(name));
+    try expectEqual(0, t.app.data.beside.items.len);
+    try readAll(&t.app);
+    const s = &t.app.data;
+    for ([_][]const u8{ "d1", "height", "g" }) |name| try expect(try s.addLane(TestApp.gpa, name));
+    s.lanes.items[0].slot.resize(7);
+    s.lanes.items[1].points = true;
+    try expect(s.chooseAxis("d1"));
+    for (s.sources.items) |a| {
+        a.lock();
+        defer a.unlock();
+        a.confirm(11);
+    }
+    t.app.timeline.initial = .{ 2, 8 };
+    t.app.closeDocument();
+
+    // Since: one changed, one gone.
+    try f.table("hills", "time height more");
+    try f.tmp.dir.deleteFile(TestApp.io, "gone");
+    t.app.openFile(try f.path("run.xyz"));
+    try readAll(&t.app);
+    try expectEqual(2, s.sources.items.len);
+    try expectEqual(1, s.missing.items.len);
+    try expectEqual(2, s.missing.items[0].place);
+    try expectEqual(1, s.missing.items[0].lanes.len);
+    // Not offered again.
+    try expectEqual(0, s.beside.items.len);
+    const colvar = sourceNamed(&t.app, "colvar").?;
+    const hills = sourceNamed(&t.app, "hills").?;
+    try expect(colvar.aligned(11).confirmed and !colvar.changed);
+    try expect(!hills.aligned(11).confirmed and hills.changed);
+    try expectEqual(2, s.lanes.items.len);
+    try expectEqual(7, s.lanes.items[0].slot.height);
+    try expect(s.lanes.items[1].points);
+    try std.testing.expectEqualDeep(data_mod.AxisChoice{ .variable = .{ .source = colvar, .column = 1 } }, s.axis.?);
+    try expectEqual([2]f64{ 2, 8 }, t.app.timeline.initial.?);
+    try expectEqual(.refusal, t.app.messages.last.?.kind);
+
+    // Kept while missing, through another close.
+    t.app.closeDocument();
+    t.app.openFile(try f.path("run.xyz"));
+    try readAll(&t.app);
+    try expectEqual(1, s.missing.items.len);
+    try expectEqual(2, s.lanes.items.len);
+    // Found somewhere else: its lane is back, where it was.
+    try f.table("found", "time g");
+    recall_mod.locate(&t.app, 0, try f.path("found"));
+    try readAll(&t.app);
+    try expectEqual(0, s.missing.items.len);
+    try expectEqual(3, s.sources.items.len);
+    try expectEqual(3, s.lanes.items.len);
+    try std.testing.expectEqualStrings("g", s.lanes.items[2].source.table.columns[s.lanes.items[2].column].name);
+    // Not the file that was remembered.
+    try expect(!s.lanes.items[2].source.aligned(11).confirmed);
+}
+
+test "reload keeps what still exists, says what doesn't, and what was confirmed stays so" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    try f.table("colvar", "time d1 d2");
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    // Without remembering, as in scripted runs.
+    t.app.openFile(try f.path("run.xyz"));
+    try expect(t.app.doc.?.remembered_as != null);
+    try expectEqual(0, t.app.data.beside.items.len);
+    data_mod.attach(&t.app, try f.path("colvar"));
+    try readAll(&t.app);
+    const s = &t.app.data;
+    try expect(try s.addLane(TestApp.gpa, "d1"));
+    try expect(try s.addLane(TestApp.gpa, "d2"));
+    s.sources.items[0].confirm(11);
+    try t.show(4);
+
+    try f.table("colvar", "time d2 d3");
+    t.app.leave(.reload);
+    try readAll(&t.app);
+    try expectEqual(1, s.sources.items.len);
+    try expectEqual(1, s.lanes.items.len);
+    try std.testing.expectEqualStrings("d2", s.lanes.items[0].source.table.columns[s.lanes.items[0].column].name);
+    try expect(s.sources.items[0].aligned(11).confirmed and !s.sources.items[0].changed);
+    try expectEqual(4, t.app.doc.?.current);
+    try expectEqual(.refusal, t.app.messages.last.?.kind);
+    try expect(std.mem.indexOf(u8, t.app.messages.last.?.text(), "d1 of colvar") != null);
+}
+
+test "remembering that fails says so, and is done with the next" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    try f.table("colvar", "time d1");
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    t.app.keeper = try .init(TestApp.io, TestApp.gpa, try f.path("later/remembered"));
+    t.app.openFile(try f.path("run.xyz"));
+    data_mod.attach(&t.app, try f.path("colvar"));
+    try readAll(&t.app);
+    t.app.closeDocument();
+    try expectEqual(.failure, t.app.messages.last.?.kind);
+    try f.tmp.dir.createDir(TestApp.io, "later", .default_dir);
+    t.app.openFile(try f.path("run.xyz"));
+    try readAll(&t.app);
+    // Still known, from what is pending.
+    try expectEqual(1, t.app.data.sources.items.len);
+    t.app.closeDocument();
+    try expectEqual(0, t.app.keeper.?.pending.items.len);
+    var again: cv.recall.Keeper = try .init(TestApp.io, TestApp.gpa, try f.path("later/remembered"));
+    defer again.deinit();
+    var arena: std.heap.ArenaAllocator = .init(TestApp.gpa);
+    defer arena.deinit();
+    const run = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, try f.path("run.xyz"), arena.allocator());
+    const e = (try again.recall(arena.allocator(), run)).?;
+    try expectEqual(1, e.sources.len);
 }
 
 test "stale values: of edited frames, at once through undo, redo and revert; never saved or copied" {
