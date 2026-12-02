@@ -291,10 +291,11 @@ fn writePyValue(w: *Io.Writer, comptime T: type, v: T) Io.Writer.Error!void {
     }
 }
 
+const sample_atoms = [_]AtomId{ AtomId.fromZero(0), AtomId.fromZero(4), AtomId.fromZero(11) };
+
 /// Canonical sample of every `Command` variant, used by both formatting tests
 /// and the exhaustive CPython round-trip test.
 pub fn sampleForTag(tag: Command.Tag) Command {
-    const sample_atoms = [_]AtomId{ AtomId.fromZero(0), AtomId.fromZero(4), AtomId.fromZero(11) };
     return switch (tag) {
         .open => .{ .open = .{ .path = "dir/with \"quotes\"\nand\\slash.xyz", .discard = true } },
         .save => .{ .save = .{ .path = "out.traj", .what = .range, .range = .{ FrameId.fromZero(1), FrameId.fromZero(9) } } },
