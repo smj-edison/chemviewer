@@ -2576,7 +2576,7 @@ fn rememberLooks(app: *App, held: bool) void {
     defer app.looks_seen = now;
     const seen = app.looks_seen orelse return;
     inline for (@typeInfo(cv.settings.Settings).@"struct".field_names) |name| {
-        if (@field(now, name) != @field(seen, name)) {
+        if (!cv.settings.fieldEql(@field(now, name), @field(seen, name))) {
             @field(app.settings, name) = @field(now, name);
             app.settings_changed = true;
         }

@@ -4,11 +4,42 @@ const std = @import("std");
 const Io = std.Io;
 const bonds = @import("core/bonds.zig");
 
+pub const Path = struct {
+    buf: [512]u8 = @splat(0),
+    len: u16 = 0,
+
+    pub fn of(s: []const u8) Path {
+        var p: Path = .{};
+        if (s.len == 0 or s.len > p.buf.len) return p;
+        // Single-line setting value only.
+        for (s) |ch| if (ch == '\n' or ch == '\r' or ch == 0) return .{};
+        @memcpy(p.buf[0..s.len], s);
+        p.len = @intCast(s.len);
+        return p;
+    }
+
+    pub fn text(p: *const Path) []const u8 {
+        return p.buf[0..p.len];
+    }
+
+    pub fn eql(a: Path, b: Path) bool {
+        return std.mem.eql(u8, a.buf[0..a.len], b.buf[0..b.len]);
+    }
+};
+
+pub fn fieldEql(a: anytype, b: @TypeOf(a)) bool {
+    return if (@TypeOf(a) == Path) a.eql(b) else a == b;
+}
+
 pub const Settings = struct {
     /// Inspector sections that are open.
     file_open: bool = true,
     bonds_open: bool = true,
     display_open: bool = true,
+    /// Console panel state and Python interpreter override (D36).
+    console_open: bool = false,
+    console_verbose: bool = false,
+    python_path: Path = .{},
 
     ui_scale: f32 = 1,
     /// The window as the user left it (D35): its size when not maximized (0 = never
@@ -66,6 +97,8 @@ pub const Settings = struct {
                         if (std.fmt.parseFloat(f32, value)) |v| {
                             if (v >= range[0] and v <= range[1]) @field(s, name) = v;
                         } else |_| {}
+                    } else if (T == Path) {
+                        @field(s, name) = Path.of(std.mem.trim(u8, value, " \t"));
                     } else if (std.meta.stringToEnum(T, value)) |v| @field(s, name) = v;
                 }
             }
@@ -83,7 +116,10 @@ pub const Settings = struct {
         const default: Settings = .{};
         inline for (@typeInfo(Settings).@"struct".field_names) |name| {
             const v = @field(s, name);
-            if (v != @field(default, name)) switch (@TypeOf(v)) {
+            const d = @field(default, name);
+            if (@TypeOf(v) == Path) {
+                if (!v.eql(d)) try w.print("{s}={s}\n", .{ name, v.text() });
+            } else if (v != d) switch (@TypeOf(v)) {
                 bool => try w.print("{s}={d}\n", .{ name, @intFromBool(v) }),
                 f32 => try w.print("{s}={d}\n", .{ name, v }),
                 else => try w.print("{s}={t}\n", .{ name, v }),
@@ -120,4 +156,24 @@ test "settings that can't be read are left at their defaults" {
     try std.testing.expectEqual(Settings{}, Settings.parse(""));
     try std.testing.expectEqual(Settings{ .file_open = false }, Settings.parse("junk\nnew_key=3\r\nbonds_open=maybe\r\nfile_open=0"));
     try std.testing.expectEqual(Settings{}, Settings.parse("ui_scale=0\nsnap=nan\natom_scale=inf\ntheme=blue\nbond_radius=x\n"));
+}
+
+test "console and python_path settings round-trip and ignore invalid paths" {
+    const s: Settings = .{
+        .console_open = true,
+        .console_verbose = true,
+        .python_path = Path.of("/opt/venv/bin/python"),
+    };
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try s.write(&w);
+    try std.testing.expectEqualStrings("console_open=1\nconsole_verbose=1\npython_path=/opt/venv/bin/python\n", w.buffered());
+    const parsed = Settings.parse(w.buffered());
+    try std.testing.expectEqual(s, parsed);
+    try std.testing.expectEqualStrings("/opt/venv/bin/python", parsed.python_path.text());
+
+    // Overlong or multiline paths are rejected safely back to empty default.
+    const too_long: [600]u8 = @splat('a');
+    try std.testing.expectEqualStrings("", Path.of(&too_long).text());
+    try std.testing.expectEqualStrings("", Path.of("bad\npath").text());
 }
