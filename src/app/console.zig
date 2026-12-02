@@ -15,6 +15,8 @@ const py = @import("../python/runtime.zig");
 const App = @import("App.zig");
 const ui = @import("ui.zig");
 const plot_mod = @import("plot.zig");
+const data_mod = @import("data.zig");
+const recall_mod = @import("recall.zig");
 
 pub const Origin = enum { ui, script };
 
@@ -100,6 +102,16 @@ pub fn startRuntime(app: *App) bool {
     return true;
 }
 
+/// Interrupt a running script and drop any parked UI wait.
+pub fn stop(app: *App) void {
+    const s = &app.console;
+    if (s.parked) |p| {
+        if (p == .leave) app.clearLeaving();
+        s.parked = null;
+    }
+    if (s.runtime) |rt| rt.stop();
+}
+
 /// Execute a UI-initiated command on the UI thread (never touches the Python GIL)
 /// and echo it into the Console log.
 pub fn runUi(app: *App, cmd: Command) void {
@@ -141,9 +153,11 @@ pub fn update(app: *App) void {
         s.log.append(if (ch.is_err) .err else .output, trimmed, false) catch {};
     }
 
-    // 2. Check if a parked async operation has finished.
+    // 2. Check if a parked async operation has finished (or was cancelled by Stop).
     if (s.parked) |parked| {
-        if (checkParked(app, parked)) |reply| {
+        if (rt.isCancelRequested() or !rt.isRunning()) {
+            s.parked = null;
+        } else if (checkParked(app, parked)) |reply| {
             s.parked = null;
             rt.deliverReply(reply);
         } else return; // still waiting for async op to finish
@@ -228,10 +242,98 @@ fn handleScriptRequest(app: *App, req: py.Request) DispatchOutcome {
                     if (d.display.real.frame != null and d.display.real.index == idx) return .{ .reply = py.Reply.okNone() };
                     return .{ .park = .{ .goto = .{ .index = idx } } };
                 },
+                .save => |sv| {
+                    const what = resolveSaveWhat(app, sv) catch |e| return .{ .reply = errReply(app, .index, "{t}", .{e}) };
+                    app.messages = .{};
+                    app.startSaving(what, sv.path);
+                    if (app.saving == null) {
+                        if (app.messages.last) |m| return .{ .reply = errReply(app, .runtime, "{s}", .{m.text()}) };
+                        return .{ .reply = errReply(app, .runtime, "Could not start saving", .{}) };
+                    }
+                    return .{ .park = .save };
+                },
+                .open => |op| {
+                    if (!op.discard and (app.session.anyUnsaved() or app.saving != null)) {
+                        const doc_id = app.documents_opened;
+                        app.messages = .{};
+                        app.leaveToOpen(op.path);
+                        if (app.leaving != null) return .{ .park = .{ .leave = .{ .document = doc_id, .kind = .open } } };
+                        if (app.messages.last) |m| if (m.kind == .failure or m.kind == .refusal) return .{ .reply = errReply(app, .runtime, "{s}", .{m.text()}) };
+                        return .{ .reply = py.Reply.okNone() };
+                    }
+                    return .{ .reply = executeCommand(app, cmd, .script) };
+                },
+                .reload => |rl| {
+                    const d = app.doc orelse return .{ .reply = errReply(app, .runtime, "No document is open", .{}) };
+                    if (d.remembered_as == null) return .{ .reply = errReply(app, .runtime, "Current structure has no file on disk to reload", .{}) };
+                    if (!rl.discard and (app.session.anyUnsaved() or app.saving != null)) {
+                        const doc_id = app.documents_opened;
+                        app.messages = .{};
+                        app.leave(.reload);
+                        if (app.leaving != null) return .{ .park = .{ .leave = .{ .document = doc_id, .kind = .reload } } };
+                        return .{ .reply = py.Reply.okNone() };
+                    }
+                    return .{ .reply = executeCommand(app, cmd, .script) };
+                },
+                .close => |cl| {
+                    if (app.doc == null) return .{ .reply = py.Reply.okNone() };
+                    if (!cl.discard and (app.session.anyUnsaved() or app.saving != null)) {
+                        const doc_id = app.documents_opened;
+                        app.messages = .{};
+                        app.leave(.close);
+                        if (app.leaving != null) return .{ .park = .{ .leave = .{ .document = doc_id, .kind = .close } } };
+                        return .{ .reply = py.Reply.okNone() };
+                    }
+                    return .{ .reply = executeCommand(app, cmd, .script) };
+                },
+                .paste => |p| {
+                    const has_frame = if (app.doc) |d| d.display.real.frame != null else false;
+                    if ((p.as_new or !has_frame) and !p.discard and (app.session.anyUnsaved() or app.saving != null)) {
+                        // Validate structure before popping the modal so bad input raises immediately.
+                        var probe = cv.source.openBytes(app.gpa, p.text) catch |e|
+                            return .{ .reply = errReply(app, .value, "Could not parse pasted structure ({t})", .{e}) };
+                        probe.source.deinit(app.io, app.gpa);
+                        const doc_id = app.documents_opened;
+                        app.messages = .{};
+                        app.leaveToPaste(p.text);
+                        if (app.leaving != null) return .{ .park = .{ .leave = .{ .document = doc_id, .kind = .paste } } };
+                        if (app.messages.last) |m| if (m.kind == .failure or m.kind == .refusal) return .{ .reply = errReply(app, .runtime, "{s}", .{m.text()}) };
+                        return .{ .reply = py.Reply.okNone() };
+                    }
+                    return .{ .reply = executeCommand(app, cmd, .script) };
+                },
                 else => return .{ .reply = executeCommand(app, cmd, .script) },
             }
         },
     }
+}
+
+fn resolveSaveWhat(app: *const App, sv: @FieldType(Command, "save")) !cv.saving.What {
+    const d = app.doc orelse return error.NoDocument;
+    const n = d.frameCount();
+    return switch (sv.what) {
+        .frame => blk: {
+            if (sv.frame) |fid| {
+                const idx = fid.toZero() orelse return error.FrameOutOfRange;
+                if (idx >= n) return error.FrameOutOfRange;
+                break :blk .{ .frame = idx };
+            }
+            if (d.display.real.frame == null) return error.NoFrame;
+            break :blk .{ .frame = d.display.real.index };
+        },
+        .unsaved => .unsaved,
+        .all => .all,
+        .range => blk: {
+            if (sv.range) |r| {
+                const a = r[0].toZero() orelse return error.FrameOutOfRange;
+                const b = r[1].toZero() orelse return error.FrameOutOfRange;
+                if (a >= n or b >= n) return error.FrameOutOfRange;
+                break :blk .{ .range = .{ @min(a, b), @max(a, b) } };
+            }
+            const marked = plot_mod.markedRange(app) orelse return error.NoRangeMarked;
+            break :blk .{ .range = marked };
+        },
+    };
 }
 
 fn errReply(app: *App, kind: py.ExcKind, comptime fmt: []const u8, args: anytype) py.Reply {
@@ -242,7 +344,37 @@ fn errReply(app: *App, kind: py.ExcKind, comptime fmt: []const u8, args: anytype
 pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
     _ = origin;
     switch (cmd) {
-        // ---- Navigation & playback (Ticket 03)
+        // ---- File (Ticket 04)
+        .open => |op| {
+            app.messages = .{};
+            if (!app.openFileAs(op.path)) {
+                if (app.messages.last) |m| return errReply(app, .runtime, "{s}", .{m.text()});
+                return errReply(app, .runtime, "Could not open {s}", .{op.path});
+            }
+            return py.Reply.okNone();
+        },
+        .save => |sv| {
+            const what = resolveSaveWhat(app, sv) catch |e| return errReply(app, .index, "{t}", .{e});
+            app.messages = .{};
+            app.startSaving(what, sv.path);
+            if (app.saving == null) {
+                if (app.messages.last) |m| return errReply(app, .runtime, "{s}", .{m.text()});
+                return errReply(app, .runtime, "Could not start saving", .{});
+            }
+            return py.Reply.okNone();
+        },
+        .reload => {
+            const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
+            if (d.remembered_as == null) return errReply(app, .runtime, "Current structure has no file on disk to reload", .{});
+            recall_mod.reload(app);
+            return py.Reply.okNone();
+        },
+        .close => {
+            app.closeDocument();
+            return py.Reply.okNone();
+        },
+
+        // ---- Navigation & playback (Ticket 03 & 05)
         .goto => |g| {
             const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
             const idx = g.frame.toZero() orelse return errReply(app, .index, "Frame index must be >= 1", .{});
@@ -279,12 +411,24 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             app.setLockRotation(l.on);
             return py.Reply.okNone();
         },
+        .mark_range => |mr| {
+            const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
+            const a = mr.start.toZero() orelse return errReply(app, .index, "Frame index must be >= 1", .{});
+            const b = mr.end.toZero() orelse return errReply(app, .index, "Frame index must be >= 1", .{});
+            if (a >= d.frameCount() or b >= d.frameCount()) return errReply(app, .index, "Range out of bounds (1..{d})", .{d.frameCount()});
+            app.timeline.range = .{ @min(a, b), @max(a, b) };
+            app.timeline.range_document = app.documents_opened;
+            return py.Reply.okNone();
+        },
+        .clear_range => {
+            app.timeline.range = null;
+            return py.Reply.okNone();
+        },
 
         // ---- Selection & cuts (Ticket 03)
         .select => |s| {
             const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
             const f = d.display.real.frame orelse return errReply(app, .runtime, "No frame is shown", .{});
-            // Validate all indices before mutating selection (failure path leaves state unchanged).
             for (s.atoms) |a| {
                 const idx = a.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
                 if (idx >= f.len()) return errReply(app, .index, "Atom {d} out of range (1..{d})", .{ idx + 1, f.len() });
@@ -330,7 +474,25 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
 
-        // ---- History (Ticket 03)
+        // ---- Editing (Ticket 04)
+        .set_distance => |e| return applyInternalEdit(app, .{ .distance = .{ e.i, e.j, e.value } }),
+        .set_angle => |e| return applyInternalEdit(app, .{ .angle = .{ e.i, e.j, e.k, e.value } }),
+        .set_dihedral => |e| return applyInternalEdit(app, .{ .dihedral = .{ e.i, e.j, e.k, e.l, e.value } }),
+        .move => |m| return applyRigidEdit(app, .{ .move = m }),
+        .twist => |tw| return applyRigidEdit(app, .{ .twist = tw }),
+        .rotate => |rot| return applyRigidEdit(app, .{ .rotate = rot }),
+        .delete => {
+            app.messages = .{};
+            app.deleteSelectionCore();
+            if (app.messages.last) |m| if (m.kind == .failure or m.kind == .refusal) return errReply(app, .runtime, "{s}", .{m.text()});
+            return py.Reply.okNone();
+        },
+        .paste => |p| return applyPaste(app, p),
+        .revert_frame => {
+            if (app.doc == null) return errReply(app, .runtime, "No document is open", .{});
+            app.revertFrameCore();
+            return py.Reply.okNone();
+        },
         .undo => {
             app.undoCore();
             return py.Reply.okNone();
@@ -340,9 +502,312 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
 
-        // Remaining commands wired in Tickets 04 and 05.
-        inline else => |_, tag| return errReply(app, .runtime, "command '{s}' is not yet implemented", .{@tagName(tag)}),
+        // ---- Diff (Ticket 05)
+        .diff_ref => |dr| {
+            const d = &(app.doc orelse return errReply(app, .runtime, "No document is open", .{}));
+            if (dr.frame) |fid| {
+                const idx = fid.toZero() orelse return errReply(app, .index, "Frame index must be >= 1", .{});
+                if (idx >= d.frameCount()) return errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() });
+                app.setFrame(idx);
+                app.pullFrame();
+            }
+            if (d.display.real.frame == null) return errReply(app, .runtime, "No frame is shown", .{});
+            app.setReferenceCore();
+            return py.Reply.okNone();
+        },
+        .clear_diff => {
+            app.clearDiffCore();
+            return py.Reply.okNone();
+        },
+        .ref_bonds => |rb| {
+            const df = &(app.diff orelse return errReply(app, .runtime, "No diff reference is set", .{}));
+            df.frozen_bonds = rb.on;
+            return py.Reply.okNone();
+        },
+        .overlay => |ov| {
+            const df = &(app.diff orelse return errReply(app, .runtime, "No diff reference is set", .{}));
+            df.overlay = ov.on;
+            return py.Reply.okNone();
+        },
+
+        // ---- Display & camera (Ticket 05)
+        .style => |st| {
+            switch (st.name) {
+                .cel => app.style.shading = .cel,
+                .flat => {
+                    app.style.shading = .flat;
+                    app.style.flat_pop = false;
+                },
+                .flat_pop => {
+                    app.style.shading = .flat;
+                    app.style.flat_pop = true;
+                },
+                .aero => app.style.shading = .aero,
+                .glass => {
+                    app.style.shading = .glass;
+                    app.style.liquid = true;
+                },
+                .glass_solid => {
+                    app.style.shading = .glass;
+                    app.style.liquid = false;
+                },
+            }
+            return py.Reply.okNone();
+        },
+        .theme => |th| {
+            app.style.theme = switch (th.name) {
+                .light => .light,
+                .dark => .dark,
+            };
+            return py.Reply.okNone();
+        },
+        .backdrop => |bd| {
+            switch (bd.name) {
+                .none => app.style.background_pattern = false,
+                .space => {
+                    app.style.background_pattern = true;
+                    app.style.backdrop = .space;
+                },
+                .cells => {
+                    app.style.background_pattern = true;
+                    app.style.backdrop = .cells;
+                },
+            }
+            return py.Reply.okNone();
+        },
+        .atom_numbers => |an| {
+            app.show_atom_numbers = an.on;
+            return py.Reply.okNone();
+        },
+        .fit => {
+            if (app.doc == null) return errReply(app, .runtime, "No document is open", .{});
+            app.requestFitCore();
+            return py.Reply.okNone();
+        },
+        .orbit => |o| {
+            app.camera.orbit(@floatCast(o.dx), @floatCast(o.dy));
+            return py.Reply.okNone();
+        },
+        .pan => |p| {
+            var h: c_int = 900;
+            if (@intFromPtr(app.window) > 4096) _ = c.SDL_GetWindowSize(app.window, null, &h);
+            app.camera.pan(@floatCast(p.dx), @floatCast(p.dy), @floatFromInt(@max(h, 1)));
+            return py.Reply.okNone();
+        },
+        .zoom => |z| {
+            app.camera.zoom(@floatCast(z.steps));
+            return py.Reply.okNone();
+        },
+
+        // ---- Data & timeline (Ticket 05)
+        .attach_data => |ad| {
+            if (app.doc == null) return errReply(app, .runtime, "No document is open", .{});
+            _ = data_mod.add(app, ad.path, null) catch |e| return errReply(app, .runtime, "Could not attach {s}: {t}", .{ ad.path, e });
+            app.data.show_panel = true;
+            return py.Reply.okNone();
+        },
+        .add_lane => |al| {
+            const added = app.data.addLane(app.gpa, al.variable) catch |e| return errReply(app, .runtime, "add_lane failed: {t}", .{e});
+            if (!added) return errReply(app, .value, "No variable named '{s}'", .{al.variable});
+            return py.Reply.okNone();
+        },
+        .set_axis => |sa| {
+            if (app.data.chooseAxis(sa.name)) return py.Reply.okNone();
+            if (std.mem.eql(u8, sa.name, "path") and app.doc != null and app.doc.?.reaction_path != null) {
+                app.data.axis = .path;
+                return py.Reply.okNone();
+            }
+            if (std.mem.eql(u8, sa.name, "frame")) {
+                app.data.axis = null;
+                return py.Reply.okNone();
+            }
+            return errReply(app, .value, "No axis named '{s}'", .{sa.name});
+        },
+        .view_window => |vw| {
+            if (!std.math.isFinite(vw.start) or !std.math.isFinite(vw.end) or vw.start >= vw.end) {
+                return errReply(app, .value, "view_window requires finite start < end", .{});
+            }
+            app.timeline.window = .{ .lo = vw.start - 1, .hi = vw.end - 1 };
+            return py.Reply.okNone();
+        },
     }
+}
+
+const InternalEdit = union(enum) {
+    distance: struct { AtomId, AtomId, f64 },
+    angle: struct { AtomId, AtomId, AtomId, f64 },
+    dihedral: struct { AtomId, AtomId, AtomId, AtomId, f64 },
+};
+
+fn applyInternalEdit(app: *App, edit: InternalEdit) py.Reply {
+    const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
+    const f = d.display.real.frame orelse return errReply(app, .runtime, "No frame is shown", .{});
+    const n = f.len();
+
+    var tx = app.beginEdit() catch |e| return errReply(app, .runtime, "Edit failed: {t}", .{e});
+    defer tx.deinit();
+    var graph = app.drawnGraph() catch |e| return errReply(app, .runtime, "Bond graph failed: {t}", .{e});
+    defer graph.deinit(app.gpa);
+    const p = tx.atoms.positions;
+
+    switch (edit) {
+        .distance => |args| {
+            if (!std.math.isFinite(args[2]) or args[2] <= 0) return errReply(app, .value, "Distance must be positive", .{});
+            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= n or b >= n or a == b) return errReply(app, .index, "Atom indices out of range (1..{d})", .{n});
+            cv.geometry.setDistance(app.gpa, p, graph, a, b, args[2], app.edit_mode) catch |e| return errReply(app, .runtime, "set_distance failed: {t}", .{e});
+        },
+        .angle => |args| {
+            if (!std.math.isFinite(args[3])) return errReply(app, .value, "Angle must be finite", .{});
+            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const c_idx = args[2].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= n or b >= n or c_idx >= n or a == b or b == c_idx or a == c_idx) return errReply(app, .index, "Atom indices out of range (1..{d})", .{n});
+            cv.geometry.setAngle(app.gpa, p, graph, a, b, c_idx, std.math.degreesToRadians(args[3]), app.edit_mode) catch |e| return errReply(app, .runtime, "set_angle failed: {t}", .{e});
+        },
+        .dihedral => |args| {
+            if (!std.math.isFinite(args[4])) return errReply(app, .value, "Dihedral must be finite", .{});
+            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const c_idx = args[2].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const d_idx = args[3].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= n or b >= n or c_idx >= n or d_idx >= n) return errReply(app, .index, "Atom indices out of range (1..{d})", .{n});
+            cv.geometry.setDihedral(app.gpa, p, graph, a, b, c_idx, d_idx, std.math.degreesToRadians(args[4]), app.edit_mode) catch |e| return errReply(app, .runtime, "set_dihedral failed: {t}", .{e});
+        },
+    }
+    _ = app.commitEdit(&tx) catch |e| return errReply(app, .runtime, "Commit failed: {t}", .{e});
+    return py.Reply.okNone();
+}
+
+const RigidEdit = union(enum) {
+    move: @FieldType(Command, "move"),
+    twist: @FieldType(Command, "twist"),
+    rotate: @FieldType(Command, "rotate"),
+};
+
+fn resolveTargetAtoms(app: *App, n: usize, explicit: ?[]const AtomId) ![]u32 {
+    if (explicit) |ids| {
+        const out = try app.gpa.alloc(u32, ids.len);
+        errdefer app.gpa.free(out);
+        for (ids, out) |a, *dst| {
+            const idx = a.toZero() orelse return error.IndexOutOfRange;
+            if (idx >= n) return error.IndexOutOfRange;
+            dst.* = idx;
+        }
+        return out;
+    }
+    const sel = app.selected();
+    if (sel.len > 0) return app.gpa.dupe(u32, sel);
+    const out = try app.gpa.alloc(u32, n);
+    for (out, 0..) |*dst, i| dst.* = @intCast(i);
+    return out;
+}
+
+fn applyRigidEdit(app: *App, edit: RigidEdit) py.Reply {
+    const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
+    const f = d.display.real.frame orelse return errReply(app, .runtime, "No frame is shown", .{});
+    const n = f.len();
+    const explicit_atoms = switch (edit) {
+        .move => |m| m.atoms,
+        .twist => |tw| tw.atoms,
+        .rotate => |r| r.atoms,
+    };
+    const targets = resolveTargetAtoms(app, n, explicit_atoms) catch |e| switch (e) {
+        error.IndexOutOfRange => return errReply(app, .index, "Atom index out of range (1..{d})", .{n}),
+        error.OutOfMemory => return errReply(app, .runtime, "out of memory", .{}),
+    };
+    defer app.gpa.free(targets);
+    if (targets.len == 0) return py.Reply.okNone();
+
+    var tx = app.beginEdit() catch |e| return errReply(app, .runtime, "Edit failed: {t}", .{e});
+    defer tx.deinit();
+    const p = tx.atoms.positions;
+
+    switch (edit) {
+        .move => |m| {
+            const delta: cv.Vec3 = .{ @floatCast(m.delta[0]), @floatCast(m.delta[1]), @floatCast(m.delta[2]) };
+            for (targets) |idx| p[idx] += delta;
+        },
+        .twist => |tw| {
+            if (!std.math.isFinite(tw.degrees)) return errReply(app, .value, "degrees must be finite", .{});
+            const base_idx = if (tw.base) |b| b.toZero() orelse return errReply(app, .index, "base out of range", .{}) else targets[0];
+            if (base_idx >= n) return errReply(app, .index, "base out of range (1..{d})", .{n});
+            const pivot = p[base_idx];
+            const tip = if (tw.grabbed) |g| blk: {
+                const gi = g.toZero() orelse return errReply(app, .index, "grabbed out of range", .{});
+                if (gi >= n) return errReply(app, .index, "grabbed out of range (1..{d})", .{n});
+                break :blk p[gi];
+            } else centroidOf(p, targets);
+            const axis = tip - pivot;
+            if (cv.math.length(axis) < 1e-6) return errReply(app, .value, "Twist axis is degenerate", .{});
+            const q = cv.math.Quat.fromAxisAngle(cv.math.normalize(axis), @floatCast(std.math.degreesToRadians(tw.degrees)));
+            for (targets) |idx| p[idx] = pivot + q.rotate(p[idx] - pivot);
+        },
+        .rotate => |rot| {
+            if (!std.math.isFinite(rot.degrees)) return errReply(app, .value, "degrees must be finite", .{});
+            const axis: cv.Vec3 = .{ @floatCast(rot.axis[0]), @floatCast(rot.axis[1]), @floatCast(rot.axis[2]) };
+            if (cv.math.length(axis) < 1e-6) return errReply(app, .value, "Rotation axis is zero", .{});
+            const pivot: cv.Vec3 = if (rot.pivot) |pv|
+                .{ @floatCast(pv[0]), @floatCast(pv[1]), @floatCast(pv[2]) }
+            else
+                centroidOf(p, targets);
+            const q = cv.math.Quat.fromAxisAngle(cv.math.normalize(axis), @floatCast(std.math.degreesToRadians(rot.degrees)));
+            for (targets) |idx| p[idx] = pivot + q.rotate(p[idx] - pivot);
+        },
+    }
+    _ = app.commitEdit(&tx) catch |e| return errReply(app, .runtime, "Commit failed: {t}", .{e});
+    return py.Reply.okNone();
+}
+
+fn centroidOf(p: []const cv.Vec3, indices: []const u32) cv.Vec3 {
+    var sum: cv.math.Vec3d = @splat(0);
+    for (indices) |idx| sum += @floatCast(p[idx]);
+    return @floatCast(sum / @as(cv.math.Vec3d, @splat(@floatFromInt(indices.len))));
+}
+
+fn applyPaste(app: *App, p: @FieldType(Command, "paste")) py.Reply {
+    var opened = cv.source.openBytes(app.gpa, p.text) catch |e| return errReply(app, .value, "Could not parse pasted structure ({t})", .{e});
+    const has_frame = if (app.doc) |d| d.display.real.frame != null else false;
+    if (!p.as_new and has_frame) {
+        defer opened.source.deinit(app.io, app.gpa);
+        app.appendFragment(opened.source.memory[0]) catch |e| return errReply(app, .runtime, "Paste failed: {t}", .{e});
+        return py.Reply.okNone();
+    }
+    if (!p.discard and (app.session.anyUnsaved() or app.saving != null)) {
+        opened.source.deinit(app.io, app.gpa);
+        return errReply(app, .runtime, "Unsaved edits exist; save first or pass discard=True", .{});
+    }
+    app.install(opened, "script.xyz") catch |e| {
+        opened.source.deinit(app.io, app.gpa);
+        return errReply(app, .runtime, "Paste failed: {t}", .{e});
+    };
+    return py.Reply.okNone();
+}
+
+// -------------------------------------------------- Ticket 06: fast queries
+
+const QueryFrame = struct {
+    frame: cv.Frame,
+    owned: bool,
+    fn deinit(qf: *QueryFrame, gpa: Allocator) void {
+        if (qf.owned) qf.frame.deinit(gpa);
+    }
+};
+
+fn loadFrameForQuery(app: *App, frame_opt: ?FrameId) union(enum) { ok: QueryFrame, err: py.Reply } {
+    const d = app.doc orelse return .{ .err = errReply(app, .runtime, "No document is open", .{}) };
+    if (frame_opt) |fid| {
+        const idx = fid.toZero() orelse return .{ .err = errReply(app, .index, "Frame index must be >= 1", .{}) };
+        if (idx >= d.frameCount()) return .{ .err = errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() }) };
+        if (app.session.current(idx)) |edited| return .{ .ok = .{ .frame = edited, .owned = false } };
+        if (d.display.real.frame) |shown| if (d.display.real.index == idx) return .{ .ok = .{ .frame = shown, .owned = false } };
+        const loaded = d.source.loadFrame(app.io, app.gpa, idx) catch |e|
+            return .{ .err = errReply(app, .runtime, "Could not load frame {d}: {t}", .{ idx + 1, e }) };
+        return .{ .ok = .{ .frame = loaded, .owned = true } };
+    }
+    const shown = d.display.real.frame orelse return .{ .err = errReply(app, .runtime, "No frame is shown", .{}) };
+    return .{ .ok = .{ .frame = shown, .owned = false } };
 }
 
 fn executeQuery(app: *App, q: py.Query) py.Reply {
@@ -361,7 +826,116 @@ fn executeQuery(app: *App, q: py.Query) py.Reply {
             for (sel, list) |a, *dst| dst.* = @intCast(a + 1);
             return .{ .ok = .{ .index_list = list } };
         },
-        inline else => |_, tag| return errReply(app, .runtime, "query '{s}' is not yet implemented", .{@tagName(tag)}),
+        .positions => |p| {
+            var qf = switch (loadFrameForQuery(app, p.frame)) {
+                .ok => |f| f,
+                .err => |e| return e,
+            };
+            defer qf.deinit(app.gpa);
+            const list = app.gpa.alloc([3]f64, qf.frame.len()) catch return errReply(app, .runtime, "out of memory", .{});
+            for (qf.frame.positions, list) |pos, *dst| dst.* = .{ @floatCast(pos[0]), @floatCast(pos[1]), @floatCast(pos[2]) };
+            return .{ .ok = .{ .vec3_list = list } };
+        },
+        .numbers => |p| {
+            var qf = switch (loadFrameForQuery(app, p.frame)) {
+                .ok => |f| f,
+                .err => |e| return e,
+            };
+            defer qf.deinit(app.gpa);
+            const list = app.gpa.alloc(i64, qf.frame.len()) catch return errReply(app, .runtime, "out of memory", .{});
+            for (qf.frame.numbers, list) |z, *dst| dst.* = z;
+            return .{ .ok = .{ .int_list = list } };
+        },
+        .elements => |p| {
+            var qf = switch (loadFrameForQuery(app, p.frame)) {
+                .ok => |f| f,
+                .err => |e| return e,
+            };
+            defer qf.deinit(app.gpa);
+            const list = app.gpa.alloc([]u8, qf.frame.len()) catch return errReply(app, .runtime, "out of memory", .{});
+            var filled: usize = 0;
+            errdefer {
+                for (list[0..filled]) |s| app.gpa.free(s);
+                app.gpa.free(list);
+            }
+            for (qf.frame.numbers, list) |z, *dst| {
+                dst.* = app.gpa.dupe(u8, cv.elements.symbol(z)) catch return errReply(app, .runtime, "out of memory", .{});
+                filled += 1;
+            }
+            return .{ .ok = .{ .str_list = list } };
+        },
+        .energy => |p| {
+            const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
+            if (p.frame) |fid| {
+                const idx = fid.toZero() orelse return errReply(app, .index, "Frame index must be >= 1", .{});
+                if (idx >= d.frameCount()) return errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() });
+                if (app.session.current(idx)) |edited| {
+                    return if (edited.energy) |e| .{ .ok = .{ .float = e } } else py.Reply.okNone();
+                }
+                const e_opt = d.source.loadEnergy(app.io, app.gpa, idx) catch |e|
+                    return errReply(app, .runtime, "Could not load energy for frame {d}: {t}", .{ idx + 1, e });
+                return if (e_opt) |e| .{ .ok = .{ .float = e } } else py.Reply.okNone();
+            }
+            const shown = d.display.real.frame orelse return errReply(app, .runtime, "No frame is shown", .{});
+            return if (shown.energy) |e| .{ .ok = .{ .float = e } } else py.Reply.okNone();
+        },
+        .cell => |p| {
+            var qf = switch (loadFrameForQuery(app, p.frame)) {
+                .ok => |f| f,
+                .err => |e| return e,
+            };
+            defer qf.deinit(app.gpa);
+            const cell = qf.frame.cell orelse return py.Reply.okNone();
+            var out: [3][3]f64 = undefined;
+            for (0..3) |r| {
+                out[r] = .{ @floatCast(cell[r][0]), @floatCast(cell[r][1]), @floatCast(cell[r][2]) };
+            }
+            return .{ .ok = .{ .cell = out } };
+        },
+        .pbc => |p| {
+            var qf = switch (loadFrameForQuery(app, p.frame)) {
+                .ok => |f| f,
+                .err => |e| return e,
+            };
+            defer qf.deinit(app.gpa);
+            return .{ .ok = .{ .pbc = qf.frame.effectivePbc() } };
+        },
+        .distance => |args| {
+            var qf = switch (loadFrameForQuery(app, args.frame)) {
+                .ok => |f| f,
+                .err => |e| return e,
+            };
+            defer qf.deinit(app.gpa);
+            const a = args.i.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args.j.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= qf.frame.len() or b >= qf.frame.len()) return errReply(app, .index, "Atom index out of range (1..{d})", .{qf.frame.len()});
+            return .{ .ok = .{ .float = cv.geometry.distance(qf.frame.positions, a, b) } };
+        },
+        .angle => |args| {
+            var qf = switch (loadFrameForQuery(app, args.frame)) {
+                .ok => |f| f,
+                .err => |e| return e,
+            };
+            defer qf.deinit(app.gpa);
+            const a = args.i.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args.j.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const c_idx = args.k.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= qf.frame.len() or b >= qf.frame.len() or c_idx >= qf.frame.len()) return errReply(app, .index, "Atom index out of range (1..{d})", .{qf.frame.len()});
+            return .{ .ok = .{ .float = std.math.radiansToDegrees(cv.geometry.angle(qf.frame.positions, a, b, c_idx)) } };
+        },
+        .dihedral => |args| {
+            var qf = switch (loadFrameForQuery(app, args.frame)) {
+                .ok => |f| f,
+                .err => |e| return e,
+            };
+            defer qf.deinit(app.gpa);
+            const a = args.i.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args.j.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const c_idx = args.k.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const d_idx = args.l.toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= qf.frame.len() or b >= qf.frame.len() or c_idx >= qf.frame.len() or d_idx >= qf.frame.len()) return errReply(app, .index, "Atom index out of range (1..{d})", .{qf.frame.len()});
+            return .{ .ok = .{ .float = std.math.radiansToDegrees(cv.geometry.dihedral(qf.frame.positions, a, b, c_idx, d_idx)) } };
+        },
     }
 }
 
@@ -423,7 +997,7 @@ pub fn draw(app: *App, timeline_h: f32) void {
     const running = if (s.runtime) |rt| rt.isRunning() else false;
     c.igSameLine(0, fs * 0.6);
     if (running) {
-        if (c.igSmallButton("Stop")) if (s.runtime) |rt| rt.stop();
+        if (c.igSmallButton("Stop")) stop(app);
         c.igSameLine(0, fs * 0.4);
         ui.textDisabled("Running...", .{});
     } else if (s.runtime != null) {

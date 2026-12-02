@@ -8,6 +8,7 @@ const ui = @import("ui.zig");
 const App = @import("App.zig");
 const lanes = @import("lanes.zig");
 const data_mod = @import("data.zig");
+const console_mod = @import("console.zig");
 const Window = cv.window.Window;
 pub const Axis = cv.axis.Axis;
 const Coordinate = cv.axis.Coordinate;
@@ -433,7 +434,10 @@ fn axisMenu(app: *App, n: usize) void {
     if (!c.igBeginPopup("choose", 0)) return;
     defer c.igEndPopup();
     const s = &app.data;
-    if (c.igSelectable_Bool("frame", s.axis == null, 0, ui.v2(0, 0))) s.axis = null;
+    if (c.igSelectable_Bool("frame", s.axis == null, 0, ui.v2(0, 0))) {
+        s.axis = null;
+        console_mod.echoUi(app, .{ .set_axis = .{ .name = "frame" } }, false);
+    }
     if (app.doc.?.reaction_path) |p| {
         var line: [128]u8 = undefined;
         var why: [64]u8 = undefined;
@@ -444,7 +448,10 @@ fn axisMenu(app: *App, n: usize) void {
             if (refused) |r| r.write(&why) else "",
         }) catch "";
         const chosen = if (s.axis) |x| x == .path else false;
-        if (c.igSelectable_Bool(words.ptr, chosen, if (refused != null) c.ImGuiSelectableFlags_Disabled else 0, ui.v2(0, 0))) s.axis = .path;
+        if (c.igSelectable_Bool(words.ptr, chosen, if (refused != null) c.ImGuiSelectableFlags_Disabled else 0, ui.v2(0, 0))) {
+            s.axis = .path;
+            console_mod.echoUi(app, .{ .set_axis = .{ .name = "path" } }, false);
+        }
     }
     for (s.sources.items, 0..) |a, i| {
         c.igPushID_Int(@intCast(i));
@@ -467,7 +474,10 @@ fn axisMenu(app: *App, n: usize) void {
             }) catch continue;
             const chosen = if (s.axis) |x| x == .variable and x.variable.source == a and x.variable.column == k else false;
             const flags: c_int = if (refused != null) c.ImGuiSelectableFlags_Disabled else 0;
-            if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) s.axis = .{ .variable = .{ .source = a, .column = k } };
+            if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) {
+                s.axis = .{ .variable = .{ .source = a, .column = k } };
+                console_mod.echoUi(app, .{ .set_axis = .{ .name = col.name } }, false);
+            }
         }
     }
 }
@@ -727,8 +737,15 @@ fn plot(app: *App, d: *App.Document) void {
     } else {
         app.plot_drag = null;
         // Shift+click without a drag marks nothing.
-        if (s.range_from != null) if (s.range) |r| if (r[0] == r[1]) {
-            s.range = null;
+        if (s.range_from != null) if (s.range) |r| {
+            if (r[0] == r[1]) {
+                s.range = null;
+            } else {
+                console_mod.echoUi(app, .{ .mark_range = .{
+                    .start = cv.commands.FrameId.fromZero(r[0]),
+                    .end = cv.commands.FrameId.fromZero(r[1]),
+                } }, false);
+            }
         };
         s.range_from = null;
     }
@@ -917,7 +934,7 @@ fn rangeMenu(app: *App, axis: Axis) void {
     const r = markedRange(app) orelse return c.igCloseCurrentPopup();
     ui.textDisabled("Frames {d} to {d}", .{ r[0] + 1, r[1] + 1 });
     if (c.igMenuItem_Bool("Save range...", null, false, true)) app.saveDialogFor(.{ .range = r });
-    if (c.igMenuItem_Bool("Clear range", "Esc", false, true)) s.range = null;
+    if (c.igMenuItem_Bool("Clear range", "Esc", false, true)) console_mod.runUi(app, .{ .clear_range = .{} });
 }
 
 /// What frame `i` is called in its file, read when it is first asked for.

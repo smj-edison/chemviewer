@@ -7,6 +7,7 @@ const cv = @import("chemviewer");
 const ui = @import("ui.zig");
 const App = @import("App.zig");
 const recall_mod = @import("recall.zig");
+const console_mod = @import("console.zig");
 const Attached = cv.attached.Attached;
 const Scale = cv.scale.Scale;
 
@@ -209,6 +210,7 @@ pub fn attach(app: *App, path: []const u8) void {
     _ = add(app, path, null) catch |e| return tellNotAttached(app, name, e);
     app.data.show_panel = true;
     app.inform("Attached {s}", .{name});
+    console_mod.echoUi(app, .{ .attach_data = .{ .path = path } }, false);
 }
 
 /// Why `add` didn't attach the file called `name`.
@@ -670,7 +672,10 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
     var buf: [256]u8 = undefined;
     const label = (if (a.unitOf(k)) |u| ui.printZ(&buf, "{s} ({s})", .{ name, u }) else ui.printZ(&buf, "{s}", .{name})) catch "?";
     var on = s.laneOf(a, k) != null;
-    if (c.igCheckbox(label.ptr, &on)) s.toggleLane(app.gpa, a, k) catch |e| app.fail("Could not show {s}: {t}", .{ name, e });
+    if (c.igCheckbox(label.ptr, &on)) {
+        s.toggleLane(app.gpa, a, k) catch |e| app.fail("Could not show {s}: {t}", .{ name, e });
+        if (on) console_mod.echoUi(app, .{ .add_lane = .{ .variable = a.table.columns[k].name } }, false);
+    }
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());
         _ = c.igCheckbox("dots##switch", &s.lanes.items[i].points);

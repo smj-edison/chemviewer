@@ -268,6 +268,12 @@ pub const Runtime = struct {
         return rt.running or rt.pending_job != null;
     }
 
+    pub fn isCancelRequested(rt: *Runtime) bool {
+        rt.mutex.lockUncancelable(rt.io);
+        defer rt.mutex.unlock(rt.io);
+        return rt.cancel_requested;
+    }
+
     pub fn lastJobFailed(rt: *Runtime) bool {
         rt.mutex.lockUncancelable(rt.io);
         defer rt.mutex.unlock(rt.io);
@@ -285,6 +291,10 @@ pub const Runtime = struct {
         rt.mutex.lockUncancelable(rt.io);
         defer rt.mutex.unlock(rt.io);
         if (rt.running or rt.pending_job != null) return error.Busy;
+        if (rt.pending_reply) |*old| {
+            old.deinit(rt.gpa);
+            rt.pending_reply = null;
+        }
         rt.cancel_requested = false;
         rt.last_job_failed = false;
         rt.pending_job = .{ .code = owned_code, .mode = mode, .filename = owned_file };

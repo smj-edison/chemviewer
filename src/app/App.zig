@@ -197,6 +197,7 @@ fn deinitState(app: *App) void {
     if (app.keeper) |*k| k.deinit();
     app.data.deinit(app.gpa);
     app.session.deinit();
+    app.clearLeaving();
     app.picks.deinit(app.gpa);
     app.lasso_points.deinit(app.gpa);
 }
@@ -247,7 +248,7 @@ pub fn closeDocument(app: *App) void {
     app.playing = false;
     app.interp_t = 0;
     app.rest = null;
-    app.clearDiff();
+    app.clearDiffCore();
     var d = app.doc orelse return;
     d.stream.deinit();
     app.gpa.destroy(d.stream);
@@ -293,7 +294,7 @@ fn openFileInner(app: *App, path: []const u8) !void {
 
 /// Make `opened` the current document (takes ownership of its source).
 /// `path` is used for display and save suggestions.
-fn install(app: *App, opened: cv.source.Opened, path: []const u8) !void {
+pub fn install(app: *App, opened: cv.source.Opened, path: []const u8) !void {
     const gpa = app.gpa;
     if (opened.source.frameCount() == 0) return error.NoFrames;
     const src = try gpa.create(cv.source.Source);
@@ -448,7 +449,7 @@ fn pasteXyzInner(app: *App, as_new: bool) !void {
 /// Append `frag` to the shown frame (one geometry step). If it would overlap the
 /// existing atoms, it is moved beside the structure (to the right on screen).
 /// The new atoms become the selection.
-fn appendFragment(app: *App, frag: Frame) !void {
+pub fn appendFragment(app: *App, frag: Frame) !void {
     const gpa = app.gpa;
     var edit = try app.beginEdit();
     defer edit.deinit();
@@ -773,6 +774,10 @@ pub fn blendTime(app: *const App) f32 {
 /// Fit the selection, or everything if nothing is selected, once every panel has been
 /// drawn, so that it knows what they cover.
 pub fn requestFit(app: *App) void {
+    console_mod.runUi(app, .{ .fit = .{} });
+}
+
+pub fn requestFitCore(app: *App) void {
     if (app.doc) |*d| {
         d.needs_fit = true;
         d.fit_selection = true;
@@ -894,6 +899,10 @@ fn rebuildScene(app: *App) !void {
 // ------------------------------------------------------------ diff
 
 pub fn setReference(app: *App) void {
+    console_mod.runUi(app, .{ .diff_ref = .{} });
+}
+
+pub fn setReferenceCore(app: *App) void {
     const d = app.doc orelse return;
     const f = d.display.real.frame orelse return;
     const index = d.display.real.index;
@@ -909,6 +918,10 @@ pub fn setReference(app: *App) void {
 }
 
 pub fn clearDiff(app: *App) void {
+    console_mod.runUi(app, .{ .clear_diff = .{} });
+}
+
+pub fn clearDiffCore(app: *App) void {
     var df = app.diff orelse return;
     app.diff = null;
     // Without the diff, the lock starts again at the current frame.
@@ -1086,8 +1099,10 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 var h: c_int = 0;
                 _ = c.SDL_GetWindowSize(app.window, null, &h);
                 app.camera.pan(m.xrel, m.yrel, @floatFromInt(h));
+                console_mod.echoUi(app, .{ .pan = .{ .dx = m.xrel, .dy = m.yrel } }, true);
             } else if (left) {
                 app.camera.orbit(m.xrel, m.yrel);
+                console_mod.echoUi(app, .{ .orbit = .{ .dx = m.xrel, .dy = m.yrel } }, true);
             } else if (right) {
                 app.camera.roll(m.xrel);
                 app.camera.dragZoom(m.yrel);
@@ -1096,7 +1111,11 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
         c.SDL_EVENT_MOUSE_WHEEL => {
             // Zooming goes by the hand: up is in, natural scrolling or not.
             const up = if (ev.wheel.direction == c.SDL_MOUSEWHEEL_FLIPPED) -ev.wheel.y else ev.wheel.y;
-            if (!want_mouse) return app.camera.zoom(up);
+            if (!want_mouse) {
+                app.camera.zoom(up);
+                console_mod.echoUi(app, .{ .zoom = .{ .steps = up } }, true);
+                return;
+            }
             app.timeline.wheel.x += ev.wheel.x;
             app.timeline.wheel.y += ev.wheel.y;
             app.timeline.wheel.up += up;
@@ -1123,10 +1142,10 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 c.SDLK_ESCAPE => if (app.drag != null) {
                     app.endDrag(false);
                 } else if (app.timeline.hovered and plot_mod.markedRange(app) != null) {
-                    app.timeline.range = null;
+                    console_mod.runUi(app, .{ .clear_range = .{} });
                 } else app.deselect(),
                 c.SDLK_DELETE, c.SDLK_BACKSPACE => app.deleteSelection(),
-                c.SDLK_N => app.show_atom_numbers = !app.show_atom_numbers,
+                c.SDLK_N => console_mod.runUi(app, .{ .atom_numbers = .{ .on = !app.show_atom_numbers } }),
                 c.SDLK_SPACE => app.togglePlay(),
                 c.SDLK_RIGHT, c.SDLK_PERIOD => app.keyFrame(d.current + 1, held),
                 c.SDLK_LEFT, c.SDLK_COMMA => app.stepBack(held),
@@ -1434,7 +1453,7 @@ fn bondsOf(app: *App, atoms: *cv.display.BondedAtoms) []const cv.bonds.Bond {
 /// Connectivity used for moving groups and selecting molecules: exactly the
 /// bonds that are drawn, so what moves together is what looks connected,
 /// minus the bonds the user cut.
-fn drawnGraph(app: *App) !cv.geometry.Graph {
+pub fn drawnGraph(app: *App) !cv.geometry.Graph {
     const d = &(app.doc orelse return error.NoDocument);
     const f = d.display.real.frame orelse return error.NoDocument;
     var drawn: std.ArrayList(cv.bonds.Bond) = .empty;
@@ -1692,6 +1711,43 @@ fn dragMotion(app: *App, x: f32, y: f32, dx: f32, dy: f32) void {
     app.unlockRotation();
     dr.apply(edit.atoms.positions, axes[2]);
     app.showDragged(edit.atoms);
+    if (app.console.log.verbose) echoDrag(app, dr.*, true);
+}
+
+fn echoDrag(app: *App, dr: drag_mod.Drag, verbose_step: bool) void {
+    const atoms = app.gpa.alloc(cv.commands.AtomId, dr.group.len) catch return;
+    defer app.gpa.free(atoms);
+    for (dr.group, atoms) |idx, *dst| dst.* = cv.commands.AtomId.fromZero(idx);
+    switch (dr.kind) {
+        .translate => console_mod.echoUi(app, .{ .move = .{
+            .delta = .{ @floatCast(dr.offset[0]), @floatCast(dr.offset[1]), @floatCast(dr.offset[2]) },
+            .atoms = atoms,
+        } }, verbose_step),
+        .twist => console_mod.echoUi(app, .{ .twist = .{
+            .degrees = std.math.radiansToDegrees(@as(f64, dr.twist)),
+            .base = if (dr.pivot) |pv| cv.commands.AtomId.fromZero(pv) else null,
+            .grabbed = cv.commands.AtomId.fromZero(dr.handle),
+            .atoms = atoms,
+        } }, verbose_step),
+        .rotate => {
+            var q = dr.rotation.normalized();
+            if (q.w < 0) {
+                q.x = -q.x;
+                q.y = -q.y;
+                q.z = -q.z;
+                q.w = -q.w;
+            }
+            const sin_half = @sqrt(@as(f64, q.x) * q.x + @as(f64, q.y) * q.y + @as(f64, q.z) * q.z);
+            if (sin_half <= 1e-6) return;
+            const degrees = std.math.radiansToDegrees(2.0 * std.math.atan2(sin_half, @as(f64, q.w)));
+            console_mod.echoUi(app, .{ .rotate = .{
+                .axis = .{ @as(f64, q.x) / sin_half, @as(f64, q.y) / sin_half, @as(f64, q.z) / sin_half },
+                .degrees = degrees,
+                .pivot = .{ @floatCast(dr.center[0]), @floatCast(dr.center[1]), @floatCast(dr.center[2]) },
+                .atoms = atoms,
+            } }, verbose_step);
+        },
+    }
 }
 
 /// Show the dragged frame with the positions of these atoms. Whatever puts
@@ -1715,7 +1771,8 @@ fn endDrag(app: *App, commit: bool) void {
     if (!commit) app.aborted_button = app.drag_button;
     if (commit and dr.moved) {
         // Whether it changed anything is seen, and isn't said (D17).
-        _ = app.commitEdit(&edit) catch |e| return app.fail("Move failed: {t}", .{e});
+        const changed = app.commitEdit(&edit) catch |e| return app.fail("Move failed: {t}", .{e});
+        if (changed) echoDrag(app, dr, false);
     }
 }
 
@@ -1764,7 +1821,30 @@ fn applyEditInner(app: *App, edit: Edit) !void {
         .angle => |v| if (sel.len == 3) try cv.geometry.setAngle(gpa, p, graph, sel[0], sel[1], sel[2], v, app.edit_mode),
         .dihedral => |v| if (sel.len == 4) try cv.geometry.setDihedral(gpa, p, graph, sel[0], sel[1], sel[2], sel[3], v, app.edit_mode),
     }
-    if (!try app.commitEdit(&tx)) app.refuse("Nothing to change", .{});
+    if (!try app.commitEdit(&tx)) {
+        app.refuse("Nothing to change", .{});
+        return;
+    }
+    switch (edit) {
+        .distance => |v| if (sel.len == 2) console_mod.echoUi(app, .{ .set_distance = .{
+            .i = cv.commands.AtomId.fromZero(sel[0]),
+            .j = cv.commands.AtomId.fromZero(sel[1]),
+            .value = v,
+        } }, false),
+        .angle => |v| if (sel.len == 3) console_mod.echoUi(app, .{ .set_angle = .{
+            .i = cv.commands.AtomId.fromZero(sel[0]),
+            .j = cv.commands.AtomId.fromZero(sel[1]),
+            .k = cv.commands.AtomId.fromZero(sel[2]),
+            .value = std.math.radiansToDegrees(v),
+        } }, false),
+        .dihedral => |v| if (sel.len == 4) console_mod.echoUi(app, .{ .set_dihedral = .{
+            .i = cv.commands.AtomId.fromZero(sel[0]),
+            .j = cv.commands.AtomId.fromZero(sel[1]),
+            .k = cv.commands.AtomId.fromZero(sel[2]),
+            .l = cv.commands.AtomId.fromZero(sel[3]),
+            .value = std.math.radiansToDegrees(v),
+        } }, false),
+    }
 }
 
 /// Get ready to change or save the shown frame: abort a drag, and pause playback on
@@ -1781,7 +1861,7 @@ fn stopForEdit(app: *App) void {
 }
 
 /// Every transaction on the shown frame starts here.
-fn beginEdit(app: *App) !cv.edit.Transaction {
+pub fn beginEdit(app: *App) !cv.edit.Transaction {
     app.stopForEdit();
     const d = &(app.doc orelse return error.NoDocument);
     return app.session.begin(d.display.real.index, d.display.real.frame orelse return error.NoDocument);
@@ -1789,7 +1869,7 @@ fn beginEdit(app: *App) !cv.edit.Transaction {
 
 /// Commit an edit of the shown frame and show it. On error the frame is as it
 /// was.
-fn commitEdit(app: *App, edit: *cv.edit.Transaction) !bool {
+pub fn commitEdit(app: *App, edit: *cv.edit.Transaction) !bool {
     return app.commitKeeping(edit, null);
 }
 
@@ -1854,6 +1934,10 @@ fn showSessionChange(app: *App, index: usize) void {
 
 /// Delete the selected atoms from the current frame (undoable).
 pub fn deleteSelection(app: *App) void {
+    console_mod.runUi(app, .{ .delete = .{} });
+}
+
+pub fn deleteSelectionCore(app: *App) void {
     app.deleteSelectionInner() catch |e| app.fail("Delete failed: {t}", .{e});
 }
 
@@ -1949,6 +2033,10 @@ pub fn historyKey(key: c.SDL_Keycode, mod: c.SDL_Keymod) ?HistoryKey {
 
 /// Make the shown frame its file frame again (one geometry step).
 pub fn revertFrame(app: *App) void {
+    console_mod.runUi(app, .{ .revert_frame = .{} });
+}
+
+pub fn revertFrameCore(app: *App) void {
     const d = &(app.doc orelse return);
     app.endDrag(false);
     if (!app.session.isEdited(d.display.real.index)) return;
@@ -2043,7 +2131,7 @@ pub fn saveFrame(app: *App, path: []const u8) void {
     while (app.saving != null) app.saveSome(1);
 }
 
-fn startSaving(app: *App, what: cv.saving.What, path: []const u8) void {
+pub fn startSaving(app: *App, what: cv.saving.What, path: []const u8) void {
     app.startSavingAs(what, path, cv.saving.formatForPath(path, .xyz));
 }
 
@@ -2073,7 +2161,7 @@ fn saveSome(app: *App, budget: f64) void {
         const name = std.fs.path.basename(s.path);
         const done = s.step() catch |e| {
             app.fail("Could not save {s}: {t}", .{ name, e });
-            app.leaving = null; // it may have been waiting for this
+            app.clearLeaving(); // it may have been waiting for this
             return app.stopSaving();
         };
         if (done) {
@@ -2100,16 +2188,25 @@ pub const Leaving = union(enum) {
     close,
     /// Opens that file.
     open: struct { buf: [4096]u8, len: usize },
-    /// Pastes as a new structure.
+    /// Pastes as a new structure from clipboard.
     paste,
+    /// Pastes explicit text as a new structure (from Python `cv.paste(..., as_new=True)`).
+    paste_text: []u8,
     /// Reads the file and its data again.
     reload,
 };
+
+pub fn clearLeaving(app: *App) void {
+    const old = app.leaving orelse return;
+    app.leaving = null;
+    if (old == .paste_text) app.gpa.free(old.paste_text);
+}
 
 /// Do that, after asking if there are unsaved edits or a save isn't finished.
 /// While a question is up, the last one asked for counts.
 pub fn leave(app: *App, to: Leaving) void {
     app.endDrag(false);
+    app.clearLeaving();
     app.leaving = to;
     if (!app.session.anyUnsaved() and app.saving == null) app.leaveNow();
 }
@@ -2121,6 +2218,11 @@ pub fn leaveToOpen(app: *App, path: []const u8) void {
     app.leave(to);
 }
 
+pub fn leaveToPaste(app: *App, text: []const u8) void {
+    const owned = app.gpa.dupe(u8, text) catch return app.fail("Paste failed: OutOfMemory", .{});
+    app.leave(.{ .paste_text = owned });
+}
+
 /// Esc while the question is up: stops a save if there is one, else cancels.
 fn leaveEsc(app: *App) void {
     if (app.saving != null) {
@@ -2128,7 +2230,7 @@ fn leaveEsc(app: *App) void {
         // With nothing left to ask, going on would look like leaving by Esc.
         if (app.session.anyUnsaved()) return;
     }
-    app.leaving = null;
+    app.clearLeaving();
 }
 
 /// Without asking.
@@ -2140,6 +2242,14 @@ fn leaveNow(app: *App) void {
         .close => app.closeDocument(),
         .open => |path| app.openFile(path.buf[0..path.len]),
         .paste => app.pasteXyz(true),
+        .paste_text => |text| {
+            defer app.gpa.free(text);
+            var opened = cv.source.openBytes(app.gpa, text) catch |e| return app.fail("Paste failed: {t}", .{e});
+            app.install(opened, "script.xyz") catch |e| {
+                opened.source.deinit(app.io, app.gpa);
+                return app.fail("Paste failed: {t}", .{e});
+            };
+        },
         .reload => recall_mod.reload(app),
     }
 }
@@ -2201,7 +2311,7 @@ fn leaveQuestion(app: *App) void {
     c.igSameLine(0, -1);
     if (c.igButton("Cancel", ui.v2(0, 0))) {
         c.igCloseCurrentPopup();
-        app.leaving = null;
+        app.clearLeaving();
     }
 }
 
@@ -2299,7 +2409,10 @@ fn menuBar(app: *App) void {
             const why: [:0]const u8 = if (has_cell) "Draw the periodic box that repeats to fill space." else "This frame has no unit cell.";
             _ = c.igSetTooltip("%s", why.ptr);
         }
-        _ = c.igMenuItem_BoolPtr("Atom numbers", "N", &app.show_atom_numbers, true);
+        var atom_nums = app.show_atom_numbers;
+        if (c.igMenuItem_BoolPtr("Atom numbers", "N", &atom_nums, true)) {
+            console_mod.runUi(app, .{ .atom_numbers = .{ .on = atom_nums } });
+        }
         _ = c.igMenuItem_BoolPtr("Element labels", null, &app.show_element_labels, true);
         ui.tooltip("Show element symbols on atoms whose colour could be mistaken for another element in the structure (the rarer of the two).");
         const fit_label: [:0]const u8 = if (app.selected().len > 0) "Fit to selection" else "Fit to view";
@@ -2445,27 +2558,33 @@ fn bondsSection(app: *App) void {
 
 fn displaySection(app: *App) void {
     var theme: c_int = @backingInt(app.style.theme);
+    const theme_before = theme;
     _ = c.igRadioButton_IntPtr("Light", &theme, 0);
     c.igSameLine(0, -1);
     _ = c.igRadioButton_IntPtr("Dark", &theme, 1);
-    app.style.theme = @fromBackingInt(@intCast(theme));
+    if (theme != theme_before) {
+        console_mod.runUi(app, .{ .theme = .{ .name = if (theme == 0) .light else .dark } });
+    }
     inline for (.{
-        .{ "Cel", Renderer.Shading.cel, false, "Toon bands with outlines." },
-        .{ "Flat", .flat, false, "Inspired by Kurzgesagt's flat illustrations: solid colours, flat drop shadows, depth shown by fading into the background." },
-        .{ "Flat+", .flat, true, "Flat, with blurred drop shadows and a thin dark outline, so the molecule stands out more." },
-        .{ "Aero", .aero, false, "Glossy, in the spirit of Frutiger Aero: glassy atoms with highlight caps." },
-        .{ "Glass", .glass, false, "Experimental: liquid glass. Translucent tinted glass atoms and bonds that refract whatever is behind them, other glass included, with bright rims." },
+        .{ "Cel", Renderer.Shading.cel, false, cv.commands.Style.cel, "Toon bands with outlines." },
+        .{ "Flat", .flat, false, .flat, "Inspired by Kurzgesagt's flat illustrations: solid colours, flat drop shadows, depth shown by fading into the background." },
+        .{ "Flat+", .flat, true, .flat_pop, "Flat, with blurred drop shadows and a thin dark outline, so the molecule stands out more." },
+        .{ "Aero", .aero, false, .aero, "Glossy, in the spirit of Frutiger Aero: glassy atoms with highlight caps." },
+        .{ "Glass", .glass, false, .glass, "Experimental: liquid glass. Translucent tinted glass atoms and bonds that refract whatever is behind them, other glass included, with bright rims." },
     }, 0..) |o, i| {
         if (i > 0) ui.sameLineIfFits(o[0]);
         const plus = app.style.shading == .flat and app.style.flat_pop;
         if (c.igRadioButton_Bool(o[0], app.style.shading == o[1] and plus == o[2])) {
-            app.style.shading = o[1];
-            app.style.flat_pop = o[2];
+            const cmd_style: cv.commands.Style = if (o[3] == .glass and !app.style.liquid) .glass_solid else o[3];
+            console_mod.runUi(app, .{ .style = .{ .name = cmd_style } });
         }
-        ui.tooltip(o[3]);
+        ui.tooltip(o[4]);
     }
     if (app.style.shading == .glass) {
-        _ = c.igCheckbox("Liquid", &app.style.liquid);
+        var liq = app.style.liquid;
+        if (c.igCheckbox("Liquid", &liq)) {
+            console_mod.runUi(app, .{ .style = .{ .name = if (liq) .glass else .glass_solid } });
+        }
         ui.tooltip("Bonds flow into the atoms, like drops of liquid glass, instead of separate balls and sticks.");
     }
     if (app.style.shading == .cel) {
@@ -2474,18 +2593,19 @@ fn displaySection(app: *App) void {
     c.igAlignTextToFramePadding();
     ui.text("Background", .{});
     c.igSameLine(0, -1);
-    if (c.igRadioButton_Bool("None", !app.style.background_pattern)) app.style.background_pattern = false;
+    if (c.igRadioButton_Bool("None", !app.style.background_pattern)) {
+        console_mod.runUi(app, .{ .backdrop = .{ .name = .none } });
+    }
     ui.tooltip("Plain solid colour.");
     inline for (.{
-        .{ "Space", .space, "Glowing bokeh, haze and sparkle stars, out of focus; turns with the camera." },
-        .{ "Cells", .cells, "Blobs with membranes and nuclei, out of focus as if seen up close; turns with the camera." },
+        .{ "Space", .space, cv.commands.Backdrop.space, "Glowing bokeh, haze and sparkle stars, out of focus; turns with the camera." },
+        .{ "Cells", .cells, .cells, "Blobs with membranes and nuclei, out of focus as if seen up close; turns with the camera." },
     }) |o| {
         c.igSameLine(0, -1);
         if (c.igRadioButton_Bool(o[0], app.style.background_pattern and app.style.backdrop == o[1])) {
-            app.style.background_pattern = true;
-            app.style.backdrop = o[1];
+            console_mod.runUi(app, .{ .backdrop = .{ .name = o[2] } });
         }
-        ui.tooltip(o[2]);
+        ui.tooltip(o[3]);
     }
     if (app.style.background_pattern) {
         _ = c.igSliderFloat("Background blur", &app.style.background_blur, 0, 2.5, "%.2f", 0);
@@ -2787,10 +2907,12 @@ fn diffPanel(app: *App) void {
         return;
     }
     // What of the reference is drawn: both start off.
-    _ = c.igCheckbox("Overlay", &df.overlay);
+    var ov = df.overlay;
+    if (c.igCheckbox("Overlay", &ov)) console_mod.runUi(app, .{ .overlay = .{ .on = ov } });
     ui.tooltip("Draw the reference frame over the current one, lined up with it.");
     c.igSameLine(0, fs);
-    _ = c.igCheckbox("Bonds of the reference", &df.frozen_bonds);
+    var rb = df.frozen_bonds;
+    if (c.igCheckbox("Bonds of the reference", &rb)) console_mod.runUi(app, .{ .ref_bonds = .{ .on = rb } });
     ui.tooltip("Draw the reference frame's bonds on every frame, in the colours they had there: only their length and direction follow the atoms. Shows whether the bonds from before still make sense. Moving and selecting go by them too.");
     if (df.overlay) {
         inline for (.{ .{ "reference", reference_color }, .{ "current", current_color } }, 0..) |o, k| {
@@ -6110,4 +6232,300 @@ test "a drag grabs the atom that was drawn under the cursor" {
     try expectEqual(0, t.app.doc.?.display.real.index);
     const drag = t.app.drag orelse return error.TestUnexpectedResult;
     try expectEqual(1, drag.handle);
+}
+
+fn pumpPython(t: *TestApp) !void {
+    while (t.app.console.busy()) {
+        console_mod.update(&t.app);
+        t.app.pullFrame();
+        if (t.app.saving != null) t.app.saveSome(0.05);
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // Drain any final output emitted right before the worker became idle.
+    console_mod.update(&t.app);
+}
+
+fn runPython(t: *TestApp, script: []const u8) !void {
+    try expect(console_mod.startRuntime(&t.app));
+    try t.app.console.runtime.?.submit(script, .file, "<test>");
+    try pumpPython(t);
+    if (t.app.console.runtime.?.lastJobFailed()) {
+        for (t.app.console.log.entries.items) |e| {
+            if (e.kind == .err) std.debug.print("PY ERR: {s}\n", .{e.text});
+        }
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "Ticket 04: Python editing commands, undo parity, save, streamed goto, modals, and Stop" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Build a multi-frame trajectory file on disk to test streamed goto, reload, and save.
+    var traj_path_buf: [256]u8 = undefined;
+    const traj_path = try std.fmt.bufPrint(&traj_path_buf, ".zig-cache/tmp/{s}/multi.xyz", .{&tmp.sub_path});
+    var xyz_out_buf: [256]u8 = undefined;
+    const xyz_out = try std.fmt.bufPrint(&xyz_out_buf, ".zig-cache/tmp/{s}/saved.xyz", .{&tmp.sub_path});
+    var ase_out_buf: [256]u8 = undefined;
+    const ase_out = try std.fmt.bufPrint(&ase_out_buf, ".zig-cache/tmp/{s}/saved.traj", .{&tmp.sub_path});
+
+    const multi_xyz =
+        \\4
+        \\E = -10.5
+        \\C 0.0 0.0 0.0
+        \\C 1.5 0.0 0.0
+        \\C 2.5 1.0 0.0
+        \\C 2.5 1.0 1.5
+        \\4
+        \\E = -9.25
+        \\C 0.0 0.0 0.0
+        \\C 1.8 0.0 0.0
+        \\C 2.8 1.0 0.0
+        \\C 2.8 1.0 1.5
+        \\4
+        \\E = -8.0
+        \\C 0.0 0.0 0.0
+        \\C 2.1 0.0 0.0
+        \\C 3.1 1.0 0.0
+        \\C 3.1 1.0 1.5
+        \\
+    ;
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "multi.xyz", .data = multi_xyz });
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    try expect(t.app.openFileAs(traj_path));
+    try t.show(0);
+
+    // 1. Geometry edits + undo parity + fragment paste + delete + revert + save (.xyz & .traj).
+    var script_buf: [4096]u8 = undefined;
+    const edit_script = try std.fmt.bufPrint(&script_buf,
+        \\cv.set_distance(1, 2, 2.0)
+        \\assert abs(cv.distance(1, 2) - 2.0) < 1e-4
+        \\cv.set_angle(1, 2, 3, 120.0)
+        \\assert abs(cv.angle(1, 2, 3) - 120.0) < 1e-3
+        \\cv.set_dihedral(1, 2, 3, 4, 60.0)
+        \\assert abs(cv.dihedral(1, 2, 3, 4) - 60.0) < 1e-3
+        \\cv.move([0.5, 0.0, 0.0], atoms=[4])
+        \\cv.rotate([0.0, 0.0, 1.0], 15.0, atoms=[3, 4])
+        \\cv.twist(10.0, base=2, grabbed=3, atoms=[3, 4])
+        \\cv.paste("1\n\nO 5.0 0.0 0.0\n", as_new=False)
+        \\assert len(cv.numbers()) == 5
+        \\cv.select([5])
+        \\cv.delete()
+        \\assert len(cv.numbers()) == 4
+        \\cv.undo()
+        \\assert len(cv.numbers()) == 5
+        \\cv.redo()
+        \\assert len(cv.numbers()) == 4
+        \\cv.save("{s}")
+        \\cv.save("{s}", what="all")
+        \\cv.goto(3)
+        \\assert cv.frame() == 3
+        \\assert abs(cv.distance(1, 2) - 2.1) < 1e-4
+        \\cv.goto(1)
+        \\cv.revert_frame()
+        \\assert abs(cv.distance(1, 2) - 1.5) < 1e-4
+    , .{ xyz_out, ase_out });
+    try runPython(&t, edit_script);
+    try expect(!t.app.session.isEdited(0));
+
+    // Verify saved .xyz and .traj files are readable and carry the edited frame 1.
+    var saved_traj = try cv.source.open(TestApp.io, TestApp.gpa, .cwd(), ase_out);
+    defer saved_traj.source.deinit(TestApp.io, TestApp.gpa);
+    try expectEqual(@as(usize, 3), saved_traj.source.frameCount());
+    var f0 = try saved_traj.source.loadFrame(TestApp.io, TestApp.gpa, 0);
+    defer f0.deinit(TestApp.gpa);
+    try expect(@abs(cv.geometry.distance(f0.positions, 0, 1) - 2.0) < 1e-3);
+
+    // 2. Unsaved edits + modal Cancel on cv.close() / cv.open() / cv.paste(as_new=True), then discard=True.
+    try runPython(&t, "cv.set_distance(1, 2, 1.9)");
+    try expect(t.app.session.anyUnsaved());
+
+    // Start cv.paste(..., as_new=True) -> parks on "Not saved yet" modal, Cancel raises RuntimeError.
+    try t.app.console.runtime.?.submit(
+        \\try:
+        \\    cv.paste("1\n\nH 0 0 0\n", as_new=True)
+        \\    assert False, "expected cancel error"
+        \\except RuntimeError:
+        \\    pass
+    , .file, "<modal_cancel>");
+    while (t.app.console.busy()) {
+        console_mod.update(&t.app);
+        if (t.app.leaving != null) t.app.clearLeaving(); // simulate user clicking Cancel
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try expect(!t.app.console.runtime.?.lastJobFailed());
+    try expect(t.app.session.anyUnsaved());
+
+    // 3. Stop during parked modal wait interrupts cleanly and keeps worker usable.
+    try t.app.console.runtime.?.submit("cv.close()", .file, "<stop_parked>");
+    while (t.app.leaving == null and t.app.console.busy()) {
+        console_mod.update(&t.app);
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try expect(t.app.leaving != null);
+    console_mod.stop(&t.app);
+    try pumpPython(&t);
+    try expect(t.app.console.parked == null);
+    try expect(t.app.leaving == null);
+    try expect(t.app.doc != null); // close was cancelled
+
+    // discard=True bypasses the modal cleanly.
+    try runPython(&t, "cv.paste('2\\n\\nH 0 0 0\\nH 0 0 0.74\\n', as_new=True, discard=True)\nassert len(cv.numbers()) == 2");
+    try expectEqual(@as(usize, 2), t.app.doc.?.display.real.frame.?.len());
+}
+
+test "Ticket 05: Display, diff, camera, range, data commands and Verbose filtering" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const colvar =
+        \\#! FIELDS time d1 bias
+        \\0.0 1.2 0.1
+        \\1.0 1.5 0.2
+        \\2.0 1.8 0.3
+        \\
+    ;
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "COLVAR", .data = colvar });
+    var colvar_buf: [256]u8 = undefined;
+    const colvar_path = try std.fmt.bufPrint(&colvar_buf, ".zig-cache/tmp/{s}/COLVAR", .{&tmp.sub_path});
+
+    var t: TestApp = try .init(3);
+    defer t.deinit();
+    try t.show(0);
+
+    // Verbose off: camera echoes are filtered out; Verbose on: camera echoes are kept.
+    t.app.console.log.verbose = false;
+    console_mod.echoUi(&t.app, .{ .orbit = .{ .dx = 10, .dy = 5 } }, true);
+    try expectEqual(@as(usize, 0), t.app.console.log.entries.items.len);
+    t.app.console.log.verbose = true;
+    console_mod.echoUi(&t.app, .{ .orbit = .{ .dx = 10, .dy = 5 } }, true);
+    try expectEqual(@as(usize, 1), t.app.console.log.entries.items.len);
+    t.app.console.log.clear();
+
+    var script_buf: [2048]u8 = undefined;
+    const script = try std.fmt.bufPrint(&script_buf,
+        \\cv.diff_ref(1)
+        \\cv.overlay(on=True)
+        \\cv.ref_bonds(on=True)
+        \\cv.style("aero")
+        \\cv.theme("dark")
+        \\cv.backdrop("cells")
+        \\cv.atom_numbers(on=True)
+        \\cv.fit()
+        \\cv.orbit(12.0, -4.0)
+        \\cv.pan(2.0, 3.0)
+        \\cv.zoom(1.5)
+        \\cv.mark_range(1, 3)
+        \\cv.view_window(1.0, 3.0)
+        \\cv.attach_data("{s}")
+        \\try:
+        \\    cv.style("bogus")
+        \\    assert False
+        \\except ValueError:
+        \\    pass
+        \\try:
+        \\    cv.add_lane("nonexistent_col")
+        \\    assert False
+        \\except ValueError:
+        \\    pass
+    , .{colvar_path});
+    try runPython(&t, script);
+
+    try expect(t.app.diff != null);
+    try expect(t.app.diff.?.overlay);
+    try expect(t.app.diff.?.frozen_bonds);
+    try expectEqual(Renderer.Shading.aero, t.app.style.shading);
+    try expectEqual(Renderer.Theme.dark, t.app.style.theme);
+    try expect(t.app.style.background_pattern);
+    try expectEqual(.cells, t.app.style.backdrop);
+    try expect(t.app.show_atom_numbers);
+    try expectEqual([2]usize{ 0, 2 }, t.app.timeline.range.?);
+
+    // Wait for attached COLVAR background reader, then test add_lane and set_axis.
+    for (t.app.data.sources.items) |a| {
+        while (true) {
+            a.lock();
+            const reading = a.state == .reading;
+            a.unlock();
+            if (!reading) break;
+            try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+    try runPython(&t,
+        \\cv.add_lane("d1")
+        \\cv.set_axis("time")
+        \\cv.clear_range()
+        \\cv.clear_diff()
+    );
+    try expectEqual(@as(usize, 1), t.app.data.lanes.items.len);
+    try expect(t.app.data.axis != null);
+    try expect(t.app.timeline.range == null);
+    try expect(t.app.diff == null);
+}
+
+test "Ticket 06: Read-only queries, fast frame= reads without playhead move, and zero_indexed()" {
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    const xyz =
+        \\3
+        \\Lattice="10.0 0.0 0.0 0.0 10.0 0.0 0.0 0.0 10.0" pbc="T T F" energy=-1.5
+        \\O 0.0 0.0 0.0
+        \\H 1.0 0.0 0.0
+        \\H 0.0 1.0 0.0
+        \\3
+        \\Lattice="10.0 0.0 0.0 0.0 10.0 0.0 0.0 0.0 10.0" pbc="T T F" energy=-2.5
+        \\O 0.0 0.0 0.0
+        \\H 2.0 0.0 0.0
+        \\H 0.0 2.0 0.0
+        \\3
+        \\Lattice="10.0 0.0 0.0 0.0 10.0 0.0 0.0 0.0 10.0" pbc="T T F" energy=-3.5
+        \\O 0.0 0.0 0.0
+        \\H 3.0 0.0 0.0
+        \\H 0.0 3.0 0.0
+        \\
+    ;
+    try t.openText(xyz);
+    try t.show(0);
+
+    // Edit frame 2 so we verify frame=2 reads edited positions from EditSession.
+    try t.show(1);
+    t.select(&.{ 0, 1 });
+    t.setDistance(2.4);
+    try t.show(0);
+    t.app.console.log.clear();
+
+    try runPython(&t,
+        \\assert cv.frame() == 1
+        \\assert cv.frame_count() == 3
+        \\assert cv.elements() == ["O", "H", "H"]
+        \\assert cv.numbers() == [8, 1, 1]
+        \\assert abs(cv.energy() - (-1.5)) < 1e-6
+        \\assert cv.pbc() == [True, True, True]
+        \\assert abs(cv.cell()[0][0] - 10.0) < 1e-6
+        \\assert abs(cv.distance(1, 2) - 1.0) < 1e-5
+        \\assert abs(cv.angle(2, 1, 3) - 90.0) < 1e-4
+        \\# Fast frame= reads: frame 2 (edited) and frame 3 (unedited) without moving playhead!
+        \\assert abs(cv.distance(1, 2, frame=2) - 2.4) < 1e-4
+        \\assert cv.energy(frame=2) is None
+        \\assert abs(cv.distance(1, 2, frame=3) - 3.0) < 1e-4
+        \\assert abs(cv.energy(frame=3) - (-3.5)) < 1e-6
+        \\assert len(cv.positions(frame=3)) == 3
+        \\# 0-based view
+        \\cv0 = cv.zero_indexed()
+        \\assert cv0.frame() == 0
+        \\assert abs(cv0.distance(0, 1, frame=2) - 3.0) < 1e-4
+        \\# Out-of-range raises IndexError
+        \\for bad in (lambda: cv.distance(1, 9), lambda: cv.positions(frame=9), lambda: cv0.positions(frame=3)):
+        \\    try:
+        \\        bad()
+        \\        assert False
+        \\    except IndexError:
+        \\        pass
+    );
+
+    // Playhead must NOT have moved during frame= scans, and queries must NOT echo to Console.
+    try expectEqual(@as(usize, 0), t.app.doc.?.current);
+    try expectEqual(@as(usize, 0), t.app.doc.?.display.real.index);
+    try expectEqual(@as(usize, 0), t.app.console.log.entries.items.len);
 }
