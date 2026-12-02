@@ -561,12 +561,11 @@ fn atomLabelsInner(app: *App) !void {
         const alpha = visible / samples.len;
         if (alpha <= 0) continue;
         const fg = if (light) ui.rgba(0.05, 0.05, 0.08, alpha) else ui.rgba(1, 1, 1, alpha);
-        const halo = if (light) ui.rgba(1, 1, 1, 0.85 * alpha) else ui.rgba(0, 0, 0, 0.85 * alpha);
         const at = ui.v2(d.x - size.x / 2, d.y - size.y / 2);
-        // A 1-px halo keeps numbers readable on any atom colour.
-        for ([_][2]f32{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } }) |o| {
-            c.ImDrawList_AddText_Vec2(dl, ui.v2(at.x + o[0], at.y + o[1]), halo, t.ptr, null);
-        }
+        // On a rounded label of the panels' colour, readable on any atom (D35).
+        const pad = ui.v2(size.y * 0.3, size.y * 0.05);
+        const bg = if (light) ui.rgba(0.98, 0.98, 1, 0.85 * alpha) else ui.rgba(0.09, 0.09, 0.12, 0.85 * alpha);
+        c.ImDrawList_AddRectFilled(dl, ui.v2(at.x - pad.x, at.y - pad.y), ui.v2(at.x + size.x + pad.x, at.y + size.y + pad.y), bg, size.y / 2 + pad.y, 0);
         c.ImDrawList_AddText_Vec2(dl, at, fg, t.ptr, null);
     }
 }
