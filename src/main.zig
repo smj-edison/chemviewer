@@ -7,6 +7,7 @@
 //!                   [--orbit DX,DY] [--zoom STEPS] [--pan DX,DY] [--profile FRAMES] [--profile-static] [--lock-rotation]
 //!                   [--select I,J[,K[,L]]] [--set VALUE] [--save OUT.xyz|.traj]
 //!                   [--cut I,J]... [--add FRAGMENT_FILE]
+//!                   [--python PATH] [--script FILE] [--repl]
 //!
 //! `--screenshot` renders once the requested frame is loaded, writes a PNG and
 //! exits. It works headless with SDL_VIDEO_DRIVER=offscreen.
@@ -19,6 +20,7 @@ const Gpu = @import("render/Gpu.zig");
 const App = @import("app/App.zig");
 const data_mod = @import("app/data.zig");
 const plot_mod = @import("app/plot.zig");
+const py = @import("python/runtime.zig");
 
 pub const std_options: std.Options = .{
     // On Windows Zig's handler sees exceptions before the code that raised
@@ -93,6 +95,10 @@ const Args = struct {
     cuts_len: usize = 0,
     /// Append this file's first frame as a fragment (like paste).
     add: ?[]const u8 = null,
+    /// Embedded Python executable override, batch script file, and stdin/stdout REPL (D36).
+    python: ?[]const u8 = null,
+    script: ?[]const u8 = null,
+    repl: bool = false,
 };
 
 fn parseArgs(argv: []const []const u8) !Args {
@@ -107,7 +113,8 @@ fn parseArgs(argv: []const []const u8) !Args {
             eql(u8, arg, "--orbit") or eql(u8, arg, "--zoom") or eql(u8, arg, "--pan") or
             eql(u8, arg, "--backdrop") or eql(u8, arg, "--bg-blur") or eql(u8, arg, "--profile") or
             eql(u8, arg, "--window") or eql(u8, arg, "--range") or eql(u8, arg, "--data") or eql(u8, arg, "--lane") or eql(u8, arg, "--axis") or
-            eql(u8, arg, "--record") or eql(u8, arg, "--replay"))
+            eql(u8, arg, "--record") or eql(u8, arg, "--replay") or
+            eql(u8, arg, "--python") or eql(u8, arg, "--script"))
         {
             i += 1;
             if (i >= argv.len) return error.MissingArgumentValue;
@@ -157,6 +164,10 @@ fn parseArgs(argv: []const []const u8) !Args {
                 a.record = v;
             } else if (eql(u8, arg, "--replay")) {
                 a.replay = v;
+            } else if (eql(u8, arg, "--python")) {
+                a.python = v;
+            } else if (eql(u8, arg, "--script")) {
+                a.script = v;
             } else if (eql(u8, arg, "--screenshot")) {
                 a.screenshot = v;
             } else if (eql(u8, arg, "--select")) {
@@ -223,6 +234,8 @@ fn parseArgs(argv: []const []const u8) !Args {
             a.lock_rotation = true;
         } else if (eql(u8, arg, "--no-ui")) {
             a.no_ui = true;
+        } else if (eql(u8, arg, "--repl")) {
+            a.repl = true;
         } else if (eql(u8, arg, "-h") or eql(u8, arg, "--help")) {
             return error.Help;
         } else {
@@ -246,9 +259,18 @@ fn sdlFail(what: []const u8) error{SdlError} {
     return error.SdlError;
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
+    // Ignore SIGPIPE so desktop launches with closed/broken stdout/stderr never crash
+    // when mirrored Python output or --repl writes to a closed pipe (D36).
+    if (builtin.os.tag != .windows) {
+        std.posix.sigaction(std.posix.SIG.PIPE, &.{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        }, null);
+    }
     // Zig's I/O looks through the environment the first time stderr is locked, as it
     // was when the process started. SDL takes XDG_ACTIVATION_TOKEN out of it on
     // Wayland, which leaves a hole there: an app opened from the desktop would panic
@@ -266,9 +288,10 @@ pub fn main(init: std.process.Init) !void {
             \\                  [--orbit DX,DY] [--zoom STEPS] [--pan DX,DY] [--profile FRAMES] [--profile-static] [--lock-rotation]
             \\                  [--select I,J[,K[,L]]] [--set VALUE] [--save OUT.xyz|.traj]
             \\                  [--cut I,J]... [--add FRAGMENT_FILE]
+            \\                  [--python PATH] [--script FILE] [--repl]
             \\
         , .{});
-        if (e == error.Help) return;
+        if (e == error.Help) return 0;
         return e;
     };
 
@@ -304,7 +327,7 @@ pub fn main(init: std.process.Init) !void {
     const pref_dir: ?[*:0]u8 = if (args.screenshot == null and args.profile == null) c.SDL_GetPrefPath(null, "chemviewer") else null;
     defer if (pref_dir) |p| c.SDL_free(p);
     var win_flags = c.SDL_WINDOW_VULKAN | c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY |
-        (if (args.screenshot != null or args.profile != null) c.SDL_WINDOW_HIDDEN else 0);
+        (if (args.screenshot != null or args.profile != null or (args.script != null and !args.repl)) c.SDL_WINDOW_HIDDEN else 0);
     // As the user left it, unless the command line or a replay says otherwise.
     if (pref_dir) |p| if (!args.size_given and args.replay == null) {
         const s = readSettings(io, std.mem.span(p));
@@ -353,6 +376,10 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
     app.console.use_sdl_wake = true;
     app.console.mirror_stdio = true;
+    app.console.mirror_commands = args.repl;
+    app.console.explicit_python = args.python;
+    var repl_reader: ReplReader = .{ .io = io, .gpa = gpa };
+    defer repl_reader.stopAndJoin(&app);
     app.remembers_window = args.replay == null;
     if (pref_dir) |dir| {
         app.loadSettings(std.mem.span(dir));
@@ -423,7 +450,20 @@ pub fn main(init: std.process.Init) !void {
     var replayed: Frames = .{};
     defer replayed.deinit(gpa);
     var last_start: ?Io.Timestamp = null;
+    var exit_code: u8 = 0;
     while (!app.quit_requested) {
+        if (args.repl and startup.phase == .done and !repl_reader.started) {
+            if (!App.console_mod.startRuntime(&app)) {
+                const msg = app.console.init_error orelse "Python 3.9+ unavailable";
+                std.log.err("{s}", .{msg});
+                exit_code = 1;
+                break;
+            }
+            try repl_reader.start(app.console.runtime.?);
+        }
+        if (repl_reader.started and repl_reader.eof.load(.acquire) and !app.consoleBusy()) {
+            break;
+        }
         var ev: c.SDL_Event = undefined;
         // From when it is ready, as recording does; a screenshot waits for the end.
         if (startup.phase == .done or startup.phase == .settle) {
@@ -522,13 +562,113 @@ pub fn main(init: std.process.Init) !void {
         switch (action) {
             .none => {},
             .exit => break,
+            .exit_err => {
+                exit_code = 1;
+                break;
+            },
             .screenshot => {
                 try savePng(io, gpu, args.screenshot.?, frame.extent);
                 break;
             },
         }
     }
+    return exit_code;
 }
+
+/// Reads Python lines from stdin on a worker thread for `--repl` and feeds the
+/// shared `py.Runtime` worker thread via `codeop` accumulation (D36).
+const ReplReader = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    rt: ?*py.Runtime = null,
+    task: ?Io.Future(void) = null,
+    started: bool = false,
+    stopping: std.atomic.Value(bool) = .init(false),
+    eof: std.atomic.Value(bool) = .init(false),
+
+    fn start(r: *ReplReader, rt: *py.Runtime) !void {
+        r.rt = rt;
+        r.started = true;
+        r.task = try r.io.concurrent(run, .{r});
+    }
+
+    fn stopAndJoin(r: *ReplReader, app: *App) void {
+        r.stopping.store(true, .release);
+        if (r.started) App.console_mod.stop(app);
+        if (r.task) |*t| {
+            t.await(r.io);
+            r.task = null;
+        }
+    }
+
+    fn submitAndWait(r: *ReplReader, rt: *py.Runtime, text: []const u8, mode: py.JobMode) void {
+        while (!r.stopping.load(.acquire)) {
+            rt.submit(text, mode, "<stdin>") catch |e| switch (e) {
+                error.Busy => {
+                    rt.waitIdle();
+                    continue;
+                },
+                error.OutOfMemory => return,
+            };
+            rt.waitIdle();
+            return;
+        }
+    }
+
+    fn writePrompt(r: *ReplReader, rt: *py.Runtime) void {
+        const prompt = if (rt.replNeedsMore()) "... " else ">>> ";
+        Io.File.stdout().writeStreamingAll(r.io, prompt) catch {};
+    }
+
+    fn run(r: *ReplReader) void {
+        const rt = r.rt orelse return;
+        const stdin = Io.File.stdin();
+        const is_tty = stdin.isTty(r.io) catch false;
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(r.gpa);
+        var buf: [1024]u8 = undefined;
+
+        if (is_tty) r.writePrompt(rt);
+
+        while (!r.stopping.load(.acquire)) {
+            if (builtin.os.tag != .windows) {
+                var pfds = [_]std.posix.pollfd{.{
+                    .fd = stdin.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&pfds, 50) catch 0;
+                if (ready == 0) continue;
+            }
+            const n = stdin.readStreaming(r.io, &.{&buf}) catch break;
+            if (n == 0) break; // EOF
+
+            for (buf[0..n]) |ch| {
+                if (ch == '\n') {
+                    const raw = line.items;
+                    const trimmed = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
+                    r.submitAndWait(rt, trimmed, .repl_line);
+                    line.clearRetainingCapacity();
+                    if (is_tty and !r.stopping.load(.acquire)) r.writePrompt(rt);
+                } else {
+                    line.append(r.gpa, ch) catch return;
+                }
+            }
+        }
+
+        if (!r.stopping.load(.acquire)) {
+            if (line.items.len > 0) {
+                const raw = line.items;
+                const trimmed = if (raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
+                r.submitAndWait(rt, trimmed, .repl_line);
+            }
+            r.submitAndWait(rt, "", .repl_eof);
+            if (is_tty) Io.File.stdout().writeStreamingAll(r.io, "\n") catch {};
+            r.eof.store(true, .release);
+            App.console_mod.wakeSdl(null);
+        }
+    }
+};
 
 /// Writes what the user does, and how long frames take, from when the app is ready.
 const Recorder = struct {
@@ -743,20 +883,21 @@ fn handleEvent(app: *App, ev: *const c.SDL_Event) void {
 const Startup = struct {
     args: Args,
     start: Io.Timestamp,
-    phase: enum { reference, target, settle, done } = .reference,
+    phase: enum { reference, target, py_script, settle, done } = .reference,
     settle_frames: u32 = 0,
+    script_submitted: bool = false,
 
     /// A replay is running, which may take longer than starting.
     replaying: bool = false,
     /// With --profile and lanes.
     timeline: ?TimelineProfile = null,
-    const Action = enum { none, exit, screenshot };
+    const Action = enum { none, exit, exit_err, screenshot };
 
     /// Whether anything here acts on a particular frame and then reports back.
     fn isScripted(s: *const Startup) bool {
         const a = s.args;
         return a.screenshot != null or a.profile != null or a.save != null or a.set_value != null or
-            a.add != null or a.select_len > 0 or a.cuts_len > 0 or a.diff_ref != null;
+            a.add != null or a.select_len > 0 or a.cuts_len > 0 or a.diff_ref != null or a.script != null;
     }
 
     /// The frame asked for is on screen, not a stand-in for one that can't be read.
@@ -768,13 +909,13 @@ const Startup = struct {
     /// Called once per frame before it is submitted.
     fn step(s: *Startup, app: *App, io: Io, w: c_int, h: c_int) !Action {
         if (s.phase == .done) return .none;
-        if (!s.replaying and s.start.untilNow(io, .awake).toSeconds() > 30) {
+        if (!s.replaying and s.phase != .py_script and s.start.untilNow(io, .awake).toSeconds() > 30) {
             std.log.err("startup: timed out waiting for frame", .{});
             return error.Timeout;
         }
-        if (app.doc == null) {
+        if (app.doc == null and (s.phase == .reference or s.phase == .target)) {
             if (s.args.file != null) return error.OpenFailed;
-            s.phase = .settle;
+            s.phase = .py_script;
         }
         switch (s.phase) {
             .reference => {
@@ -797,7 +938,38 @@ const Startup = struct {
                     return .none;
                 }
                 try s.script(app);
-                s.phase = .settle;
+                s.phase = .py_script;
+            },
+            .py_script => {
+                const path = s.args.script orelse {
+                    s.phase = .settle;
+                    return .none;
+                };
+                if (!s.script_submitted) {
+                    const src = Io.Dir.cwd().readFileAlloc(io, path, app.gpa, .limited(64 << 20)) catch |e| {
+                        std.log.err("could not read script {s}: {t}", .{ path, e });
+                        return .exit_err;
+                    };
+                    defer app.gpa.free(src);
+                    if (!App.console_mod.startRuntime(app)) {
+                        std.log.err("{s}", .{app.console.init_error orelse "Python 3.9+ unavailable"});
+                        return .exit_err;
+                    }
+                    app.console.runtime.?.submit(src, .file, path) catch |e| {
+                        std.log.err("could not start script {s}: {t}", .{ path, e });
+                        return .exit_err;
+                    };
+                    s.script_submitted = true;
+                    return .none;
+                }
+                if (app.consoleBusy()) return .none;
+                App.console_mod.update(app);
+                if (app.console.runtime.?.lastJobFailed()) return .exit_err;
+                if (s.args.screenshot != null or s.args.repl) {
+                    s.phase = .settle;
+                    return .none;
+                }
+                return .exit;
             },
             .settle => {
                 if (s.args.profile) |n| return if (s.profile(app, n, w, h)) .exit else .none;

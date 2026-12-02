@@ -51,6 +51,13 @@ ImGui (via cimgui) doing the heavy lifting.
 - **Cut bonds.** Double-click a bond to cut it (and again to restore it). It stays drawn (thin, red),
   but edits and molecule selection treat the two sides as separate, so you can
   move part of a ring or a ligand freely. Cuts end when you leave the frame.
+- **Console & embedded Python.** Press `` ` `` (or View > Console) to open a
+  Python console driven by your system or venv Python 3.9+ (loaded at runtime;
+  no compile-time `libpython` dependency). Every viewer action echoes as
+  runnable `cv.*` Python that you can copy into a script, and scripts run on a
+  dedicated worker thread so the UI never freezes. Use `--python PATH` to pick
+  an interpreter, `--script FILE` for batch workflows, or `--repl` to drive
+  chemviewer interactively or over `stdin`/`stdout` pipes.
 - **Formats:** XYZ / extended XYZ, Gaussian input (`.gjf`/`.com`) and output
   (`.log`), ORCA input (`.inp`) and output (`.out`), ASE trajectories (`.traj`).
 
@@ -139,6 +146,10 @@ zig-out/bin/chemviewer mol.xyz --select 1,2 --set 1.8 --save stretched.xyz
 zig-out/bin/chemviewer mol.xyz --select 3,1,2,6 --set 75 --screenshot dih.png
 # add a fragment, cut a ring bond, then stretch: the cut side moves as a group
 zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.0 --save out.xyz
+# run a Python script (1-based indexing by default; cv.zero_indexed() for 0-based)
+zig-out/bin/chemviewer traj.traj --script analyze.py
+# drive chemviewer interactively or from another tool over stdin/stdout
+zig-out/bin/chemviewer traj.traj --python /path/to/python3 --repl
 ```
 
 ## Controls
@@ -172,6 +183,7 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | PgUp / PgDn | jump 5% |
 | Home / End | first / last frame |
 | F | fit the selection, or everything if nothing is selected, in the middle of what panels leave free |
+| `` ` `` | show / hide the Python Console |
 | F12 | frame rate and frame times |
 | Esc | cancel a fragment drag, else clear selection |
 | Ctrl+A | grow selection to whole molecules; again: select all |

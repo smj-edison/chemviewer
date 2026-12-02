@@ -63,10 +63,16 @@ src/
   display.zig         displayed geometry: atoms and bonds on screen, blends
   lock.zig            rotation lock (D26)
   diff.zig            the current frame compared with a reference, and its placement
+  commands.zig        typed Command schema shared by UI, Console echo, and Python `cv.*` (D36)
+  console.zig         headless Console log, Verbose filter, history, script export
+  python/
+    abi.zig           runtime-loaded CPython 3.9+ Stable ABI (`dlopen` / `LoadLibraryW`)
+    runtime.zig       dedicated Python worker thread, comptime `cv.*` wrappers, `codeop` REPL
   testdata/           small ASE-generated fixtures for the traj tests
-  main.zig            GUI entry point: SDL + Vulkan + ImGui setup, main loop, --screenshot
+  main.zig            GUI entry point: SDL + Vulkan + ImGui setup, main loop, --screenshot, --script, --repl
   app/
     App.zig           application state, document lifecycle, inspector + diff panels, input
+    console.zig       floating Console panel, shared Command dispatcher, async reply parking
     timeline.zig      bottom timeline (transport, frame number; plots in plot.zig, lanes.zig)
     measure.zig       measurement bar, selection badges, atom labels
     drag.zig, lasso.zig, occlusion.zig   Alt-drag and lasso geometry, label occlusion
@@ -151,6 +157,7 @@ bytes (not frame count) evicts old ones. Scrubbing never blocks the render loop.
 - [ ] Depth cueing / SSAO (the flat style fades with depth; cel does not yet)
 - [ ] Persist settings (window layout, style) via `Io.Dir` in the platform config dir
 - [x] Drag-and-drop files (SDL drop events)
+- [x] Commands, Console panel (`` ` ``), and embedded Python (`--python`, `--script`, `--repl`; D36)
 
 ### Phase 3 — Diffing proper
 - [ ] Diff two *files*, not just two frames of one file

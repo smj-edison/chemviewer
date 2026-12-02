@@ -122,6 +122,10 @@ pub const JobMode = enum {
     interactive,
     /// File/script execution (`Py_file_input`, no automatic expression printing).
     file,
+    /// Single line fed to the `--repl` `codeop` accumulator.
+    repl_line,
+    /// EOF signal for `--repl` to execute any buffered incomplete block.
+    repl_eof,
 };
 
 pub const WakeFn = *const fn (?*anyopaque) void;
@@ -200,6 +204,7 @@ pub const Runtime = struct {
     pending_job: ?Job = null,
     running: bool = false,
     last_job_failed: bool = false,
+    repl_more: bool = false,
     cancel_requested: bool = false,
 
     /// Pending `cv.*` request waiting for the UI thread to execute and reply.
@@ -240,6 +245,7 @@ pub const Runtime = struct {
             defer rt.mutex.unlock(rt.io);
             rt.stopping = true;
             rt.job_cond.broadcast(rt.io);
+            rt.done_cond.broadcast(rt.io);
             rt.reply_cond.broadcast(rt.io);
         }
         if (rt.worker) |*w| w.await(rt.io);
@@ -278,6 +284,21 @@ pub const Runtime = struct {
         rt.mutex.lockUncancelable(rt.io);
         defer rt.mutex.unlock(rt.io);
         return rt.last_job_failed;
+    }
+
+    pub fn replNeedsMore(rt: *Runtime) bool {
+        rt.mutex.lockUncancelable(rt.io);
+        defer rt.mutex.unlock(rt.io);
+        return rt.repl_more;
+    }
+
+    /// Block the calling thread until no job is pending or running (or Runtime is stopping).
+    pub fn waitIdle(rt: *Runtime) void {
+        rt.mutex.lockUncancelable(rt.io);
+        defer rt.mutex.unlock(rt.io);
+        while ((rt.running or rt.pending_job != null) and !rt.stopping) {
+            rt.done_cond.waitUncancelable(rt.io, &rt.mutex);
+        }
     }
 
     /// Submit a Python snippet to run asynchronously on the worker thread.
@@ -426,11 +447,12 @@ pub const Runtime = struct {
                 rt.gpa.free(job.filename);
             }
 
-            const failed = rt.executeJob(globals, job);
+            const outcome = rt.executeJob(globals, job);
 
             rt.mutex.lockUncancelable(rt.io);
             rt.running = false;
-            rt.last_job_failed = failed;
+            rt.last_job_failed = outcome.failed;
+            rt.repl_more = outcome.more;
             rt.done_cond.broadcast(rt.io);
             rt.mutex.unlock(rt.io);
             rt.wake();
@@ -476,7 +498,9 @@ pub const Runtime = struct {
         return globals;
     }
 
-    fn executeJob(rt: *Runtime, globals: *PyObject, job: Job) bool {
+    const JobOutcome = struct { failed: bool, more: bool = false };
+
+    fn executeJob(rt: *Runtime, globals: *PyObject, job: Job) JobOutcome {
         const abi = rt.abi;
         const gstate = abi.PyGILState_Ensure();
         defer abi.PyGILState_Release(gstate);
@@ -496,19 +520,21 @@ pub const Runtime = struct {
             }
         }
 
-        const runner = abi.PyDict_GetItemString(globals, "_cv_exec") orelse return true;
-        const py_code = abi.PyUnicode_FromStringAndSize(job.code.ptr, @intCast(job.code.len)) orelse return true;
+        const runner = abi.PyDict_GetItemString(globals, "_cv_exec") orelse return .{ .failed = true };
+        const py_code = abi.PyUnicode_FromStringAndSize(job.code.ptr, @intCast(job.code.len)) orelse return .{ .failed = true };
         defer abi.decRef(py_code);
         const mode_str: [:0]const u8 = switch (job.mode) {
             .interactive => "interactive",
             .file => "file",
+            .repl_line => "repl_line",
+            .repl_eof => "repl_eof",
         };
-        const py_mode = abi.PyUnicode_FromString(mode_str.ptr) orelse return true;
+        const py_mode = abi.PyUnicode_FromString(mode_str.ptr) orelse return .{ .failed = true };
         defer abi.decRef(py_mode);
-        const py_file = abi.PyUnicode_FromStringAndSize(job.filename.ptr, @intCast(job.filename.len)) orelse return true;
+        const py_file = abi.PyUnicode_FromStringAndSize(job.filename.ptr, @intCast(job.filename.len)) orelse return .{ .failed = true };
         defer abi.decRef(py_file);
 
-        const args = abi.PyTuple_New(3) orelse return true;
+        const args = abi.PyTuple_New(3) orelse return .{ .failed = true };
         defer abi.decRef(args);
         abi.incRef(py_code);
         abi.incRef(py_mode);
@@ -520,11 +546,16 @@ pub const Runtime = struct {
         const res = abi.PyObject_CallObject(runner, args);
         if (res == null) {
             abi.PyErr_Clear();
-            return true;
+            return .{ .failed = true };
         }
         defer abi.decRef(res);
-        // `_cv_exec` returns True on success, False if an exception was caught and printed.
-        return abi.PyObject_IsTrue(res) == 0;
+        // `_cv_exec` returns 0 on ok, 1 on error, 2 when `--repl` needs more lines.
+        const code = abi.PyLong_AsLongLong(res);
+        if (abi.PyErr_Occurred() != null) {
+            abi.PyErr_Clear();
+            return .{ .failed = true };
+        }
+        return .{ .failed = code == 1, .more = code == 2 };
     }
 
     fn createCvModule(rt: *Runtime, ctx: *CapsuleCtx, name: [:0]const u8) ?*PyObject {
@@ -564,7 +595,7 @@ pub const Runtime = struct {
 };
 
 const bootstrap_py: [:0]const u8 =
-    \\import sys, traceback
+    \\import codeop, sys, traceback
     \\
     \\class _CvStream:
     \\    def __init__(self, fn, is_err):
@@ -581,6 +612,7 @@ const bootstrap_py: [:0]const u8 =
     \\
     \\_cv_stdout = _CvStream(_cv_write_stream, False)
     \\_cv_stderr = _CvStream(_cv_write_stream, True)
+    \\_cv_repl_buf = []
     \\
     \\def _cv_activate_streams():
     \\    sys.stdout = _cv_stdout
@@ -588,10 +620,10 @@ const bootstrap_py: [:0]const u8 =
     \\
     \\_cv_activate_streams()
     \\
-    \\def _cv_exec(src, mode, filename):
+    \\def _cv_run_code(src, interactive, filename):
     \\    ns = globals()
     \\    try:
-    \\        if mode == "interactive":
+    \\        if interactive:
     \\            try:
     \\                code = compile(src, filename, "single")
     \\            except SyntaxError:
@@ -599,10 +631,44 @@ const bootstrap_py: [:0]const u8 =
     \\        else:
     \\            code = compile(src, filename, "exec")
     \\        exec(code, ns, ns)
-    \\        return True
+    \\        return 0
     \\    except BaseException:
     \\        traceback.print_exc()
-    \\        return False
+    \\        return 1
+    \\
+    \\def _cv_exec(src, mode, filename):
+    \\    if mode == "repl_eof":
+    \\        if not _cv_repl_buf:
+    \\            return 0
+    \\        joined = "\n".join(_cv_repl_buf)
+    \\        _cv_repl_buf.clear()
+    \\        return _cv_run_code(joined, True, filename)
+    \\    if mode == "repl_line":
+    \\        if _cv_repl_buf and src == "":
+    \\            joined = "\n".join(_cv_repl_buf)
+    \\            _cv_repl_buf.clear()
+    \\            return _cv_run_code(joined, True, filename)
+    \\        if not _cv_repl_buf and not src.strip():
+    \\            return 0
+    \\        _cv_repl_buf.append(src)
+    \\        joined = "\n".join(_cv_repl_buf)
+    \\        try:
+    \\            code = codeop.compile_command(joined, filename, "single")
+    \\        except (OverflowError, SyntaxError, ValueError):
+    \\            _cv_repl_buf.clear()
+    \\            traceback.print_exc()
+    \\            return 1
+    \\        if code is None:
+    \\            return 2
+    \\        _cv_repl_buf.clear()
+    \\        ns = globals()
+    \\        try:
+    \\            exec(code, ns, ns)
+    \\            return 0
+    \\        except BaseException:
+    \\            traceback.print_exc()
+    \\            return 1
+    \\    return _cv_run_code(src, mode == "interactive", filename)
     \\
 ;
 
@@ -1220,4 +1286,68 @@ test "stdout/stderr capture and Stop interrupts an infinite Python loop" {
     try rt.submit("x = 42", .file, "<after_stop>");
     try pumpUntilDone(rt, &d, Dummy.handle);
     try testing.expect(!rt.lastJobFailed());
+}
+
+test "REPL line mode accumulates multi-line codeop blocks and recovers from syntax errors" {
+    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    defer rt.deinit();
+
+    const Dummy = struct {
+        fn handle(_: *const @This(), _: Request) Reply {
+            return Reply.okNone();
+        }
+    };
+    const d: Dummy = .{};
+
+    // Multi-line loop: first two lines ask for more input, blank line executes.
+    try rt.submit("total = 0", .repl_line, "<stdin>");
+    try pumpUntilDone(rt, &d, Dummy.handle);
+    try testing.expect(!rt.lastJobFailed());
+    try testing.expect(!rt.replNeedsMore());
+
+    try rt.submit("for k in range(4):", .repl_line, "<stdin>");
+    try pumpUntilDone(rt, &d, Dummy.handle);
+    try testing.expect(!rt.lastJobFailed());
+    try testing.expect(rt.replNeedsMore());
+
+    try rt.submit("    total += k", .repl_line, "<stdin>");
+    try pumpUntilDone(rt, &d, Dummy.handle);
+    try testing.expect(!rt.lastJobFailed());
+    try testing.expect(rt.replNeedsMore());
+
+    try rt.submit("", .repl_line, "<stdin>");
+    try pumpUntilDone(rt, &d, Dummy.handle);
+    try testing.expect(!rt.lastJobFailed());
+    try testing.expect(!rt.replNeedsMore());
+
+    // Syntax error resets buffer cleanly; next statement succeeds.
+    try rt.submit("def (", .repl_line, "<stdin>");
+    try pumpUntilDone(rt, &d, Dummy.handle);
+    try testing.expect(rt.lastJobFailed());
+    try testing.expect(!rt.replNeedsMore());
+
+    // Buffered block without trailing blank line flushes on repl_eof.
+    try rt.submit("if total == 6:", .repl_line, "<stdin>");
+    try pumpUntilDone(rt, &d, Dummy.handle);
+    try testing.expect(rt.replNeedsMore());
+
+    try rt.submit("    print('ok_eof')", .repl_line, "<stdin>");
+    try pumpUntilDone(rt, &d, Dummy.handle);
+    try testing.expect(rt.replNeedsMore());
+
+    try rt.submit("", .repl_eof, "<stdin>");
+    try pumpUntilDone(rt, &d, Dummy.handle);
+    try testing.expect(!rt.lastJobFailed());
+    try testing.expect(!rt.replNeedsMore());
+
+    var out: std.ArrayList(OutputChunk) = .empty;
+    defer {
+        for (out.items) |c| testing.allocator.free(c.text);
+        out.deinit(testing.allocator);
+    }
+    try rt.drainOutput(&out);
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(testing.allocator);
+    for (out.items) |c| try combined.appendSlice(testing.allocator, c.text);
+    try testing.expect(std.mem.indexOf(u8, combined.items, "ok_eof") != null);
 }

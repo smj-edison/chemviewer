@@ -2630,6 +2630,7 @@ const help = .{
         .{ "Middle drag, or Shift + left or right drag", "translate" },
         .{ "Wheel", "zoom" },
         .{ "F", "fit the selection, or everything" },
+        .{ "`", "show / hide the Python Console" },
         .{ "F12", "frame rate and times" },
     } },
     .{ "Selecting", .{

@@ -27,6 +27,7 @@ pub const State = struct {
     init_error: ?[]u8 = null,
     explicit_python: ?[]const u8 = null,
     mirror_stdio: bool = false,
+    mirror_commands: bool = false,
     use_sdl_wake: bool = false,
 
     input_buf: [4096]u8 = @splat(0),
@@ -68,7 +69,7 @@ pub const State = struct {
     }
 };
 
-fn wakeSdl(_: ?*anyopaque) void {
+pub fn wakeSdl(_: ?*anyopaque) void {
     var ev: c.SDL_Event = .{ .type = c.SDL_EVENT_USER };
     _ = c.SDL_PushEvent(&ev);
 }
@@ -121,17 +122,32 @@ pub fn runUi(app: *App, cmd: Command) void {
 pub fn runUiOpts(app: *App, cmd: Command, verbose_step: bool) void {
     var reply = executeCommand(app, cmd, .ui);
     defer reply.deinit(app.gpa);
-    app.console.log.recordCommand(cmd, verbose_step) catch {};
+    echoUi(app, cmd, verbose_step);
     switch (reply) {
         .ok => {},
-        .err => |e| app.console.log.append(.err, e.message, false) catch {},
+        .err => |e| {
+            app.console.log.append(.err, e.message, false) catch {};
+            if (app.console.mirror_commands) {
+                const f = Io.File.stderr();
+                f.writeStreamingAll(app.io, e.message) catch {};
+                f.writeStreamingAll(app.io, "\n") catch {};
+            }
+        },
     }
 }
 
 /// Record an already-performed UI action as an echoed command (used where the
 /// UI interaction itself mutated state incrementally and commits one command).
 pub fn echoUi(app: *App, cmd: Command, verbose_step: bool) void {
-    app.console.log.recordCommand(cmd, verbose_step) catch {};
+    const before = app.console.log.generation;
+    app.console.log.recordCommand(cmd, verbose_step) catch return;
+    if (app.console.mirror_commands and app.console.log.generation != before) {
+        if (app.console.log.entries.getLastOrNull()) |entry| {
+            const f = Io.File.stdout();
+            f.writeStreamingAll(app.io, entry.text) catch {};
+            f.writeStreamingAll(app.io, "\n") catch {};
+        }
+    }
 }
 
 /// Drain Python output chunks, advance any parked async reply, and service
