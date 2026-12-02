@@ -104,3 +104,9 @@ _Avoid_: Align, alignment option
 
 **Reference**:
 The frame a diff compares against. It has a placement, used only when drawing, that lines it up with the current frame.
+
+**Command**:
+One named user or script action with its arguments, run through the dispatcher and echoed in the console as Python.
+
+**Console**:
+The panel that shows echoed commands, output, and errors, and runs Python on the script thread.

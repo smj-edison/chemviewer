@@ -534,19 +534,42 @@ replace it, and it is remembered.
   go by the bonds drawn, these included, so that what moves together is what looks bonded.
 
 ### D36 — Commands, a console, and Python
-*Decided with the user 2026-12-01; not yet implemented.* As in FreeCAD, every user action
-is a named command with arguments, run through one dispatcher, and echoed in a console as
-a line of Python (`cv.select([12, 15])`) with its result or error. Gestures are echoed
-when they end; camera moves aren't, unless "Verbose" (a checkbox, remembered) is on, which
-also echoes the steps inside gestures. Hover is never echoed. Scripts run any command, with
-the same undo and the same questions as the user: the app is driven through the same layer
-it is scripted through. The commands and console come first; Python runs them later.
+*Decided with the user 2026-12-01, refined 2026-12-02; not yet implemented.* As in FreeCAD,
+every user action is a named **command** with arguments, run through one dispatcher, and
+echoed in a **console** (a floating panel like Diff and Data) as a line of Python
+(`cv.select([12, 15])`) with its result or error. Gestures are echoed when they end; camera
+moves aren't, unless "Verbose" (a checkbox, remembered) is on, which also echoes the steps
+inside gestures. Hover is never echoed. Scripts run any command, with the same undo (one
+command = one undo step) and the same questions as the user: the app is driven through the
+same layer it is scripted through.
 
-Python is CPython through its stable ABI, 3.9 and newer: a bundled interpreter (pip
-installs into it), or one the user points to (conda, pixi, venv). The API is plain Python,
-for old interpreters. Atoms and frames are numbered from 1, as in the UI; `zero_indexed()`
-converts. Input recordings (`--record`) stay separate: they reproduce lag, scripts
-reproduce work. LuaJIT was faster to embed but few researchers know it.
+To keep the UI completely immune to GIL contention or hung scripts while preventing
+behavioral drift, every command is defined once as a typed Zig `Command` schema with one
+`execute` implementation. UI actions execute `cmd.execute` directly on the UI thread
+without touching Python, and echo `cmd.formatPython` derived from the same comptime struct
+metadata. The Python `cv.*` module wrappers are generated from that exact same schema,
+parsing Python arguments into a `Command`, submitting it to the UI thread over a `std.Io`
+channel (waking SDL immediately), and executing the exact same `cmd.execute`. An exhaustive
+round-trip test runs every `Command` variant's echoed string through real CPython and
+verifies it decodes back to the identical `Command`.
+
+Python is CPython through its stable ABI (3.9 and newer), loaded dynamically at runtime
+(`dlopen` / `LoadLibrary`) so the build stays free of compile-time Python link dependencies:
+a user-selected or environment interpreter (`--python`, settings, `venv`, `pixi`, `conda`,
+or system `python3`) first, with a bundled standalone interpreter for release installers
+later. Python runs on a dedicated script thread so long scripts, streamed frame loads,
+saves, and "Not saved yet" prompts never freeze the viewport, with a Stop button to
+interrupt a running script. Read-only queries (`positions`, `numbers`, `energy`, `cell`,
+`pbc`, `distance`, `angle`, `dihedral`) also accept an optional `frame=` argument so
+trajectory analysis loops don't move the playhead or rebuild the scene. Python `stdout` and
+`stderr` mirror to the process's `stdout`/`stderr`, and `--script FILE` and `--repl`
+(interactive or piped `stdin`/`stdout` on the same worker thread and namespace) support
+automated and agent-driven workflows.
+
+The API is plain Python, for old interpreters. Atoms and frames are numbered from 1, as in
+the UI; `cv0 = cv.zero_indexed()` returns a 0-based view without mutating global state.
+Input recordings (`--record`) stay separate: they reproduce lag, scripts reproduce work.
+LuaJIT was faster to embed but few researchers know it.
 
 ### D37 — Measured variables and finding frames
 *Decided with the user 2026-12-01; not yet implemented.* `d(i-j)`, `a(i-j-k)` and
