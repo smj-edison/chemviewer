@@ -4144,6 +4144,19 @@ test "F fits the selection, with room around one atom, or everything without one
     try expect(!t.app.doc.?.fit_selection);
 }
 
+test "the timeline's tooltip names a frame by its title, without its energy" {
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    try t.openText("1\nscan step 1 energy=-3\nH 0 0 0\n1\nLattice=\"1 0 0 0 1 0 0 0 1\" scan step 2\nH 0 0 0\n1\nenergy=-1\nH 0 0 0\n");
+    const d = &t.app.doc.?;
+    try std.testing.expectEqualStrings("scan step 1", plot_mod.frameTitle(&t.app, d, 0));
+    try std.testing.expectEqualStrings("scan step 2", plot_mod.frameTitle(&t.app, d, 1));
+    try std.testing.expectEqualStrings("", plot_mod.frameTitle(&t.app, d, 2));
+    // Another file, another title for the same frame number.
+    try t.openText("1\nother\nH 0 0 0\n");
+    try std.testing.expectEqualStrings("other", plot_mod.frameTitle(&t.app, &t.app.doc.?, 0));
+}
+
 test "+ and - zoom the timeline at the playhead, if it is in view" {
     var t: TestApp = try .init(101);
     defer t.deinit();

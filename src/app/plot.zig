@@ -56,6 +56,8 @@ pub const State = struct {
     coord_key: ?CoordKey = null,
     /// Counts its changes.
     coord_changes: u64 = 0,
+    /// The title of the frame the tooltip was last about, read once.
+    title: struct { document: u64 = 0, index: usize = std.math.maxInt(usize), buf: [80]u8 = undefined, len: usize = 0 } = .{},
 
     const CoordKey = struct { choice: data_mod.AxisChoice, rows: usize, rewinds: usize, offset: f64, per: f64, document: u64 };
 
@@ -805,6 +807,8 @@ fn plot(app: *App, d: *App.Document) void {
         if (c.igBeginTooltip()) {
             const stale_here = if (app.session.isEdited(i)) " (stale)" else "";
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}{s}", .{ i + 1, e, unit orelse "", stale_here }) else ui.text("frame {d}", .{i + 1});
+            const title = frameTitle(app, d, i);
+            if (title.len > 0) ui.text("{s}{s}", .{ title, if (title.len == s.title.buf.len) "..." else "" });
             if (s.coord) |*x| {
                 var buf: [256]u8 = undefined;
                 ui.text("axis: {s}", .{x.describe(at, coordUnit(app), &buf)});
@@ -821,6 +825,19 @@ fn plot(app: *App, d: *App.Document) void {
             c.igEndTooltip();
         }
     }
+}
+
+/// What frame `i` is called in its file, read when it is first asked for.
+pub fn frameTitle(app: *App, d: *const App.Document, i: usize) []const u8 {
+    const t = &app.timeline.title;
+    if (t.document != app.documents_opened or t.index != i) {
+        t.document = app.documents_opened;
+        t.index = i;
+        // Nothing to show is no reason to say so.
+        const got: []const u8 = d.source.loadTitle(app.io, &t.buf, i) catch "";
+        t.len = got.len;
+    }
+    return t.buf[0..t.len];
 }
 
 /// Which edits made the values of a frame stale.

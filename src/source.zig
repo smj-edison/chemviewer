@@ -70,6 +70,17 @@ pub const Source = union(enum) {
         };
     }
 
+    /// What frame `index` is called, cheaper than a full load; empty if nothing. In
+    /// `buf`. Thread-safe.
+    pub fn loadTitle(s: *const Source, io: Io, buf: []u8, index: usize) ![]const u8 {
+        return switch (s.*) {
+            .memory => |m| xyz.titleOf(buf, m[index].comment),
+            .xyz => |*x| xyz.loadTitle(x, io, buf, index),
+            // ASE trajectories have none.
+            .traj => "",
+        };
+    }
+
     /// True if frames come from disk on demand (so loading may be slow).
     pub fn isStreamed(s: *const Source) bool {
         return s.* != .memory;
@@ -240,4 +251,7 @@ test "indexed xyz matches whole-file parse" {
     try std.testing.expectApproxEqAbs(@as(f64, -1.5), f1.energy.?, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, -1.5), (try idx.loadEnergy(io, gpa, 1)).?, 1e-9);
     try std.testing.expectEqual(@as(?f64, null), try idx.loadEnergy(io, gpa, 0));
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("f0", try xyz.loadTitle(&idx, io, &buf, 0));
+    try std.testing.expectEqualStrings("f1", try xyz.loadTitle(&idx, io, &buf, 1));
 }

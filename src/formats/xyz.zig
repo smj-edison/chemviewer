@@ -187,6 +187,76 @@ pub fn withoutEnergy(gpa: Allocator, comment: []const u8) ![]u8 {
     return rest.toOwnedSlice(gpa);
 }
 
+/// What a comment says of its frame, for people: without the energy and the extended
+/// XYZ keys (`Lattice=`, `Properties=`, `pbc=`), blanks made single. In `buf`, cut to
+/// its length.
+pub fn titleOf(buf: []u8, comment: []const u8) []const u8 {
+    // Taken out of all of it first, then cut: the keys may come before the title.
+    var work: [4096]u8 = undefined;
+    var len: usize = @min(comment.len, work.len);
+    @memcpy(work[0..len], comment[0..len]);
+    while (parseComment(work[0..len]).energy != null) {
+        const span = energySpan(work[0..len]) orelse break;
+        std.mem.copyForwards(u8, work[span[0]..], work[span[1]..len]);
+        len -= span[1] - span[0];
+    }
+    const s = work[0..len];
+    var w: std.Io.Writer = .fixed(buf);
+    var i: usize = 0;
+    while (true) {
+        while (i < len and (s[i] == ' ' or s[i] == '\t')) i += 1;
+        const start = i;
+        var quoted = false;
+        while (i < len and (quoted or (s[i] != ' ' and s[i] != '\t'))) : (i += 1) {
+            if (s[i] == '"') quoted = !quoted;
+        }
+        if (i == start) break;
+        const tok = s[start..i];
+        if (isExtendedKey(tok)) continue;
+        if (w.end > 0) w.writeByte(' ') catch break;
+        // As much as fits.
+        const room = buf.len - w.end;
+        w.writeAll(tok[0..@min(tok.len, room)]) catch break;
+        if (tok.len > room) break;
+    }
+    return w.buffered();
+}
+
+fn isExtendedKey(tok: []const u8) bool {
+    const eq = std.mem.findScalar(u8, tok, '=') orelse return false;
+    for ([_][]const u8{ "lattice", "properties", "pbc" }) |key| {
+        if (std.ascii.eqlIgnoreCase(tok[0..eq], key)) return true;
+    }
+    return false;
+}
+
+test "a frame's title is its comment without what is shown elsewhere" {
+    var buf: [64]u8 = undefined;
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "water energy=-76.4", "water" },
+        .{ "Lattice=\"1 0 0 0 1 0 0 0 1\" Properties=species:S:1:pos:R:3 energy=-5 step 12", "step 12" },
+        .{ "  IRC   point 3  pbc=\"T T T\"", "IRC point 3" },
+        .{ "Coordinates from ORCA-job foo E -76.329", "Coordinates from ORCA-job foo" },
+        .{ "energy=-5", "" },
+        .{ "", "" },
+    }) |case| try std.testing.expectEqualStrings(case[1], titleOf(&buf, case[0]));
+    // Cut to the buffer.
+    var small: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("long", titleOf(&small, "longer title"));
+}
+
+/// The title of frame `index` of an indexed file, from its comment line alone.
+pub fn loadTitle(x: *const Indexed, io: Io, buf: []u8, index: usize) ![]const u8 {
+    var line: [4096]u8 = undefined;
+    const start = x.offsets[index];
+    const len: usize = @intCast(@min(line.len, x.offsets[index + 1] - start));
+    const got = try x.file.readPositionalAll(io, line[0..len], start);
+    var lines = text.Lines.init(line[0..got]);
+    while (lines.next()) |l| if (!text.isBlank(l)) break; // count line
+    return titleOf(buf, std.mem.trim(u8, lines.next() orelse return "", " \t\r"));
+}
+
 /// Where the energy that `parseComment` finds is, with the blanks after it, or
 /// before it if it is last.
 fn energySpan(comment: []const u8) ?[2]usize {
