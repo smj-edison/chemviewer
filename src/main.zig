@@ -53,6 +53,8 @@ const Args = struct {
     axis: ?[]const u8 = null,
     /// First and last visible frame of the timeline, 0-based.
     window: ?[2]f64 = null,
+    /// Frames marked on the timeline, from 1, as Shift+drag does.
+    range: ?[2]usize = null,
     light: bool = false,
     cel: bool = false,
     flat: bool = false,
@@ -104,7 +106,7 @@ fn parseArgs(argv: []const []const u8) !Args {
             eql(u8, arg, "--cut") or eql(u8, arg, "--add") or eql(u8, arg, "--fps") or
             eql(u8, arg, "--orbit") or eql(u8, arg, "--zoom") or eql(u8, arg, "--pan") or
             eql(u8, arg, "--backdrop") or eql(u8, arg, "--bg-blur") or eql(u8, arg, "--profile") or
-            eql(u8, arg, "--window") or eql(u8, arg, "--data") or eql(u8, arg, "--lane") or eql(u8, arg, "--axis") or
+            eql(u8, arg, "--window") or eql(u8, arg, "--range") or eql(u8, arg, "--data") or eql(u8, arg, "--lane") or eql(u8, arg, "--axis") or
             eql(u8, arg, "--record") or eql(u8, arg, "--replay"))
         {
             i += 1;
@@ -133,6 +135,11 @@ fn parseArgs(argv: []const []const u8) !Args {
                 for (&ends) |*e| e.* = try std.fmt.parseFloat(f64, it.next() orelse return error.BadWindow) - 1;
                 for (ends) |e| if (!std.math.isFinite(e)) return error.BadWindow;
                 a.window = ends;
+            } else if (eql(u8, arg, "--range")) {
+                var it = std.mem.splitScalar(u8, v, ',');
+                var ends: [2]usize = undefined;
+                for (&ends) |*e| e.* = (try std.fmt.parseInt(usize, it.next() orelse return error.BadRange, 10)) -| 1;
+                a.range = ends;
             } else if (eql(u8, arg, "--zoom")) {
                 a.zoom = try std.fmt.parseFloat(f32, v);
             } else if (eql(u8, arg, "--profile")) {
@@ -252,7 +259,7 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     var args = parseArgs(argv) catch |e| {
         std.debug.print(
-            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--data FILE]... [--lane VARIABLE]... [--axis VARIABLE|path|frame] [--screenshot OUT.png] [--size WxH] [--record FILE] [--replay FILE]
+            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--range A,B] [--data FILE]... [--lane VARIABLE]... [--axis VARIABLE|path|frame] [--screenshot OUT.png] [--size WxH] [--record FILE] [--replay FILE]
             \\                  [--ui-scale X] [--no-ui] [--light] [--dark] [--cel] [--flat] [--flat-pop] [--aero] [--glass] [--no-liquid]
             \\                  [--play] [--interpolate] [--fps N] [--atom-numbers]
             \\                  [--no-bg-pattern] [--backdrop none|cells|space] [--bg-blur K]
@@ -378,6 +385,10 @@ pub fn main(init: std.process.Init) !void {
     app.timeline.initial = args.window;
     app.show_atom_numbers = args.atom_numbers;
     if (args.file) |f| app.openFile(f);
+    if (args.range) |r| {
+        app.timeline.range = .{ @min(r[0], r[1]), @max(r[0], r[1]) };
+        app.timeline.range_document = app.documents_opened;
+    }
     for (args.data[0..args.data_len]) |path| data_mod.attach(&app, path);
     for (args.lanes[0..args.lanes_len]) |name| if (!try app.data.addLane(gpa, name)) {
         std.log.err("no variable {s} in the data", .{name});

@@ -1095,7 +1095,11 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
             const n = d.frameCount();
             const held = ev.key.repeat;
             switch (ev.key.key) {
-                c.SDLK_ESCAPE => if (app.drag != null) app.endDrag(false) else app.deselect(),
+                c.SDLK_ESCAPE => if (app.drag != null) {
+                    app.endDrag(false);
+                } else if (app.timeline.hovered and plot_mod.markedRange(app) != null) {
+                    app.timeline.range = null;
+                } else app.deselect(),
                 c.SDLK_DELETE, c.SDLK_BACKSPACE => app.deleteSelection(),
                 c.SDLK_N => app.show_atom_numbers = !app.show_atom_numbers,
                 c.SDLK_SPACE => app.togglePlay(),
@@ -1891,6 +1895,7 @@ fn saveDialogFor(app: *App, what: cv.saving.What) void {
         .frame => |i| ui.printZ(&buf, "{s}/{s}_frame{d}.xyz", .{ dir, stem, i + 1 }),
         .unsaved => ui.printZ(&buf, "{s}/{s}_edited.xyz", .{ dir, stem }),
         .all => ui.printZ(&buf, "{s}/{s}_all.xyz", .{ dir, stem }),
+        .range => |r| ui.printZ(&buf, "{s}/{s}_frames{d}-{d}.xyz", .{ dir, stem, r[0] + 1, r[1] + 1 }),
     } catch null;
     c.SDL_ShowSaveFileDialog(saveCallback, app, app.window, &filters, filters.len, if (suggestion) |s| s.ptr else null);
 }
@@ -2120,6 +2125,9 @@ fn menuBar(app: *App) void {
         if (c.igMenuItem_Bool("Save edited frames as XYZ...", null, false, app.session.anyUnsaved())) app.saveDialogFor(.unsaved);
         ui.tooltip("Only the frames with edits that aren't saved yet, in one file.");
         if (c.igMenuItem_Bool("Save trajectory as XYZ...", null, false, has_frame and app.doc.?.frameCount() > 1)) app.saveDialogFor(.all);
+        const range = plot_mod.markedRange(app);
+        if (c.igMenuItem_Bool("Save range as XYZ...", null, false, range != null)) app.saveDialogFor(.{ .range = range.? });
+        ui.tooltip("The frames marked on the timeline with Shift+drag, with their edits.");
         ui.tooltip("Every frame, with its edits.");
         if (c.igMenuItem_Bool("Attach data...", null, false, app.doc != null)) data_mod.fileDialog(app);
         if (c.igMenuItem_Bool("Reload", "F5", false, app.doc != null and app.doc.?.remembered_as != null)) app.leave(.reload);
@@ -4187,6 +4195,32 @@ test "F fits the selection, with room around one atom, or everything without one
     t.app.fitIfAsked();
     try std.testing.expectApproxEqAbs(all.distance, t.app.camera.distance, 1e-4);
     try expect(!t.app.doc.?.fit_selection);
+}
+
+test "a marked range has the min and max of each lane's samples in it, and is the open file's" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    // 11 rows of b = 2 * i, a row per frame.
+    try f.table("colvar", "time b");
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    t.app.openFile(try f.path("run.xyz"));
+    data_mod.attach(&t.app, try f.path("colvar"));
+    try readAll(&t.app);
+    try expect(try t.app.data.addLane(TestApp.gpa, "b"));
+    const lane = t.app.data.lanes.items[0];
+    const over = @import("lanes.zig").rangeOver(&t.app, lane, .{ 3, 7 });
+    try expectEqual(6, over.lo);
+    try expectEqual(14, over.hi);
+    // As marked: none until it spans frames, and not another file's.
+    const s = &t.app.timeline;
+    s.range = .{ 4, 4 };
+    s.range_document = t.app.documents_opened;
+    try expectEqual(null, plot_mod.markedRange(&t.app));
+    s.range = .{ 3, 7 };
+    try expectEqual([2]usize{ 3, 7 }, plot_mod.markedRange(&t.app).?);
+    t.app.openFile(try f.path("run.xyz"));
+    try expectEqual(null, plot_mod.markedRange(&t.app));
 }
 
 test "the timeline's tooltip names a frame by its title, without its energy" {

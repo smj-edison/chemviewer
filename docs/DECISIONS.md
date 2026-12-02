@@ -502,7 +502,9 @@ replace it, and it is remembered.
   turned the view by up to 125° between samples two frames apart (93° starting each from
   the last one's weights), where the even fit turned at most 7.7°. Pulling the fit toward
   the last rotation when it is ambiguous turned it at most 4.0° (6.1° with a weaker pull),
-  at the cost of a view that depends on the path to a frame: left to the user.
+  at the cost of a view that depends on the path to a frame: left to the user. On the
+  user's run (mlip/15930379, the same frames): 8.4° even, 4.7° pulled, 3.7° holding the
+  gold's neighbours still (which then turns the view 840° over the stretch, with them).
 - **Ctrl+Shift+N** and File > New window start another chemviewer, empty.
 - **The window** remembers its size and whether it was maximized, in the settings; the
   first run is maximized. KWin's xdg-session-management would restore it, but SDL doesn't
@@ -516,9 +518,11 @@ replace it, and it is remembered.
   a line in the bar (replaces that part of D33); once per trajectory, never attached by
   themselves. The Data panel opens in the top-right corner if there is room.
 - **Atom numbers** sit on a small rounded label of the theme's panel colour.
-- **Shift+drag** on the plots or the strip marks a range, a band on every plot; a click or
-  Esc over the timeline clears it. "Save range as XYZ..." (File menu, and the band's
-  right-click menu) saves it with edits. Min and max over it show in each lane's readout.
+- **Shift+drag** on the plots marks a range, a band on every plot; a click or Esc over the
+  timeline clears it. "Save range as XYZ..." in the File menu saves it with edits. Min and
+  max over it show under each plot's label. Not on the strip yet, whose drags pan and
+  zoom; and no right-click menu on the band, since a right drag scrubs finely. `--range
+  A,B` marks one from the command line.
 - **Frozen bonds**: "Bonds of the reference" in the Diff panel draws the reference frame's
   bonds on every frame, by atom number, in the colours they had there; only their shape
   follows the atoms. Bonds that would form instead aren't drawn, and are counted.

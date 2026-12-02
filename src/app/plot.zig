@@ -56,6 +56,11 @@ pub const State = struct {
     coord_key: ?CoordKey = null,
     /// Counts its changes.
     coord_changes: u64 = 0,
+    /// Frames marked with Shift+drag, both included (D35), and whose they are.
+    range: ?[2]usize = null,
+    range_document: u64 = 0,
+    /// Where a Shift+drag began.
+    range_from: ?usize = null,
     /// The title of the frame the tooltip was last about, read once.
     title: struct { document: u64 = 0, index: usize = std.math.maxInt(usize), buf: [80]u8 = undefined, len: usize = 0 } = .{},
 
@@ -280,7 +285,7 @@ fn isFitted(app: *const App) bool {
     return false;
 }
 
-pub const hint: [:0]const u8 = "drag: scrub   right drag: finely   Ctrl+wheel: zoom   Shift+wheel or middle drag: pan   Z: show all";
+pub const hint: [:0]const u8 = "drag: scrub   right drag: finely   Shift+drag: mark a range   Ctrl+wheel: zoom   Shift+wheel or middle drag: pan   Z: show all";
 
 /// How high the plots are, in pixels. The energy's is first.
 const Heights = struct {
@@ -699,13 +704,30 @@ fn plot(app: *App, d: *App.Document) void {
     const in_marks = mouse.y >= axis_top and mouse.y <= axis_top + 2.5 * mark_size;
     const pointed: ?Mark = if (in_marks) markAt(marks, mouse.x, mark_size + 2, axis) else null;
     if (active and n > 0) {
-        // Holding the button still isn't asking for the frame again (playback
-        // may have moved on from it meanwhile).
         const i = if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
-        if (app.plot_drag == i) app.moveTo(i) else app.setFrame(i);
-        app.plot_drag = i;
+        const shift = (c.SDL_GetModState() & c.SDL_KMOD_SHIFT) != 0;
+        if (s.range_from) |from| {
+            s.range = ordered(from, i);
+        } else if (app.plot_drag == null and shift) {
+            // Shift+drag marks a range instead of scrubbing.
+            s.range_from = i;
+            s.range = .{ i, i };
+            s.range_document = app.documents_opened;
+        } else {
+            // A click clears it.
+            if (app.plot_drag == null) s.range = null;
+            // Holding the button still isn't asking for the frame again (playback
+            // may have moved on from it meanwhile).
+            if (app.plot_drag == i) app.moveTo(i) else app.setFrame(i);
+            app.plot_drag = i;
+        }
     } else {
         app.plot_drag = null;
+        // Shift+click without a drag marks nothing.
+        if (s.range_from != null) if (s.range) |r| if (r[0] == r[1]) {
+            s.range = null;
+        };
+        s.range_from = null;
     }
 
     const light = app.style.theme == .light;
@@ -744,11 +766,18 @@ fn plot(app: *App, d: *App.Document) void {
         ui.valueBox("##energy", p1.x - 4, p0.y + 2, d.stream.energy(d.current));
         if (app.session.isEdited(d.current)) lanes.staleNote(dl, p1.x - 4, p0.y + 2, d.stream.energy(d.current));
         ui.plotLabel(dl, p0.x + 6, p0.y + 3, label_col, energyLabel(app, d, &buf));
+        // Once its energies have been read.
+        if (markedRange(app)) |r| if (h > fs * 3 and (s.energies.items.len > r[1] or s.energies.items.len == n)) {
+            const end = @min(r[1] + 1, s.energies.items.len);
+            const in_range: cv.pyramid.Range = if (r[0] < end) s.energy_pyramid.range(s.energies.items, r[0], end) else .{};
+            lanes.rangeNote(dl, p0.x + 6, p0.y + fs * 1.3, label_col, r, in_range);
+        };
     } else {
         const msg: [:0]const u8 = if (scanned < n) "scanning energies..." else "no energies in this file";
         c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, msg.ptr, null);
     }
 
+    rangeBand(app, dl, axis, p0.y, p1.y);
     // Diff reference marker and playhead.
     if (n > 1) {
         if (app.diff) |df| if (axis.xOf(df.reference.index)) |x| {
@@ -822,9 +851,39 @@ fn plot(app: *App, d: *App.Document) void {
             }
             if (d.reaction_path) |p| if (p.highest == i) ui.text("highest point of the path", .{});
             for (marks) |m| if (m.index == i) markText(m);
+            if (markedRange(app)) |r| ui.textDisabled("Frames {d} to {d} are marked: File > Save range as XYZ. A click clears them.", .{ r[0] + 1, r[1] + 1 });
             c.igEndTooltip();
         }
     }
+}
+
+fn ordered(a: usize, b: usize) [2]usize {
+    return .{ @min(a, b), @max(a, b) };
+}
+
+/// The range marked on the timeline of the open file, if there is one.
+pub fn markedRange(app: *const App) ?[2]usize {
+    const s = &app.timeline;
+    const r = s.range orelse return null;
+    if (s.range_document != app.documents_opened or r[0] == r[1]) return null;
+    return r;
+}
+
+/// The band of a marked range across the plots, from the top to the bottom given.
+fn rangeBand(app: *const App, dl: *c.ImDrawList, axis: Axis, top: f32, bottom: f32) void {
+    const r = markedRange(app) orelse return;
+    const a = axis.place(@floatFromInt(r[0])) orelse return;
+    const b = axis.place(@floatFromInt(r[1])) orelse return;
+    const lo = @max(a, axis.window.lo);
+    const hi = @min(b, axis.window.hi);
+    if (hi < lo) return;
+    const x0 = axis.window.toX(lo, axis.x0, axis.width);
+    const x1 = @max(axis.window.toX(hi, axis.x0, axis.width), x0 + 2);
+    const ac = app.style.theme.accent();
+    c.ImDrawList_AddRectFilled(dl, ui.v2(x0, top), ui.v2(x1, bottom), ui.rgba(ac[0], ac[1], ac[2], 0.14), 0, 0);
+    const edge = ui.rgba(ac[0], ac[1], ac[2], 0.7);
+    if (a >= axis.window.lo) c.ImDrawList_AddLine(dl, ui.v2(x0, top), ui.v2(x0, bottom), edge, 1, 0);
+    if (b <= axis.window.hi) c.ImDrawList_AddLine(dl, ui.v2(x1, top), ui.v2(x1, bottom), edge, 1, 0);
 }
 
 /// What frame `i` is called in its file, read when it is first asked for.

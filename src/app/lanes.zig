@@ -48,6 +48,35 @@ pub fn staleAt(app: *App, lane: Lane, frame: f64) bool {
     return cv.stale.sample(al, row, n, Edited{ .app = app });
 }
 
+/// The lowest and highest of a lane's samples at the frames of a range, both included.
+pub fn rangeOver(app: *App, lane: Lane, r: [2]usize) cv.pyramid.Range {
+    const a = lane.source;
+    a.lock();
+    defer a.unlock();
+    return rangeLocked(a, lane.column, a.aligned(app.doc.?.frameCount()), r);
+}
+
+/// Call with the source locked.
+fn rangeLocked(a: *cv.attached.Attached, column: usize, al: cv.alignment.Alignment, r: [2]usize) cv.pyramid.Range {
+    const values = a.table.columns[column].values.items;
+    const first = al.rowFrom(@floatFromInt(r[0]), values.len);
+    const end = al.rowsTo(@floatFromInt(r[1]), values.len);
+    if (end <= first) return .{};
+    return a.pyramid(column).range(values, first, end);
+}
+
+/// "over frames 12 to 80: min .. max", under a plot's label.
+pub fn rangeNote(dl: *c.ImDrawList, x: f32, y: f32, col: u32, r: [2]usize, over: cv.pyramid.Range) void {
+    var buf: [160]u8 = undefined;
+    var lo: [64]u8 = undefined;
+    var hi: [64]u8 = undefined;
+    const text = if (over.known())
+        ui.printZ(&buf, "frames {d} to {d}: min {s}  max {s}", .{ r[0] + 1, r[1] + 1, ui.valueText(&lo, over.lo), ui.valueText(&hi, over.hi) }) catch return
+    else
+        ui.printZ(&buf, "frames {d} to {d}: no samples", .{ r[0] + 1, r[1] + 1 }) catch return;
+    ui.plotLabel(dl, x, y, col, text);
+}
+
 /// Which frames are edited, as `cv.stale` asks.
 pub const Edited = struct {
     app: *const App,
@@ -113,6 +142,9 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
             if (al.confirmed) "" else ": ",
         }) catch "";
         laneLabel(a, axis, top, label, doubt, label_col, n, al.confirmed);
+        if (plot.markedRange(app)) |r| if (h > c.igGetFontSize() * 3) {
+            rangeNote(dl, axis.x0 + 6, top + c.igGetFontSize() * 1.3, label_col, r, rangeLocked(a, lane.column, al, r));
+        };
     }
 
     // At the playhead, at the right end.

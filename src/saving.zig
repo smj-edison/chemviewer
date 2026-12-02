@@ -15,6 +15,8 @@ pub const What = union(enum) {
     unsaved,
     /// The whole trajectory.
     all,
+    /// From one frame to another, both included.
+    range: [2]usize,
 };
 
 pub const Saving = struct {
@@ -26,8 +28,9 @@ pub const Saving = struct {
     atomic: Io.File.Atomic,
     buf: [64 * 1024]u8,
     writer: Io.File.Writer,
-    /// Which frames (null = all of them).
+    /// Which frames (null = all of them from `first` on).
     list: ?[]usize,
+    first: usize = 0,
     /// How many of them are behind us, out of `total`.
     next: usize = 0,
     total: usize,
@@ -47,9 +50,14 @@ pub const Saving = struct {
         const list: ?[]usize = switch (what) {
             .frame => |i| try gpa.dupe(usize, &.{i}),
             .unsaved => try session.unsaved(gpa),
-            .all => null,
+            .all, .range => null,
         };
         errdefer if (list) |l| gpa.free(l);
+        const n = source.frameCount();
+        const first, const count = switch (what) {
+            .range => |r| .{ @min(r[0], r[1], n), @min(@max(r[0], r[1]) + 1, n) -| @min(r[0], r[1]) },
+            else => .{ 0, n },
+        };
         const atomic = try Io.Dir.cwd().createFileAtomic(io, own_path, .{ .replace = true });
         s.* = .{
             .gpa = gpa,
@@ -61,7 +69,8 @@ pub const Saving = struct {
             .buf = undefined,
             .writer = undefined,
             .list = list,
-            .total = if (list) |l| l.len else source.frameCount(),
+            .first = first,
+            .total = if (list) |l| l.len else count,
         };
         s.writer = s.atomic.file.writer(io, &s.buf);
         return s;
@@ -79,7 +88,7 @@ pub const Saving = struct {
     /// Write one more frame. True once the file is complete and in place.
     pub fn step(s: *Saving) !bool {
         if (s.next < s.total) {
-            const index = if (s.list) |l| l[s.next] else s.next;
+            const index = if (s.list) |l| l[s.next] else s.first + s.next;
             try s.writeFrame(index);
             s.next += 1;
         }
@@ -170,6 +179,20 @@ const TestSaving = struct {
         try testing.expectEqualSlices(usize, want, list);
     }
 };
+
+test "saving a range: its frames, with their edits, whichever way it was drawn" {
+    var t: TestSaving = try .init();
+    defer t.deinit();
+    try t.edit(2, 7);
+    try t.save(.{ .range = .{ 1, 2 } });
+    try t.expectSaved(&.{ 1, 7 });
+    try t.expectUnsaved(&.{});
+    try t.save(.{ .range = .{ 1, 0 } });
+    try t.expectSaved(&.{ 0, 1 });
+    // Past the end, as far as there are frames.
+    try t.save(.{ .range = .{ 2, 9 } });
+    try t.expectSaved(&.{7});
+}
 
 test "saving one frame, the unsaved ones, or all" {
     var t: TestSaving = try .init();
