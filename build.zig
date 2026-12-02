@@ -172,6 +172,19 @@ pub fn build(b: *std.Build) void {
     // GUI-side math (camera, picking); links SDL/ImGui but needs no display.
     const exe_tests = b.addTest(.{ .root_module = exe_mod });
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+
+    // Offscreen CLI integration tests (--script, --repl, --python; needs Vulkan).
+    const test_cli_exe = b.addExecutable(.{
+        .name = "test-cli",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tools/test_cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const test_cli_run = b.addRunArtifact(test_cli_exe);
+    test_cli_run.addArtifactArg(exe);
+    b.step("test-cli", "Run offscreen CLI --script and --repl integration tests").dependOn(&test_cli_run.step);
 }
 
 /// Compiles the GLSL in src/render/shaders to SPIR-V with glslc (from the

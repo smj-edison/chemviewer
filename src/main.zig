@@ -594,9 +594,12 @@ const ReplReader = struct {
 
     fn stopAndJoin(r: *ReplReader, app: *App) void {
         r.stopping.store(true, .release);
-        if (r.started) App.console_mod.stop(app);
+        if (r.started) {
+            App.console_mod.stop(app);
+            if (app.console.runtime) |rt| rt.beginShutdown();
+        }
         if (r.task) |*t| {
-            t.await(r.io);
+            t.cancel(r.io);
             r.task = null;
         }
     }
@@ -608,7 +611,7 @@ const ReplReader = struct {
                     rt.waitIdle();
                     continue;
                 },
-                error.OutOfMemory => return,
+                error.Stopping, error.OutOfMemory => return,
             };
             rt.waitIdle();
             return;
@@ -966,6 +969,7 @@ const Startup = struct {
                 App.console_mod.update(app);
                 if (app.console.runtime.?.lastJobFailed()) return .exit_err;
                 if (s.args.screenshot != null or s.args.repl) {
+                    s.start = Io.Timestamp.now(io, .awake);
                     s.phase = .settle;
                     return .none;
                 }

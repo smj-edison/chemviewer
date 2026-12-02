@@ -148,6 +148,7 @@ save_what: struct {
     filter_formats: [2]cv.saving.Format = .{ .xyz, .traj },
 } = .{ .what = .all, .document = 0 },
 saving: ?*cv.saving.Saving = null,
+save_cancelled: bool = false,
 /// What the user is being asked about (see `leave`).
 leaving: ?Leaving = null,
 
@@ -389,7 +390,7 @@ fn copyText(app: *App) ![]u8 {
 var clipboard_blob: ?[]u8 = null;
 
 /// Offer `bytes` as text on the clipboard.
-fn setClipboardText(bytes: []const u8) !void {
+pub fn setClipboardText(bytes: []const u8) !void {
     const S = struct {
         fn provide(userdata: ?*anyopaque, mime_type: [*c]const u8, size: [*c]usize) callconv(.c) ?*const anyopaque {
             _ = mime_type; // every offered type is the same UTF-8 text
@@ -438,9 +439,12 @@ fn pasteXyzInner(app: *App, as_new: bool) !void {
     const has_frame = if (app.doc) |d| d.display.real.frame != null else false;
     if (!as_new and has_frame) {
         defer opened.source.deinit(app.io, app.gpa);
-        return app.appendFragment(opened.source.memory[0]);
+        try app.appendFragment(opened.source.memory[0]);
+        console_mod.echoUi(app, .{ .paste = .{ .text = text, .as_new = false } }, false);
+        return;
     }
     try app.install(opened, "clipboard.xyz");
+    console_mod.echoUi(app, .{ .paste = .{ .text = text, .as_new = true } }, false);
     app.inform("Pasted {d} atom{s} from the clipboard", .{
         opened.source.memory[0].len(), if (opened.source.memory[0].len() == 1) "" else "s",
     });
@@ -508,8 +512,10 @@ pub fn beginFineScrub(app: *App) void {
 }
 
 fn endFineScrub(app: *App) void {
+    const moved = app.fine_scrub_travel >= click_travel;
     app.fine_scrub = null;
     _ = c.SDL_SetWindowRelativeMouseMode(app.window, false);
+    if (moved) if (app.doc) |d| console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, false);
 }
 
 fn fineScrubMotion(app: *App, dx: f32) void {
@@ -540,6 +546,7 @@ fn keyFrame(app: *App, index: usize, held: bool) void {
     const d = app.doc orelse return;
     if (held and @min(index, d.frameCount() - 1) == d.current) return;
     app.setFrame(index);
+    console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, held);
 }
 
 /// One frame back; from between two, to the first of them.
@@ -1132,7 +1139,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
             }
             // A drag, which is in the hand, comes first.
             if (ev.key.key == c.SDLK_ESCAPE and app.saving != null and app.drag == null) {
-                app.stopSaving();
+                app.stopSavingCancelled();
                 return app.inform("Stopped saving", .{});
             }
             const d = &(app.doc orelse return);
@@ -1146,7 +1153,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 } else app.deselect(),
                 c.SDLK_DELETE, c.SDLK_BACKSPACE => app.deleteSelection(),
                 c.SDLK_N => console_mod.runUi(app, .{ .atom_numbers = .{ .on = !app.show_atom_numbers } }),
-                c.SDLK_SPACE => app.togglePlay(),
+                c.SDLK_SPACE => console_mod.runUi(app, if (app.playing) .{ .pause = .{} } else .{ .play = .{} }),
                 c.SDLK_RIGHT, c.SDLK_PERIOD => app.keyFrame(d.current + 1, held),
                 c.SDLK_LEFT, c.SDLK_COMMA => app.stepBack(held),
                 c.SDLK_PAGEDOWN => app.keyFrame(d.current + @max(1, n / 20), held),
@@ -1239,12 +1246,13 @@ pub fn deselectCore(app: *App) void {
 
 /// Replace the selection with the given 1-based atoms in one selection step.
 pub fn selectAtomsExact(app: *App, atoms: []const cv.commands.AtomId) void {
+    app.picks.selection.ensureTotalCapacity(app.gpa, atoms.len) catch return;
     var before = app.beginGesture() orelse return;
     defer app.endGesture(&before);
     app.picks.selection.clearRetainingCapacity();
     for (atoms) |a| {
         const idx = a.toZero() orelse continue;
-        if (app.isSelected(idx) == null) app.picks.selection.append(app.gpa, idx) catch return;
+        if (app.isSelected(idx) == null) app.picks.selection.appendAssumeCapacity(idx);
     }
 }
 
@@ -1341,9 +1349,11 @@ fn selectAll(app: *App) void {
 /// Ctrl+A: grow the selection to the whole molecules of the selected atoms;
 /// if that adds nothing (or nothing is selected), select everything.
 pub fn expandSelection(app: *App) void {
+    const d = app.doc orelse return;
+    const f = d.display.real.frame orelse return;
     const before = app.picks.selection.items.len;
     app.expandSelectionCore();
-    if (before == 0 or (app.doc != null and app.doc.?.display.real.frame != null and app.picks.selection.items.len == app.doc.?.display.real.frame.?.len())) {
+    if (before == 0 or app.picks.selection.items.len == f.len()) {
         console_mod.echoUi(app, .{ .select_all = .{} }, false);
     } else {
         console_mod.echoUi(app, .{ .select_molecule = .{} }, false);
@@ -1805,45 +1815,26 @@ pub const Edit = union(enum) {
 
 /// Change the selected internal coordinate of the current frame.
 pub fn applyEdit(app: *App, edit: Edit) void {
-    app.applyEditInner(edit) catch |e| app.fail("Edit failed: {t}", .{e});
-}
-
-fn applyEditInner(app: *App, edit: Edit) !void {
-    const gpa = app.gpa;
-    var tx = try app.beginEdit();
-    defer tx.deinit();
     const sel = app.selected();
-    var graph = try app.drawnGraph();
-    defer graph.deinit(gpa);
-    const p = tx.atoms.positions;
     switch (edit) {
-        .distance => |v| if (sel.len == 2) try cv.geometry.setDistance(gpa, p, graph, sel[0], sel[1], v, app.edit_mode),
-        .angle => |v| if (sel.len == 3) try cv.geometry.setAngle(gpa, p, graph, sel[0], sel[1], sel[2], v, app.edit_mode),
-        .dihedral => |v| if (sel.len == 4) try cv.geometry.setDihedral(gpa, p, graph, sel[0], sel[1], sel[2], sel[3], v, app.edit_mode),
-    }
-    if (!try app.commitEdit(&tx)) {
-        app.refuse("Nothing to change", .{});
-        return;
-    }
-    switch (edit) {
-        .distance => |v| if (sel.len == 2) console_mod.echoUi(app, .{ .set_distance = .{
+        .distance => |v| if (sel.len == 2) console_mod.runUi(app, .{ .set_distance = .{
             .i = cv.commands.AtomId.fromZero(sel[0]),
             .j = cv.commands.AtomId.fromZero(sel[1]),
             .value = v,
-        } }, false),
-        .angle => |v| if (sel.len == 3) console_mod.echoUi(app, .{ .set_angle = .{
+        } }),
+        .angle => |v| if (sel.len == 3) console_mod.runUi(app, .{ .set_angle = .{
             .i = cv.commands.AtomId.fromZero(sel[0]),
             .j = cv.commands.AtomId.fromZero(sel[1]),
             .k = cv.commands.AtomId.fromZero(sel[2]),
             .value = std.math.radiansToDegrees(v),
-        } }, false),
-        .dihedral => |v| if (sel.len == 4) console_mod.echoUi(app, .{ .set_dihedral = .{
+        } }),
+        .dihedral => |v| if (sel.len == 4) console_mod.runUi(app, .{ .set_dihedral = .{
             .i = cv.commands.AtomId.fromZero(sel[0]),
             .j = cv.commands.AtomId.fromZero(sel[1]),
             .k = cv.commands.AtomId.fromZero(sel[2]),
             .l = cv.commands.AtomId.fromZero(sel[3]),
             .value = std.math.radiansToDegrees(v),
-        } }, false),
+        } }),
     }
 }
 
@@ -2121,6 +2112,15 @@ fn finishSaveDialog(app: *App) void {
         const path = copy[0..p.len];
         const fmt = cv.saving.resolveDialog(path, filter, app.save_what.filter_formats);
         app.startSavingAs(app.save_what.what, path, fmt);
+        if (app.saving != null) {
+            const cmd: cv.commands.Command = switch (app.save_what.what) {
+                .frame => |idx| .{ .save = .{ .path = path, .what = .frame, .frame = .fromZero(idx) } },
+                .unsaved => .{ .save = .{ .path = path, .what = .unsaved } },
+                .all => .{ .save = .{ .path = path, .what = .all } },
+                .range => |r| .{ .save = .{ .path = path, .what = .range, .range = .{ .fromZero(r[0]), .fromZero(r[1]) } } },
+            };
+            console_mod.echoUi(app, cmd, false);
+        }
     }
 }
 
@@ -2138,6 +2138,7 @@ pub fn startSaving(app: *App, what: cv.saving.What, path: []const u8) void {
 fn startSavingAs(app: *App, what: cv.saving.What, path: []const u8, format: cv.saving.Format) void {
     const d = app.doc orelse return;
     if (app.saving != null) return app.refuse("Already saving; Esc stops it", .{});
+    app.save_cancelled = false;
     const opts: cv.saving.Options = .{
         .format = format,
         .energy_scale = cv.saving.energyScale(d.format, format),
@@ -2151,6 +2152,12 @@ fn stopSaving(app: *App) void {
     const s = app.saving orelse return;
     s.deinit();
     app.saving = null;
+}
+
+/// Abort an in-progress save due to Esc or Console Stop, recording cancellation for parked scripts.
+pub fn stopSavingCancelled(app: *App) void {
+    if (app.saving != null) app.save_cancelled = true;
+    app.stopSaving();
 }
 
 /// Go on saving, for at least a frame and about `budget` seconds.
@@ -2226,7 +2233,7 @@ pub fn leaveToPaste(app: *App, text: []const u8) void {
 /// Esc while the question is up: stops a save if there is one, else cancels.
 fn leaveEsc(app: *App) void {
     if (app.saving != null) {
-        app.stopSaving();
+        app.stopSavingCancelled();
         // With nothing left to ask, going on would look like leaving by Esc.
         if (app.session.anyUnsaved()) return;
     }
@@ -2237,10 +2244,18 @@ fn leaveEsc(app: *App) void {
 fn leaveNow(app: *App) void {
     const to = app.leaving orelse return;
     app.leaving = null;
+    const from_script = app.console.parked != null and app.console.parked.? == .leave;
     switch (to) {
         .quit => app.quit_requested = true,
-        .close => app.closeDocument(),
-        .open => |path| app.openFile(path.buf[0..path.len]),
+        .close => {
+            app.closeDocument();
+            if (!from_script) console_mod.echoUi(app, .{ .close = .{} }, false);
+        },
+        .open => |path| {
+            const p = path.buf[0..path.len];
+            app.openFile(p);
+            if (!from_script and app.doc != null) console_mod.echoUi(app, .{ .open = .{ .path = p } }, false);
+        },
         .paste => app.pasteXyz(true),
         .paste_text => |text| {
             defer app.gpa.free(text);
@@ -2250,7 +2265,10 @@ fn leaveNow(app: *App) void {
                 return app.fail("Paste failed: {t}", .{e});
             };
         },
-        .reload => recall_mod.reload(app),
+        .reload => {
+            recall_mod.reload(app);
+            if (!from_script) console_mod.echoUi(app, .{ .reload = .{} }, false);
+        },
     }
 }
 
@@ -2671,6 +2689,12 @@ const help = .{
         .{ "Ctrl+Shift+N", "new window" },
         .{ "F5", "reload the file and its data, keeping what was made of them" },
         .{ "Drop a data file or a folder", "attach data to the timeline" },
+    } },
+    .{ "Console & CLI", .{
+        .{ "` (backtick)", "show / hide the Python Console (Enter runs, Shift+Enter newline)" },
+        .{ "--python PATH", "choose Python 3.9+ interpreter (venv, conda, pixi, or system)" },
+        .{ "--script FILE", "run a Python script after opening FILE and exit" },
+        .{ "--repl", "run an interactive or piped Python REPL on stdin/stdout" },
     } },
 };
 
@@ -6529,4 +6553,69 @@ test "Ticket 06: Read-only queries, fast frame= reads without playhead move, and
     try expectEqual(@as(usize, 0), t.app.doc.?.current);
     try expectEqual(@as(usize, 0), t.app.doc.?.display.real.index);
     try expectEqual(@as(usize, 0), t.app.console.log.entries.items.len);
+}
+
+test "D36 review regressions: streamed open/diff_ref settling, save Esc cancel, finiteness, move.base, view_window" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cancel_out_buf: [256]u8 = undefined;
+    const cancel_out = try std.fmt.bufPrint(&cancel_out_buf, ".zig-cache/tmp/{s}/cancel.traj", .{&tmp.sub_path});
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+
+    // 1. Streamed cv.open() immediately followed by cv.positions() and cv.diff_ref(15) settle cleanly.
+    try runPython(&t,
+        \\cv.open("src/testdata/ethanol.traj", discard=True)
+        \\assert len(cv.positions()) == 9
+        \\cv.diff_ref(15)
+        \\assert cv.frame() == 15
+    );
+    try expectEqual(@as(usize, 14), t.app.diff.?.reference.index);
+
+    // 2. NaN/Inf, duplicate dihedral atoms, invalid move.base rejected before mutating state.
+    try runPython(&t,
+        \\for bad in (
+        \\    lambda: cv.move([float("nan"), 0, 0]),
+        \\    lambda: cv.rotate([float("nan"), 0, 0], 10.0),
+        \\    lambda: cv.orbit(float("inf"), 0.0),
+        \\    lambda: cv.pan(0.0, float("nan")),
+        \\    lambda: cv.zoom(float("nan")),
+        \\):
+        \\    try:
+        \\        bad()
+        \\        assert False
+        \\    except ValueError:
+        \\        pass
+        \\for bad_idx in (
+        \\    lambda: cv.set_dihedral(1, 2, 2, 3, 90.0),
+        \\    lambda: cv.move([1, 0, 0], base=999),
+        \\):
+        \\    try:
+        \\        bad_idx()
+        \\        assert False
+        \\    except IndexError:
+        \\        pass
+        \\# zero_indexed().view_window(0, 10) maps to 0-based [0, 10]
+        \\cv.zero_indexed().view_window(0, 10)
+    );
+    try expectEqual(@as(f64, 0), t.app.timeline.window.lo);
+    try expectEqual(@as(f64, 10), t.app.timeline.window.hi);
+
+    // 3. Esc cancelling an in-progress cv.save() raises RuntimeError instead of returning None.
+    var save_script_buf: [512]u8 = undefined;
+    const save_script = try std.fmt.bufPrint(&save_script_buf,
+        \\try:
+        \\    cv.save("{s}", what="all")
+        \\    assert False, "expected save cancellation error"
+        \\except RuntimeError:
+        \\    pass
+    , .{cancel_out});
+    try t.app.console.runtime.?.submit(save_script, .file, "<save_cancel>");
+    while (t.app.console.busy()) {
+        console_mod.update(&t.app);
+        if (t.app.saving != null) t.app.stopSavingCancelled(); // simulate Esc during save
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try expect(!t.app.console.runtime.?.lastJobFailed());
 }

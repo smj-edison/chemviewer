@@ -673,7 +673,10 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
     const label = (if (a.unitOf(k)) |u| ui.printZ(&buf, "{s} ({s})", .{ name, u }) else ui.printZ(&buf, "{s}", .{name})) catch "?";
     var on = s.laneOf(a, k) != null;
     if (c.igCheckbox(label.ptr, &on)) {
-        s.toggleLane(app.gpa, a, k) catch |e| app.fail("Could not show {s}: {t}", .{ name, e });
+        s.toggleLane(app.gpa, a, k) catch |e| {
+            app.fail("Could not show {s}: {t}", .{ name, e });
+            return;
+        };
         if (on) console_mod.echoUi(app, .{ .add_lane = .{ .variable = a.table.columns[k].name } }, false);
     }
     if (s.laneOf(a, k)) |i| {

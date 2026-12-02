@@ -176,6 +176,11 @@ something is picked up.
   search and min/max over a range on top; scripting only if the notation runs out.
   Decided: notation lanes and "Find frames" (D37); scripting as FreeCAD does it, every
   action a command echoed as Python, with CPython later (D36). Specs to come.*
+  *D36 done 2026-12-02: shared comptime `Command` schema (`src/commands.zig`), floating
+  Console panel (`` ` ``) echoing UI actions as runnable `cv.*` Python, runtime-loaded
+  CPython 3.9+ Stable ABI worker thread (`src/python/`), fast `frame=` queries, and
+  CLI `--python`, `--script`, and `--repl` over `stdin`/`stdout` (all 7 tickets under
+  `.scratch/commands-and-console/` resolved). D37 notation lanes and "Find frames" remain.*
 - [x] Fit to selected.
   *Triage 2026-12-01: small. No new key: F (and Fit to view) fits the selection if
   anything is selected, else the whole structure.*

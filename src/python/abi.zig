@@ -73,11 +73,13 @@ pub const Probe = struct {
     lib_path: []u8,
     version_major: u32,
     version_minor: u32,
+    prefix: []u8,
     sys_paths: [][]u8,
 
     pub fn deinit(p: *Probe, gpa: Allocator) void {
         gpa.free(p.exe_path);
         gpa.free(p.lib_path);
+        gpa.free(p.prefix);
         for (p.sys_paths) |s| gpa.free(s);
         gpa.free(p.sys_paths);
         p.* = undefined;
@@ -91,19 +93,26 @@ const probe_script =
     \\libdir = sysconfig.get_config_var("LIBDIR") or ""
     \\ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
     \\inst = sysconfig.get_config_var("INSTSONAME") or ""
+    \\fw = sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX") or ""
     \\if os.name == "nt":
     \\    ver = f"{sys.version_info[0]}{sys.version_info[1]}"
     \\    for base in (sys.base_prefix, sys.prefix, os.path.dirname(sys.executable)):
     \\        cands.append(os.path.join(base, f"python{ver}.dll"))
     \\else:
-    \\    for name in (ldlib, inst):
-    \\        if name:
-    \\            if os.path.isabs(name): cands.append(name)
-    \\            if libdir: cands.append(os.path.join(libdir, name))
-    \\            cands.append(os.path.join(sys.base_prefix, "lib", name))
-    \\            cands.append(os.path.join(sys.prefix, "lib", name))
+    \\    for name in (inst, ldlib):
+    \\        if not name or name.endswith(".a"):
+    \\            continue
+    \\        if os.path.isabs(name): cands.append(name)
+    \\        if libdir: cands.append(os.path.join(libdir, name))
+    \\        if fw: cands.append(os.path.join(fw, name))
+    \\        cands.append(os.path.join(sys.base_prefix, "lib", name))
+    \\        cands.append(os.path.join(sys.prefix, "lib", name))
+    \\    if sys.platform == "darwin":
+    \\        cands.append(os.path.join(sys.base_prefix, "Python"))
     \\lib = next((c for c in cands if c and os.path.isfile(c)), "")
     \\print(lib)
+    \\print(sys.prefix)
+    \\print(sys.executable)
     \\for p in sys.path:
     \\    if p: print(p)
 ;
@@ -112,7 +121,7 @@ const probe_script =
 /// to locate its shared `libpython`, verify version >= 3.9, and collect `sys.path`.
 pub fn probeExecutable(io: Io, gpa: Allocator, exe_path: []const u8) Error!Probe {
     const res = std.process.run(gpa, io, .{
-        .argv = &.{ exe_path, "-I", "-c", probe_script },
+        .argv = &.{ exe_path, "-S", "-c", "import site; site.main()\n" ++ probe_script },
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(64 * 1024),
     }) catch |e| switch (e) {
@@ -126,20 +135,6 @@ pub fn probeExecutable(io: Io, gpa: Allocator, exe_path: []const u8) Error!Probe
         else => return error.ProbeFailed,
     }
 
-    // Also run without -I so venv/site-packages appear in sys.path.
-    const site_res = std.process.run(gpa, io, .{
-        .argv = &.{ exe_path, "-c", "import sys\nfor p in sys.path:\n if p: print(p)\n" },
-        .stdout_limit = .limited(256 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    }) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-    defer if (site_res) |sr| {
-        gpa.free(sr.stdout);
-        gpa.free(sr.stderr);
-    };
-
     var lines = std.mem.splitScalar(u8, res.stdout, '\n');
     const ver_line = std.mem.trim(u8, lines.next() orelse return error.ProbeFailed, " \t\r");
     const dot = std.mem.findScalar(u8, ver_line, '.') orelse return error.ProbeFailed;
@@ -150,33 +145,25 @@ pub fn probeExecutable(io: Io, gpa: Allocator, exe_path: []const u8) Error!Probe
     const lib_line = std.mem.trim(u8, lines.next() orelse return error.ProbeFailed, " \t\r");
     if (lib_line.len == 0) return error.LibraryLoadFailed;
 
-    const owned_exe = try gpa.dupe(u8, exe_path);
+    const prefix_line = std.mem.trim(u8, lines.next() orelse return error.ProbeFailed, " \t\r");
+    const resolved_exe = std.mem.trim(u8, lines.next() orelse exe_path, " \t\r");
+
+    const owned_exe = try gpa.dupe(u8, if (resolved_exe.len > 0) resolved_exe else exe_path);
     errdefer gpa.free(owned_exe);
     const owned_lib = try gpa.dupe(u8, lib_line);
     errdefer gpa.free(owned_lib);
+    const owned_prefix = try gpa.dupe(u8, prefix_line);
+    errdefer gpa.free(owned_prefix);
 
     var paths: std.ArrayList([]u8) = .empty;
     errdefer {
         for (paths.items) |s| gpa.free(s);
         paths.deinit(gpa);
     }
-    const path_source = if (site_res) |sr| switch (sr.term) {
-        .exited => |c| if (c == 0) sr.stdout else "",
-        else => "",
-    } else "";
-    if (path_source.len > 0) {
-        var pl = std.mem.splitScalar(u8, path_source, '\n');
-        while (pl.next()) |raw| {
-            const p = std.mem.trim(u8, raw, " \t\r");
-            if (p.len == 0) continue;
-            try paths.append(gpa, try gpa.dupe(u8, p));
-        }
-    } else {
-        while (lines.next()) |raw| {
-            const p = std.mem.trim(u8, raw, " \t\r");
-            if (p.len == 0) continue;
-            try paths.append(gpa, try gpa.dupe(u8, p));
-        }
+    while (lines.next()) |raw| {
+        const p = std.mem.trim(u8, raw, " \t\r");
+        if (p.len == 0) continue;
+        try paths.append(gpa, try gpa.dupe(u8, p));
     }
 
     return .{
@@ -184,6 +171,7 @@ pub fn probeExecutable(io: Io, gpa: Allocator, exe_path: []const u8) Error!Probe
         .lib_path = owned_lib,
         .version_major = major,
         .version_minor = minor,
+        .prefix = owned_prefix,
         .sys_paths = try paths.toOwnedSlice(gpa),
     };
 }
@@ -199,15 +187,20 @@ pub fn discover(io: Io, gpa: Allocator, explicit: ?[]const u8, remembered: []con
         if (probeExecutable(io, gpa, remembered)) |probe| return probe else |_| {}
     }
 
-    const bin_sub = if (builtin.os.tag == .windows) "Scripts/python.exe" else "bin/python";
+    const bin_subs: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "python.exe", "Scripts/python.exe" }
+    else
+        &.{"bin/python"};
     const env_vars = [_][:0]const u8{ "VIRTUAL_ENV", "CONDA_PREFIX", "PIXI_ENVIRONMENT_PREFIX" };
     for (env_vars) |env_name| {
         if (std.c.getenv(env_name.ptr)) |raw| {
             const prefix = std.mem.span(raw);
             if (prefix.len == 0) continue;
-            const joined = try std.fs.path.join(gpa, &.{ prefix, bin_sub });
-            defer gpa.free(joined);
-            if (probeExecutable(io, gpa, joined)) |probe| return probe else |_| {}
+            for (bin_subs) |bin_sub| {
+                const joined = try std.fs.path.join(gpa, &.{ prefix, bin_sub });
+                defer gpa.free(joined);
+                if (probeExecutable(io, gpa, joined)) |probe| return probe else |_| {}
+            }
         }
     }
 
@@ -324,10 +317,15 @@ pub const Abi = struct {
 
     /// Initialize CPython (if not already initialized) and cache builtin types.
     /// Must be called on the Python thread before releasing the GIL.
-    pub fn initInterpreter(abi: *Abi, sys_paths: []const []const u8) Error!void {
-        if (abi.Py_IsInitialized() == 0) {
+    pub fn initInterpreter(abi: *Abi, probe: *const Probe) Error!void {
+        const was_init = abi.Py_IsInitialized() != 0;
+        if (!was_init) {
             abi.Py_InitializeEx(0); // 0 = do not install Python signal handlers
         }
+        errdefer if (!was_init and abi.Py_IsInitialized() != 0) {
+            _ = abi.PyEval_SaveThread();
+        };
+
         const builtins = abi.PyImport_ImportModule("builtins") orelse return error.MissingSymbol;
         defer abi.decRef(builtins);
 
@@ -342,25 +340,49 @@ pub const Abi = struct {
         abi.runtime_error = abi.PyObject_GetAttrString(builtins, "RuntimeError") orelse return error.MissingSymbol;
         abi.keyboard_interrupt = abi.PyObject_GetAttrString(builtins, "KeyboardInterrupt") orelse return error.MissingSymbol;
 
-        // Prepend/append probed sys.path entries (e.g. venv site-packages) if not present.
-        if (sys_paths.len > 0) {
-            if (abi.PySys_GetObject("path")) |py_path| {
-                const append_fn = abi.PyObject_GetAttrString(py_path, "append");
-                defer abi.decRef(append_fn);
-                if (append_fn != null) {
-                    for (sys_paths) |p| {
-                        const s = abi.PyUnicode_FromStringAndSize(p.ptr, @intCast(p.len)) orelse continue;
-                        defer abi.decRef(s);
-                        const tup = abi.PyTuple_New(1) orelse continue;
-                        defer abi.decRef(tup);
-                        abi.incRef(s);
-                        _ = abi.PyTuple_SetItem(tup, 0, s);
-                        const r = abi.PyObject_CallObject(append_fn, tup);
-                        abi.decRef(r);
-                        if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
+        // Apply probed environment's sys.path (prepended in order so venv/conda/pixi
+        // site-packages take precedence over system site-packages) plus sys.prefix/executable.
+        if (abi.PyImport_ImportModule("sys")) |sys_mod| {
+            defer abi.decRef(sys_mod);
+            if (probe.prefix.len > 0) {
+                if (abi.PyUnicode_FromStringAndSize(probe.prefix.ptr, @intCast(probe.prefix.len))) |s| {
+                    defer abi.decRef(s);
+                    _ = abi.PyObject_SetAttrString(sys_mod, "prefix", s);
+                }
+            }
+            if (probe.exe_path.len > 0) {
+                if (abi.PyUnicode_FromStringAndSize(probe.exe_path.ptr, @intCast(probe.exe_path.len))) |s| {
+                    defer abi.decRef(s);
+                    _ = abi.PyObject_SetAttrString(sys_mod, "executable", s);
+                }
+            }
+            if (probe.sys_paths.len > 0) {
+                if (abi.PySys_GetObject("path")) |py_path| {
+                    const insert_fn = abi.PyObject_GetAttrString(py_path, "insert");
+                    defer abi.decRef(insert_fn);
+                    if (insert_fn != null) {
+                        var idx: usize = probe.sys_paths.len;
+                        while (idx > 0) {
+                            idx -= 1;
+                            const p = probe.sys_paths[idx];
+                            const zero = abi.PyLong_FromLongLong(0) orelse continue;
+                            defer abi.decRef(zero);
+                            const s = abi.PyUnicode_FromStringAndSize(p.ptr, @intCast(p.len)) orelse continue;
+                            defer abi.decRef(s);
+                            const tup = abi.PyTuple_New(2) orelse continue;
+                            defer abi.decRef(tup);
+                            abi.incRef(zero);
+                            abi.incRef(s);
+                            _ = abi.PyTuple_SetItem(tup, 0, zero);
+                            _ = abi.PyTuple_SetItem(tup, 1, s);
+                            const r = abi.PyObject_CallObject(insert_fn, tup);
+                            abi.decRef(r);
+                            if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
+                        }
                     }
                 }
             }
+            if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
         }
     }
 
@@ -408,13 +430,10 @@ pub const Abi = struct {
 
     pub fn setErrorFmt(abi: *const Abi, exc: ?*PyObject, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
-        const msg = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch "internal error";
-        if (msg.ptr == &buf) {
-            buf[msg.len] = 0;
-            abi.PyErr_SetString(exc, @ptrCast(&buf));
-        } else {
-            abi.PyErr_SetString(exc, "internal error");
-        }
+        var w = Io.Writer.fixed(buf[0 .. buf.len - 1]);
+        w.print(fmt, args) catch {};
+        buf[w.end] = 0;
+        abi.PyErr_SetString(exc, @ptrCast(&buf));
     }
 };
 

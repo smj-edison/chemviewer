@@ -58,7 +58,10 @@ pub fn draw(app: *App, h: f32) void {
     c.igSetNextItemWidth(c.igGetFontSize() * 5.5);
     // A blend runs by too fast to read.
     var number = (if (app.playing) @floor(head) else head) + 1;
-    if (c.igInputDouble("##frame", &number, 0, 0, "%.10g", enter)) app.goTo(number - 1);
+    if (c.igInputDouble("##frame", &number, 0, 0, "%.10g", enter)) {
+        app.goTo(number - 1);
+        App.console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, false);
+    }
     ui.tooltip("Type a frame number and press Enter. Between two frames, the structure and all values are those of the last one before.");
     c.igSameLine(0, -1);
     ui.text("/ {d}", .{n});
@@ -68,7 +71,10 @@ pub fn draw(app: *App, h: f32) void {
         c.igSetNextItemWidth(c.igGetFontSize() * 7);
         if (x.valueAt(at)) |v| {
             var value = v;
-            if (c.igInputDouble("##coordinate", &value, 0, 0, "%.15g", enter) and std.math.isFinite(value)) app.goTo(x.positionAt(x.placeOf(value)));
+            if (c.igInputDouble("##coordinate", &value, 0, 0, "%.15g", enter) and std.math.isFinite(value)) {
+                app.goTo(x.positionAt(x.placeOf(value)));
+                App.console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, false);
+            }
         } else {
             var none = "-".*;
             _ = c.igInputText("##coordinate", &none, none.len + 1, c.ImGuiInputTextFlags_ReadOnly, null, null);
@@ -128,7 +134,7 @@ pub fn draw(app: *App, h: f32) void {
         } else app.unlocked_at = null;
     }
     const id = ui.printZ(&id_buf, "{s}###lock", .{lock_label}) catch "Lock###lock";
-    if (c.igCheckbox(id.ptr, &lock)) app.setLockRotation(lock);
+    if (c.igCheckbox(id.ptr, &lock)) App.console_mod.runUi(app, .{ .lock_rotation = .{ .on = lock } });
     if (c.igIsItemHovered(0) and c.igBeginTooltip()) {
         defer c.igEndTooltip();
         c.igPushTextWrapPos(c.igGetFontSize() * 30);

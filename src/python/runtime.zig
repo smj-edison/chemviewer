@@ -157,7 +157,7 @@ fn ensureGlobalAbi(io: Io, explicit: ?[]const u8, remembered: []const u8) abi_mo
     errdefer probe.deinit(perm);
 
     var a = try Abi.load(perm, probe.lib_path);
-    try a.initInterpreter(probe.sys_paths);
+    try a.initInterpreter(&probe);
     // Release the main GIL immediately so worker threads can acquire via PyGILState_Ensure.
     _ = a.PyEval_SaveThread();
 
@@ -166,6 +166,7 @@ fn ensureGlobalAbi(io: Io, explicit: ?[]const u8, remembered: []const u8) abi_mo
     global_version = .{ probe.version_major, probe.version_minor };
     // Free remaining probe slices (keep exe_path).
     perm.free(probe.lib_path);
+    perm.free(probe.prefix);
     for (probe.sys_paths) |s| perm.free(s);
     perm.free(probe.sys_paths);
     return &global_abi.?;
@@ -192,11 +193,14 @@ pub const Runtime = struct {
 
     /// Worker thread & job queue synchronization.
     mutex: Io.Mutex = .init,
+    ready_cond: Io.Condition = .init,
     job_cond: Io.Condition = .init,
     done_cond: Io.Condition = .init,
     reply_cond: Io.Condition = .init,
 
     worker: ?Io.Future(void) = null,
+    ready: bool = false,
+    init_ok: bool = false,
     stopping: bool = false,
     worker_tid: std.atomic.Value(c_ulong) = .init(0),
 
@@ -235,19 +239,43 @@ pub const Runtime = struct {
         rt.ctx_one = .{ .rt = rt, .zero_indexed = false };
         rt.ctx_zero = .{ .rt = rt, .zero_indexed = true };
         rt.worker = try io.concurrent(workerMain, .{rt});
+
+        // Wait until the worker finishes initializing its Python namespace.
+        const ok = blk: {
+            rt.mutex.lockUncancelable(io);
+            defer rt.mutex.unlock(io);
+            while (!rt.ready) rt.ready_cond.waitUncancelable(io, &rt.mutex);
+            break :blk rt.init_ok;
+        };
+        if (!ok) {
+            rt.deinit();
+            return error.ProbeFailed;
+        }
         return rt;
     }
 
-    pub fn deinit(rt: *Runtime) void {
-        rt.stop();
+    /// Permanently mark this Runtime as shutting down so no new jobs can be
+    /// submitted and any threads waiting on `waitIdle` or `roundTripUi` wake up.
+    pub fn beginShutdown(rt: *Runtime) void {
         {
             rt.mutex.lockUncancelable(rt.io);
             defer rt.mutex.unlock(rt.io);
             rt.stopping = true;
+            rt.cancel_requested = true;
             rt.job_cond.broadcast(rt.io);
             rt.done_cond.broadcast(rt.io);
             rt.reply_cond.broadcast(rt.io);
         }
+        const tid = rt.worker_tid.load(.acquire);
+        if (tid != 0) {
+            const gstate = rt.abi.PyGILState_Ensure();
+            defer rt.abi.PyGILState_Release(gstate);
+            _ = rt.abi.PyThreadState_SetAsyncExc(tid, rt.abi.keyboard_interrupt);
+        }
+    }
+
+    pub fn deinit(rt: *Runtime) void {
+        rt.beginShutdown();
         if (rt.worker) |*w| w.await(rt.io);
         if (rt.pending_job) |j| {
             rt.gpa.free(j.code);
@@ -302,8 +330,8 @@ pub const Runtime = struct {
     }
 
     /// Submit a Python snippet to run asynchronously on the worker thread.
-    /// Returns `error.Busy` if a script is already running.
-    pub fn submit(rt: *Runtime, code: []const u8, mode: JobMode, filename: []const u8) error{ Busy, OutOfMemory }!void {
+    /// Returns `error.Busy` if a script is already running, or `error.Stopping` during shutdown.
+    pub fn submit(rt: *Runtime, code: []const u8, mode: JobMode, filename: []const u8) error{ Busy, Stopping, OutOfMemory }!void {
         const owned_code = try rt.gpa.dupe(u8, code);
         errdefer rt.gpa.free(owned_code);
         const owned_file = try rt.gpa.dupe(u8, filename);
@@ -311,6 +339,7 @@ pub const Runtime = struct {
 
         rt.mutex.lockUncancelable(rt.io);
         defer rt.mutex.unlock(rt.io);
+        if (rt.stopping) return error.Stopping;
         if (rt.running or rt.pending_job != null) return error.Busy;
         if (rt.pending_reply) |*old| {
             old.deinit(rt.gpa);
@@ -370,12 +399,8 @@ pub const Runtime = struct {
         if (rt.wake_fn) |f| f(rt.wake_ctx);
     }
 
-    fn pushOutput(rt: *Runtime, is_err: bool, text: []const u8) void {
+    fn enqueueConsoleLine(rt: *Runtime, is_err: bool, text: []const u8) void {
         if (text.len == 0) return;
-        if (rt.mirror_stdio) {
-            const f = if (is_err) Io.File.stderr() else Io.File.stdout();
-            f.writeStreamingAll(rt.io, text) catch {};
-        }
         rt.mutex.lockUncancelable(rt.io);
         defer rt.mutex.unlock(rt.io);
         const copy = rt.gpa.dupe(u8, text) catch return;
@@ -422,11 +447,31 @@ pub const Runtime = struct {
 
     fn workerMain(rt: *Runtime) void {
         // Initialize this Runtime's Python namespace and `cv` module once.
-        const globals = rt.setupNamespace() orelse return;
+        const globals = rt.setupNamespace();
+        {
+            rt.mutex.lockUncancelable(rt.io);
+            defer rt.mutex.unlock(rt.io);
+            rt.init_ok = globals != null;
+            rt.ready = true;
+            if (globals == null) rt.stopping = true;
+            rt.ready_cond.broadcast(rt.io);
+        }
+        const g = globals orelse return;
         defer {
             const gstate = rt.abi.PyGILState_Ensure();
             defer rt.abi.PyGILState_Release(gstate);
-            rt.abi.decRef(globals);
+            // Restore process sys.stdout/sys.stderr and unregister `chemviewer` from
+            // sys.modules BEFORE `Runtime.deinit` destroys `rt`, preventing capsule UAF.
+            if (rt.abi.PyDict_GetItemString(g, "_cv_teardown")) |td| {
+                const tup = rt.abi.PyTuple_New(0);
+                if (tup != null) {
+                    const r = rt.abi.PyObject_CallObject(td, tup);
+                    rt.abi.decRef(r);
+                    rt.abi.decRef(tup);
+                    if (rt.abi.PyErr_Occurred() != null) rt.abi.PyErr_Clear();
+                }
+            }
+            rt.abi.decRef(g);
         }
 
         while (true) {
@@ -447,7 +492,7 @@ pub const Runtime = struct {
                 rt.gpa.free(job.filename);
             }
 
-            const outcome = rt.executeJob(globals, job);
+            const outcome = rt.executeJob(g, job);
 
             rt.mutex.lockUncancelable(rt.io);
             rt.running = false;
@@ -464,20 +509,27 @@ pub const Runtime = struct {
         const gstate = abi.PyGILState_Ensure();
         defer abi.PyGILState_Release(gstate);
 
-        const globals = abi.PyDict_New() orelse return null;
-        errdefer abi.decRef(globals);
+        const globals = abi.PyDict_New() orelse {
+            if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
+            return null;
+        };
+        var ok = false;
+        defer if (!ok) {
+            if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
+            abi.decRef(globals);
+        };
 
         const builtins = abi.PyImport_ImportModule("builtins") orelse return null;
         defer abi.decRef(builtins);
-        _ = abi.PyDict_SetItemString(globals, "__builtins__", builtins);
+        if (abi.PyDict_SetItemString(globals, "__builtins__", builtins) != 0) return null;
 
         const cv_mod = rt.createCvModule(&rt.ctx_one, "chemviewer") orelse return null;
         defer abi.decRef(cv_mod);
-        _ = abi.PyDict_SetItemString(globals, "cv", cv_mod);
+        if (abi.PyDict_SetItemString(globals, "cv", cv_mod) != 0) return null;
 
         // Register in sys.modules so `import chemviewer as cv` also works.
         if (abi.PyImport_GetModuleDict()) |modules| {
-            _ = abi.PyDict_SetItemString(modules, "chemviewer", cv_mod);
+            if (abi.PyDict_SetItemString(modules, "chemviewer", cv_mod) != 0) return null;
         }
 
         // Install stream writer callback for stdout/stderr capture.
@@ -487,14 +539,11 @@ pub const Runtime = struct {
         defer abi.decRef(mod_name);
         const write_fn = abi.PyCFunction_NewEx(&stream_write_def, cap, mod_name) orelse return null;
         defer abi.decRef(write_fn);
-        _ = abi.PyDict_SetItemString(globals, "_cv_write_stream", write_fn);
+        if (abi.PyDict_SetItemString(globals, "_cv_write_stream", write_fn) != 0) return null;
 
-        const r = abi.PyRun_StringFlags(bootstrap_py, abi_mod.Py_file_input, globals, globals, null);
-        if (r == null) {
-            abi.PyErr_Clear();
-            return null;
-        }
+        const r = abi.PyRun_StringFlags(bootstrap_py, abi_mod.Py_file_input, globals, globals, null) orelse return null;
         abi.decRef(r);
+        ok = true;
         return globals;
     }
 
@@ -504,6 +553,7 @@ pub const Runtime = struct {
         const abi = rt.abi;
         const gstate = abi.PyGILState_Ensure();
         defer abi.PyGILState_Release(gstate);
+        defer if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
 
         rt.worker_tid.store(abi.PyThread_get_thread_ident(), .release);
         defer rt.worker_tid.store(0, .release);
@@ -543,25 +593,22 @@ pub const Runtime = struct {
         _ = abi.PyTuple_SetItem(args, 1, py_mode);
         _ = abi.PyTuple_SetItem(args, 2, py_file);
 
-        const res = abi.PyObject_CallObject(runner, args);
-        if (res == null) {
-            abi.PyErr_Clear();
-            return .{ .failed = true };
-        }
+        const res = abi.PyObject_CallObject(runner, args) orelse return .{ .failed = true };
         defer abi.decRef(res);
         // `_cv_exec` returns 0 on ok, 1 on error, 2 when `--repl` needs more lines.
         const code = abi.PyLong_AsLongLong(res);
-        if (abi.PyErr_Occurred() != null) {
-            abi.PyErr_Clear();
-            return .{ .failed = true };
-        }
+        if (abi.PyErr_Occurred() != null) return .{ .failed = true };
         return .{ .failed = code == 1, .more = code == 2 };
     }
 
     fn createCvModule(rt: *Runtime, ctx: *CapsuleCtx, name: [:0]const u8) ?*PyObject {
         const abi = rt.abi;
         const mod = abi.PyModule_New(name.ptr) orelse return null;
-        errdefer abi.decRef(mod);
+        var ok = false;
+        defer if (!ok) {
+            if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
+            abi.decRef(mod);
+        };
 
         const cap = abi.PyCapsule_New(ctx, capsule_name.ptr, null) orelse return null;
         defer abi.decRef(cap);
@@ -590,6 +637,7 @@ pub const Runtime = struct {
             abi.decRef(zi_fn);
             return null;
         }
+        ok = true;
         return mod;
     }
 };
@@ -601,27 +649,55 @@ const bootstrap_py: [:0]const u8 =
     \\    def __init__(self, fn, is_err):
     \\        self._fn = fn
     \\        self._is_err = is_err
+    \\        self._buf = ""
     \\    def write(self, s):
-    \\        if s:
-    \\            self._fn(self._is_err, str(s))
-    \\        return len(s)
+    \\        if not s:
+    \\            return 0
+    \\        text = str(s)
+    \\        # Mirror immediately to process stdout/stderr (flushed for pipes/terminals).
+    \\        self._fn(self._is_err, text, True)
+    \\        # Line-buffer for the Console panel so `print("a =", 1)` stays on one line.
+    \\        self._buf += text
+    \\        while "\n" in self._buf:
+    \\            line, self._buf = self._buf.split("\n", 1)
+    \\            self._fn(self._is_err, line.rstrip("\r") + "\n", False)
+    \\        return len(text)
     \\    def flush(self):
     \\        pass
+    \\    def flush_console(self):
+    \\        if self._buf:
+    \\            self._fn(self._is_err, self._buf, False)
+    \\            self._buf = ""
     \\    def isatty(self):
     \\        return False
     \\
     \\_cv_stdout = _CvStream(_cv_write_stream, False)
     \\_cv_stderr = _CvStream(_cv_write_stream, True)
     \\_cv_repl_buf = []
+    \\_cv_mod_ref = cv
+    \\_cv_user_ns = {"__builtins__": __builtins__, "__name__": "__main__", "cv": cv}
     \\
     \\def _cv_activate_streams():
     \\    sys.stdout = _cv_stdout
     \\    sys.stderr = _cv_stderr
     \\
+    \\def _cv_flush_streams():
+    \\    _cv_stdout.flush_console()
+    \\    _cv_stderr.flush_console()
+    \\
+    \\def _cv_teardown():
+    \\    _cv_flush_streams()
+    \\    if sys.stdout is _cv_stdout:
+    \\        sys.stdout = sys.__stdout__
+    \\    if sys.stderr is _cv_stderr:
+    \\        sys.stderr = sys.__stderr__
+    \\    if sys.modules.get("chemviewer") is _cv_mod_ref:
+    \\        del sys.modules["chemviewer"]
+    \\    _cv_user_ns.clear()
+    \\
     \\_cv_activate_streams()
     \\
     \\def _cv_run_code(src, interactive, filename):
-    \\    ns = globals()
     \\    try:
     \\        if interactive:
     \\            try:
@@ -630,11 +706,13 @@ const bootstrap_py: [:0]const u8 =
     \\                code = compile(src, filename, "exec")
     \\        else:
     \\            code = compile(src, filename, "exec")
-    \\        exec(code, ns, ns)
+    \\        exec(code, _cv_user_ns, _cv_user_ns)
     \\        return 0
     \\    except BaseException:
     \\        traceback.print_exc()
     \\        return 1
+    \\    finally:
+    \\        _cv_flush_streams()
     \\
     \\def _cv_exec(src, mode, filename):
     \\    if mode == "repl_eof":
@@ -657,17 +735,19 @@ const bootstrap_py: [:0]const u8 =
     \\        except (OverflowError, SyntaxError, ValueError):
     \\            _cv_repl_buf.clear()
     \\            traceback.print_exc()
+    \\            _cv_flush_streams()
     \\            return 1
     \\        if code is None:
     \\            return 2
     \\        _cv_repl_buf.clear()
-    \\        ns = globals()
     \\        try:
-    \\            exec(code, ns, ns)
+    \\            exec(code, _cv_user_ns, _cv_user_ns)
     \\            return 0
     \\        except BaseException:
     \\            traceback.print_exc()
     \\            return 1
+    \\        finally:
+    \\            _cv_flush_streams()
     \\    return _cv_run_code(src, mode == "interactive", filename)
     \\
 ;
@@ -681,11 +761,28 @@ var stream_write_def: PyMethodDef = .{
 
 fn pyWriteStream(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
     const ctx = getCapsuleCtx(self_cap) orelse return null;
-    const abi = ctx.rt.abi;
-    if (args == null or abi.PyTuple_Size(args) != 2) return abi.newNone();
+    const rt = ctx.rt;
+    const abi = rt.abi;
+    if (args == null or abi.PyTuple_Size(args) != 3) return abi.newNone();
     const is_err = abi.PyObject_IsTrue(abi.PyTuple_GetItem(args, 0)) == 1;
-    const text = abi.strSlice(abi.PyTuple_GetItem(args, 1)) orelse return abi.newNone();
-    ctx.rt.pushOutput(is_err, text);
+    const str_obj = abi.PyTuple_GetItem(args, 1) orelse return abi.newNone();
+    const mirror_only = abi.PyObject_IsTrue(abi.PyTuple_GetItem(args, 2)) == 1;
+    const text = abi.strSlice(str_obj) orelse return abi.newNone();
+    if (text.len == 0) return abi.newNone();
+
+    if (mirror_only) {
+        if (rt.mirror_stdio) {
+            // Release the GIL across potentially blocking pipe writes so `Stop` never freezes the UI.
+            abi.incRef(str_obj);
+            defer abi.decRef(str_obj);
+            const tstate = abi.PyEval_SaveThread();
+            defer abi.PyEval_RestoreThread(tstate);
+            const f = if (is_err) Io.File.stderr() else Io.File.stdout();
+            f.writeStreamingAll(rt.io, text) catch {};
+        }
+    } else {
+        rt.enqueueConsoleLine(is_err, text);
+    }
     return abi.newNone();
 }
 
@@ -736,7 +833,11 @@ fn makeCommandWrapper(comptime tag: Command.Tag) type {
         fn call(self_cap: ?*PyObject, args: ?*PyObject, kwargs: ?*PyObject) callconv(.c) ?*PyObject {
             const ctx = getCapsuleCtx(self_cap) orelse return null;
             const rt = ctx.rt;
-            const payload = parseStructPayload(rt.abi, rt.gpa, Payload, @tagName(tag), args, kwargs, ctx.zero_indexed) orelse return null;
+            var payload = parseStructPayload(rt.abi, rt.gpa, Payload, @tagName(tag), args, kwargs, ctx.zero_indexed) catch return null;
+            if (tag == .view_window and ctx.zero_indexed) {
+                payload.start += 1;
+                payload.end += 1;
+            }
             const cmd = @unionInit(Command, @tagName(tag), payload);
             var reply = rt.roundTripUi(.{ .command = cmd });
             defer reply.deinit(rt.gpa);
@@ -776,7 +877,7 @@ fn makeQueryWrapper(comptime tag: std.meta.Tag(Query)) type {
                 }
                 break :blk @unionInit(Query, @tagName(tag), {});
             } else blk: {
-                const payload = parseStructPayload(rt.abi, rt.gpa, Payload, @tagName(tag), args, kwargs, ctx.zero_indexed) orelse return null;
+                const payload = parseStructPayload(rt.abi, rt.gpa, Payload, @tagName(tag), args, kwargs, ctx.zero_indexed) catch return null;
                 break :blk @unionInit(Query, @tagName(tag), payload);
             };
             var reply = rt.roundTripUi(.{ .query = q });
@@ -795,6 +896,8 @@ fn hasAnyDictItems(abi: *const Abi, dict: ?*PyObject) bool {
 
 // ----------------------------------------- comptime Python -> Zig arg parser
 
+const ParseError = error{PyError};
+
 fn parseStructPayload(
     abi: *const Abi,
     gpa: Allocator,
@@ -803,12 +906,12 @@ fn parseStructPayload(
     args: ?*PyObject,
     kwargs: ?*PyObject,
     zero_indexed: bool,
-) ?Payload {
+) ParseError!Payload {
     const info = @typeInfo(Payload).@"struct";
     const nargs: usize = if (args != null) @intCast(@max(0, abi.PyTuple_Size(args))) else 0;
     if (nargs > info.field_names.len) {
         abi.setErrorFmt(abi.type_error, "{s}() takes at most {d} positional argument(s) ({d} given)", .{ fn_name, info.field_names.len, nargs });
-        return null;
+        return error.PyError;
     }
 
     // Reject unknown keyword arguments up front.
@@ -819,7 +922,7 @@ fn parseStructPayload(
         while (abi.PyDict_Next(kwargs, &pos, &k, &v) != 0) {
             const kstr = abi.strSlice(k) orelse {
                 abi.setErrorFmt(abi.type_error, "{s}() keywords must be strings", .{fn_name});
-                return null;
+                return error.PyError;
             };
             var known = false;
             inline for (info.field_names) |fname| {
@@ -827,18 +930,14 @@ fn parseStructPayload(
             }
             if (!known) {
                 abi.setErrorFmt(abi.type_error, "{s}() got an unexpected keyword argument '{s}'", .{ fn_name, kstr });
-                return null;
+                return error.PyError;
             }
         }
     }
 
     var out: Payload = undefined;
     var parsed_count: usize = 0;
-    errdefer {
-        inline for (info.field_names, info.field_types, 0..) |fname, T, idx| {
-            if (idx < parsed_count) freeParsedField(gpa, T, @field(out, fname));
-        }
-    }
+    errdefer freeUpTo(gpa, Payload, &out, parsed_count);
 
     inline for (info.field_names, info.field_types, info.field_attrs, 0..) |fname, T, attrs, idx| {
         const pos_obj: ?*PyObject = if (idx < nargs) abi.PyTuple_GetItem(args, @intCast(idx)) else null;
@@ -846,22 +945,16 @@ fn parseStructPayload(
 
         if (pos_obj != null and kw_obj != null) {
             abi.setErrorFmt(abi.type_error, "{s}() got multiple values for argument '{s}'", .{ fn_name, fname });
-            freeUpTo(gpa, Payload, &out, parsed_count);
-            return null;
+            return error.PyError;
         }
         const obj = pos_obj orelse kw_obj;
         if (obj) |py_val| {
-            const val = parsePyValue(abi, gpa, T, fname, py_val, zero_indexed) orelse {
-                freeUpTo(gpa, Payload, &out, parsed_count);
-                return null;
-            };
-            @field(out, fname) = val;
+            @field(out, fname) = try parsePyValue(abi, gpa, T, fname, py_val, zero_indexed);
         } else if (attrs.defaultValue(T)) |def| {
             @field(out, fname) = def;
         } else {
             abi.setErrorFmt(abi.type_error, "{s}() missing required argument: '{s}'", .{ fn_name, fname });
-            freeUpTo(gpa, Payload, &out, parsed_count);
-            return null;
+            return error.PyError;
         }
         parsed_count = idx + 1;
     }
@@ -893,120 +986,120 @@ fn parsePyValue(
     comptime fname: []const u8,
     obj: *PyObject,
     zero_indexed: bool,
-) ?T {
+) ParseError!T {
     if (T == bool) {
         if (!abi.isBool(obj)) {
             abi.setErrorFmt(abi.type_error, "'{s}' must be a bool", .{fname});
-            return null;
+            return error.PyError;
         }
         return abi.PyObject_IsTrue(obj) == 1;
     }
     if (T == f64) {
         if (!abi.isFloatOrInt(obj)) {
             abi.setErrorFmt(abi.type_error, "'{s}' must be a number", .{fname});
-            return null;
+            return error.PyError;
         }
         const v = abi.PyFloat_AsDouble(obj);
-        if (abi.PyErr_Occurred() != null) return null;
+        if (abi.PyErr_Occurred() != null) return error.PyError;
         return v;
     }
     if (T == []const u8) {
         const s = abi.strSlice(obj) orelse {
             abi.setErrorFmt(abi.type_error, "'{s}' must be a str", .{fname});
-            return null;
+            return error.PyError;
         };
         if (s.len == 0) return "";
         return gpa.dupe(u8, s) catch {
             abi.PyErr_SetString(abi.runtime_error, "out of memory");
-            return null;
+            return error.PyError;
         };
     }
     if (T == AtomId or T == FrameId) {
         if (!abi.isInt(obj)) {
             abi.setErrorFmt(abi.type_error, "'{s}' must be an int", .{fname});
-            return null;
+            return error.PyError;
         }
         const raw = abi.PyLong_AsLongLong(obj);
-        if (abi.PyErr_Occurred() != null) return null;
-        const one_based: i64 = if (zero_indexed) raw + 1 else raw;
+        if (abi.PyErr_Occurred() != null) return error.PyError;
+        const one_based: i64 = if (zero_indexed)
+            std.math.add(i64, raw, 1) catch {
+                abi.setErrorFmt(abi.index_error, "'{s}' index out of range", .{fname});
+                return error.PyError;
+            }
+        else
+            raw;
         if (one_based <= 0) {
             if (zero_indexed) {
                 abi.setErrorFmt(abi.index_error, "'{s}' index {d} must be >= 0", .{ fname, raw });
             } else {
                 abi.setErrorFmt(abi.index_error, "'{s}' index {d} must be >= 1 (1-based)", .{ fname, raw });
             }
-            return null;
+            return error.PyError;
         }
         const Backing = @typeInfo(T).@"enum".tag_type;
         if (one_based > std.math.maxInt(Backing)) {
             abi.setErrorFmt(abi.index_error, "'{s}' index out of range", .{fname});
-            return null;
+            return error.PyError;
         }
         return @fromBackingInt(@intCast(@as(Backing, @intCast(one_based))));
     }
     if (T == []const AtomId) {
         if (abi.isStr(obj)) {
             abi.setErrorFmt(abi.type_error, "'{s}' must be a sequence of atom indices, not str", .{fname});
-            return null;
+            return error.PyError;
         }
         const n_raw = abi.PySequence_Size(obj);
         if (n_raw < 0) {
             abi.PyErr_Clear();
             abi.setErrorFmt(abi.type_error, "'{s}' must be a sequence of atom indices", .{fname});
-            return null;
+            return error.PyError;
         }
         const n: usize = @intCast(n_raw);
         if (n == 0) return &.{};
         const slice = gpa.alloc(AtomId, n) catch {
             abi.PyErr_SetString(abi.runtime_error, "out of memory");
-            return null;
+            return error.PyError;
         };
         errdefer gpa.free(slice);
         for (0..n) |i| {
-            const item = abi.PySequence_GetItem(obj, @intCast(i)) orelse {
-                gpa.free(slice);
-                return null;
-            };
+            const item = abi.PySequence_GetItem(obj, @intCast(i)) orelse return error.PyError;
             defer abi.decRef(item);
-            slice[i] = parsePyValue(abi, gpa, AtomId, fname, item, zero_indexed) orelse {
-                gpa.free(slice);
-                return null;
-            };
+            slice[i] = try parsePyValue(abi, gpa, AtomId, fname, item, zero_indexed);
         }
         return slice;
     }
     switch (@typeInfo(T)) {
         .optional => |opt| {
             if (abi.isNone(obj)) return null;
-            return parsePyValue(abi, gpa, opt.child, fname, obj, zero_indexed);
+            return try parsePyValue(abi, gpa, opt.child, fname, obj, zero_indexed);
         },
         .array => |arr| {
             if (abi.isStr(obj)) {
                 abi.setErrorFmt(abi.type_error, "'{s}' must be a sequence of length {d}", .{ fname, arr.len });
-                return null;
+                return error.PyError;
             }
             const n_raw = abi.PySequence_Size(obj);
             if (n_raw != arr.len) {
                 if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
                 abi.setErrorFmt(abi.value_error, "'{s}' must have length {d}", .{ fname, arr.len });
-                return null;
+                return error.PyError;
             }
             var res: T = undefined;
             for (0..arr.len) |i| {
-                const item = abi.PySequence_GetItem(obj, @intCast(i)) orelse return null;
+                const item = abi.PySequence_GetItem(obj, @intCast(i)) orelse return error.PyError;
                 defer abi.decRef(item);
-                res[i] = parsePyValue(abi, gpa, arr.child, fname, item, zero_indexed) orelse return null;
+                res[i] = try parsePyValue(abi, gpa, arr.child, fname, item, zero_indexed);
             }
             return res;
         },
         .@"enum" => {
             const s = abi.strSlice(obj) orelse {
                 abi.setErrorFmt(abi.type_error, "'{s}' must be a str", .{fname});
-                return null;
+                return error.PyError;
             };
             return std.meta.stringToEnum(T, s) orelse {
                 abi.setErrorFmt(abi.value_error, "invalid value '{s}' for '{s}'", .{ s, fname });
-                return null;
+                return error.PyError;
             };
         },
         else => @compileError("unsupported Python parameter type: " ++ @typeName(T)),
@@ -1350,4 +1443,58 @@ test "REPL line mode accumulates multi-line codeop blocks and recovers from synt
     defer combined.deinit(testing.allocator);
     for (out.items) |c| try combined.appendSlice(testing.allocator, c.text);
     try testing.expect(std.mem.indexOf(u8, combined.items, "ok_eof") != null);
+}
+
+test "optional None, invalid optional arg, maxInt overflow, line-buffered print, and clean globals" {
+    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    defer rt.deinit();
+
+    const Tracker = struct {
+        calls: usize = 0,
+        fn handle(self: *@This(), _: Request) Reply {
+            self.calls += 1;
+            return Reply.okNone();
+        }
+    };
+    var tr: Tracker = .{};
+
+    // 1. Explicit None on optional args succeeds cleanly (no SystemError).
+    try rt.submit("cv.positions(frame=None)\ncv.move([1, 0, 0], atoms=None, base=None)", .file, "<opt_none>");
+    try pumpUntilDone(rt, &tr, Tracker.handle);
+    try testing.expect(!rt.lastJobFailed());
+    try testing.expectEqual(@as(usize, 2), tr.calls);
+
+    // 2. Invalid value on optional arg raises TypeError and does NOT dispatch to UI!
+    tr.calls = 0;
+    try rt.submit(
+        \\try:
+        \\    cv.move([1, 0, 0], atoms="bad")
+        \\    assert False
+        \\except TypeError:
+        \\    pass
+        \\try:
+        \\    cv.zero_indexed().goto((1 << 63) - 1)
+        \\    assert False
+        \\except IndexError:
+        \\    pass
+        \\assert "_cv_exec" not in globals()
+        \\assert "cv" in globals()
+    , .file, "<opt_err>");
+    try pumpUntilDone(rt, &tr, Tracker.handle);
+    try testing.expect(!rt.lastJobFailed());
+    try testing.expectEqual(@as(usize, 0), tr.calls);
+
+    // 3. Single print() with multiple args emits ONE line chunk to Console.
+    try rt.submit("print('a =', 1, 2)", .file, "<print_line>");
+    try pumpUntilDone(rt, &tr, Tracker.handle);
+    try testing.expect(!rt.lastJobFailed());
+
+    var out: std.ArrayList(OutputChunk) = .empty;
+    defer {
+        for (out.items) |c| testing.allocator.free(c.text);
+        out.deinit(testing.allocator);
+    }
+    try rt.drainOutput(&out);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqualStrings("a = 1 2\n", out.items[0].text);
 }

@@ -17,6 +17,7 @@ const ui = @import("ui.zig");
 const plot_mod = @import("plot.zig");
 const data_mod = @import("data.zig");
 const recall_mod = @import("recall.zig");
+const drag_mod = @import("drag.zig");
 
 pub const Origin = enum { ui, script };
 
@@ -34,12 +35,14 @@ pub const State = struct {
     python_path_buf: [512]u8 = @splat(0),
     last_gen: u64 = 0,
     refocus_input: bool = false,
+    pending_history: ?[]const u8 = null,
 
     /// Parked async operation waiting for streamed frame load, saving, or modal.
     parked: ?Parked = null,
 
     pub const Parked = union(enum) {
         goto: struct { index: usize },
+        diff_ref: struct { index: usize },
         save: void,
         leave: struct { document: u64, kind: LeaveKind },
     };
@@ -107,7 +110,11 @@ pub fn startRuntime(app: *App) bool {
 pub fn stop(app: *App) void {
     const s = &app.console;
     if (s.parked) |p| {
-        if (p == .leave) app.clearLeaving();
+        switch (p) {
+            .leave => app.clearLeaving(),
+            .save => app.stopSavingCancelled(),
+            .goto, .diff_ref => {},
+        }
         s.parked = null;
     }
     if (s.runtime) |rt| rt.stop();
@@ -122,9 +129,8 @@ pub fn runUi(app: *App, cmd: Command) void {
 pub fn runUiOpts(app: *App, cmd: Command, verbose_step: bool) void {
     var reply = executeCommand(app, cmd, .ui);
     defer reply.deinit(app.gpa);
-    echoUi(app, cmd, verbose_step);
     switch (reply) {
-        .ok => {},
+        .ok => echoUi(app, cmd, verbose_step),
         .err => |e| {
             app.console.log.append(.err, e.message, false) catch {};
             if (app.console.mirror_commands) {
@@ -173,10 +179,17 @@ pub fn update(app: *App) void {
     if (s.parked) |parked| {
         if (rt.isCancelRequested() or !rt.isRunning()) {
             s.parked = null;
-        } else if (checkParked(app, parked)) |reply| {
-            s.parked = null;
-            rt.deliverReply(reply);
-        } else return; // still waiting for async op to finish
+        } else switch (checkParked(app, parked)) {
+            .still_waiting => return,
+            .transition => |next| {
+                s.parked = next;
+                return;
+            },
+            .done => |reply| {
+                s.parked = null;
+                rt.deliverReply(reply);
+            },
+        }
     }
 
     // 3. Service queued script requests within a short time budget so rendering stays smooth.
@@ -202,45 +215,96 @@ const DispatchOutcome = union(enum) {
     park: State.Parked,
 };
 
-fn checkParked(app: *App, parked: State.Parked) ?py.Reply {
+const ParkProgress = union(enum) {
+    still_waiting,
+    transition: State.Parked,
+    done: py.Reply,
+};
+
+fn settleDocumentFrame(app: *App) DispatchOutcome {
+    const d = &(app.doc orelse return .{ .reply = py.Reply.okNone() });
+    d.stream.request(d.current);
+    app.pullFrame();
+    if (d.display.real.frame != null and d.display.real.index == d.current) {
+        return .{ .reply = py.Reply.okNone() };
+    }
+    if (d.stream.state(d.current) == .failed) {
+        return .{ .reply = errReply(app, .runtime, "Frame {d} could not be read", .{d.current + 1}) };
+    }
+    return .{ .park = .{ .goto = .{ .index = d.current } } };
+}
+
+fn checkParked(app: *App, parked: State.Parked) ParkProgress {
     switch (parked) {
         .goto => |g| {
-            const d = &(app.doc orelse return errReply(app, .runtime, "No document is open", .{}));
+            const d = &(app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) });
             d.stream.request(g.index);
             app.pullFrame();
             if (d.display.real.frame != null and d.display.real.index == g.index) {
-                return py.Reply.okNone();
+                return .{ .done = py.Reply.okNone() };
             }
-            if (app.isSettled()) {
-                return errReply(app, .runtime, "Frame {d} could not be read", .{g.index + 1});
+            if (d.stream.state(g.index) == .failed) {
+                return .{ .done = errReply(app, .runtime, "Frame {d} could not be read", .{g.index + 1}) };
             }
-            return null;
+            return .still_waiting;
+        },
+        .diff_ref => |g| {
+            const d = &(app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) });
+            d.stream.request(g.index);
+            app.pullFrame();
+            if (d.display.real.frame != null and d.display.real.index == g.index) {
+                app.setReferenceCore();
+                return .{ .done = py.Reply.okNone() };
+            }
+            if (d.stream.state(g.index) == .failed) {
+                return .{ .done = errReply(app, .runtime, "Frame {d} could not be read", .{g.index + 1}) };
+            }
+            return .still_waiting;
         },
         .save => {
-            if (app.saving != null) return null;
+            if (app.saving != null) return .still_waiting;
+            if (app.save_cancelled) {
+                app.save_cancelled = false;
+                return .{ .done = errReply(app, .runtime, "Save cancelled", .{}) };
+            }
             if (app.messages.last) |m| {
                 if (m.kind == .failure or m.kind == .refusal) {
-                    return errReply(app, .runtime, "{s}", .{m.text()});
+                    return .{ .done = errReply(app, .runtime, "{s}", .{m.text()}) };
                 }
             }
-            return py.Reply.okNone();
+            return .{ .done = py.Reply.okNone() };
         },
         .leave => |lv| {
-            if (app.leaving != null or app.saving != null) return null;
+            if (app.leaving != null or app.saving != null) return .still_waiting;
             if (app.messages.last) |m| {
                 if (m.kind == .failure or m.kind == .refusal) {
-                    return errReply(app, .runtime, "{s}", .{m.text()});
+                    return .{ .done = errReply(app, .runtime, "{s}", .{m.text()}) };
                 }
             }
             const completed = switch (lv.kind) {
-                .open, .paste => app.documents_opened != lv.document,
+                .open, .paste, .reload => app.documents_opened != lv.document,
                 .close => app.doc == null,
-                .reload => app.documents_opened != lv.document or !app.session.anyUnsaved(),
             };
-            if (!completed) return errReply(app, .runtime, "Cancelled by user", .{});
-            return py.Reply.okNone();
+            if (!completed) return .{ .done = errReply(app, .runtime, "Cancelled by user", .{}) };
+            if (lv.kind != .close) {
+                switch (settleDocumentFrame(app)) {
+                    .reply => |rep| return .{ .done = rep },
+                    .park => |next| return .{ .transition = next },
+                }
+            }
+            return .{ .done = py.Reply.okNone() };
         },
     }
+}
+
+fn saveWhatErrReply(app: *App, e: anyerror) py.Reply {
+    return switch (e) {
+        error.FrameOutOfRange => errReply(app, .index, "Frame index out of range", .{}),
+        error.NoDocument => errReply(app, .runtime, "No document is open", .{}),
+        error.NoFrame => errReply(app, .runtime, "No frame is shown", .{}),
+        error.NoRangeMarked => errReply(app, .value, "No timeline range is marked", .{}),
+        else => errReply(app, .runtime, "{t}", .{e}),
+    };
 }
 
 fn handleScriptRequest(app: *App, req: py.Request) DispatchOutcome {
@@ -258,8 +322,25 @@ fn handleScriptRequest(app: *App, req: py.Request) DispatchOutcome {
                     if (d.display.real.frame != null and d.display.real.index == idx) return .{ .reply = py.Reply.okNone() };
                     return .{ .park = .{ .goto = .{ .index = idx } } };
                 },
+                .diff_ref => |dr| {
+                    const d = &(app.doc orelse return .{ .reply = errReply(app, .runtime, "No document is open", .{}) });
+                    if (dr.frame) |fid| {
+                        const idx = fid.toZero() orelse return .{ .reply = errReply(app, .index, "Frame index must be >= 1", .{}) };
+                        if (idx >= d.frameCount()) return .{ .reply = errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() }) };
+                        app.setFrame(idx);
+                        app.pullFrame();
+                        if (d.display.real.frame != null and d.display.real.index == idx) {
+                            app.setReferenceCore();
+                            return .{ .reply = py.Reply.okNone() };
+                        }
+                        return .{ .park = .{ .diff_ref = .{ .index = idx } } };
+                    }
+                    if (d.display.real.frame == null) return .{ .reply = errReply(app, .runtime, "No frame is shown", .{}) };
+                    app.setReferenceCore();
+                    return .{ .reply = py.Reply.okNone() };
+                },
                 .save => |sv| {
-                    const what = resolveSaveWhat(app, sv) catch |e| return .{ .reply = errReply(app, .index, "{t}", .{e}) };
+                    const what = resolveSaveWhat(app, sv) catch |e| return .{ .reply = saveWhatErrReply(app, e) };
                     app.messages = .{};
                     app.startSaving(what, sv.path);
                     if (app.saving == null) {
@@ -275,9 +356,11 @@ fn handleScriptRequest(app: *App, req: py.Request) DispatchOutcome {
                         app.leaveToOpen(op.path);
                         if (app.leaving != null) return .{ .park = .{ .leave = .{ .document = doc_id, .kind = .open } } };
                         if (app.messages.last) |m| if (m.kind == .failure or m.kind == .refusal) return .{ .reply = errReply(app, .runtime, "{s}", .{m.text()}) };
-                        return .{ .reply = py.Reply.okNone() };
+                        return settleDocumentFrame(app);
                     }
-                    return .{ .reply = executeCommand(app, cmd, .script) };
+                    const rep = executeCommand(app, cmd, .script);
+                    if (rep == .err) return .{ .reply = rep };
+                    return settleDocumentFrame(app);
                 },
                 .reload => |rl| {
                     const d = app.doc orelse return .{ .reply = errReply(app, .runtime, "No document is open", .{}) };
@@ -287,9 +370,12 @@ fn handleScriptRequest(app: *App, req: py.Request) DispatchOutcome {
                         app.messages = .{};
                         app.leave(.reload);
                         if (app.leaving != null) return .{ .park = .{ .leave = .{ .document = doc_id, .kind = .reload } } };
-                        return .{ .reply = py.Reply.okNone() };
+                        if (app.messages.last) |m| if (m.kind == .failure or m.kind == .refusal) return .{ .reply = errReply(app, .runtime, "{s}", .{m.text()}) };
+                        return settleDocumentFrame(app);
                     }
-                    return .{ .reply = executeCommand(app, cmd, .script) };
+                    const rep = executeCommand(app, cmd, .script);
+                    if (rep == .err) return .{ .reply = rep };
+                    return settleDocumentFrame(app);
                 },
                 .close => |cl| {
                     if (app.doc == null) return .{ .reply = py.Reply.okNone() };
@@ -314,9 +400,12 @@ fn handleScriptRequest(app: *App, req: py.Request) DispatchOutcome {
                         app.leaveToPaste(p.text);
                         if (app.leaving != null) return .{ .park = .{ .leave = .{ .document = doc_id, .kind = .paste } } };
                         if (app.messages.last) |m| if (m.kind == .failure or m.kind == .refusal) return .{ .reply = errReply(app, .runtime, "{s}", .{m.text()}) };
-                        return .{ .reply = py.Reply.okNone() };
+                        return settleDocumentFrame(app);
                     }
-                    return .{ .reply = executeCommand(app, cmd, .script) };
+                    const rep = executeCommand(app, cmd, .script);
+                    if (rep == .err) return .{ .reply = rep };
+                    if (p.as_new or !has_frame) return settleDocumentFrame(app);
+                    return .{ .reply = rep };
                 },
                 else => return .{ .reply = executeCommand(app, cmd, .script) },
             }
@@ -358,7 +447,6 @@ fn errReply(app: *App, kind: py.ExcKind, comptime fmt: []const u8, args: anytype
 
 /// Single command execution path shared by UI and Python scripts.
 pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
-    _ = origin;
     switch (cmd) {
         // ---- File (Ticket 04)
         .open => |op| {
@@ -367,10 +455,11 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
                 if (app.messages.last) |m| return errReply(app, .runtime, "{s}", .{m.text()});
                 return errReply(app, .runtime, "Could not open {s}", .{op.path});
             }
+            recall_mod.opened(app);
             return py.Reply.okNone();
         },
         .save => |sv| {
-            const what = resolveSaveWhat(app, sv) catch |e| return errReply(app, .index, "{t}", .{e});
+            const what = resolveSaveWhat(app, sv) catch |e| return saveWhatErrReply(app, e);
             app.messages = .{};
             app.startSaving(what, sv.path);
             if (app.saving == null) {
@@ -382,7 +471,9 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
         .reload => {
             const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
             if (d.remembered_as == null) return errReply(app, .runtime, "Current structure has no file on disk to reload", .{});
+            app.messages = .{};
             recall_mod.reload(app);
+            if (app.messages.last) |m| if (m.kind == .failure or m.kind == .refusal) return errReply(app, .runtime, "{s}", .{m.text()});
             return py.Reply.okNone();
         },
         .close => {
@@ -491,9 +582,9 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
 
         // ---- Editing (Ticket 04)
-        .set_distance => |e| return applyInternalEdit(app, .{ .distance = .{ e.i, e.j, e.value } }),
-        .set_angle => |e| return applyInternalEdit(app, .{ .angle = .{ e.i, e.j, e.k, e.value } }),
-        .set_dihedral => |e| return applyInternalEdit(app, .{ .dihedral = .{ e.i, e.j, e.k, e.l, e.value } }),
+        .set_distance => |e| return applyInternalEdit(app, .{ .distance = .{ e.i, e.j, e.value } }, origin),
+        .set_angle => |e| return applyInternalEdit(app, .{ .angle = .{ e.i, e.j, e.k, e.value } }, origin),
+        .set_dihedral => |e| return applyInternalEdit(app, .{ .dihedral = .{ e.i, e.j, e.k, e.l, e.value } }, origin),
         .move => |m| return applyRigidEdit(app, .{ .move = m }),
         .twist => |tw| return applyRigidEdit(app, .{ .twist = tw }),
         .rotate => |rot| return applyRigidEdit(app, .{ .rotate = rot }),
@@ -601,16 +692,19 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
         .orbit => |o| {
+            if (!std.math.isFinite(o.dx) or !std.math.isFinite(o.dy)) return errReply(app, .value, "orbit requires finite dx, dy", .{});
             app.camera.orbit(@floatCast(o.dx), @floatCast(o.dy));
             return py.Reply.okNone();
         },
         .pan => |p| {
+            if (!std.math.isFinite(p.dx) or !std.math.isFinite(p.dy)) return errReply(app, .value, "pan requires finite dx, dy", .{});
             var h: c_int = 900;
             if (@intFromPtr(app.window) > 4096) _ = c.SDL_GetWindowSize(app.window, null, &h);
             app.camera.pan(@floatCast(p.dx), @floatCast(p.dy), @floatFromInt(@max(h, 1)));
             return py.Reply.okNone();
         },
         .zoom => |z| {
+            if (!std.math.isFinite(z.steps)) return errReply(app, .value, "zoom requires finite steps", .{});
             app.camera.zoom(@floatCast(z.steps));
             return py.Reply.okNone();
         },
@@ -643,7 +737,18 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             if (!std.math.isFinite(vw.start) or !std.math.isFinite(vw.end) or vw.start >= vw.end) {
                 return errReply(app, .value, "view_window requires finite start < end", .{});
             }
-            app.timeline.window = .{ .lo = vw.start - 1, .hi = vw.end - 1 };
+            const lo = vw.start - 1;
+            const hi = vw.end - 1;
+            if (app.doc) |d| {
+                const clamped = cv.window.Window.between(lo, hi, d.frameCount());
+                app.timeline.window = clamped;
+                if (app.timeline.document != app.documents_opened) {
+                    app.timeline.initial = .{ clamped.lo, clamped.hi };
+                }
+            } else {
+                app.timeline.window = .{ .lo = lo, .hi = hi };
+                app.timeline.initial = .{ lo, hi };
+            }
             return py.Reply.okNone();
         },
     }
@@ -655,10 +760,51 @@ const InternalEdit = union(enum) {
     dihedral: struct { AtomId, AtomId, AtomId, AtomId, f64 },
 };
 
-fn applyInternalEdit(app: *App, edit: InternalEdit) py.Reply {
+fn isFiniteVec3(v: [3]f64) bool {
+    return std.math.isFinite(v[0]) and std.math.isFinite(v[1]) and std.math.isFinite(v[2]);
+}
+
+fn applyInternalEdit(app: *App, edit: InternalEdit, origin: Origin) py.Reply {
     const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
     const f = d.display.real.frame orelse return errReply(app, .runtime, "No frame is shown", .{});
     const n = f.len();
+
+    // Validate all parameters BEFORE calling beginEdit() so errors never mutate viewer state.
+    const Validated = union(enum) {
+        distance: struct { u32, u32, f64 },
+        angle: struct { u32, u32, u32, f64 },
+        dihedral: struct { u32, u32, u32, u32, f64 },
+    };
+    const valid: Validated = switch (edit) {
+        .distance => |args| blk: {
+            if (!std.math.isFinite(args[2]) or args[2] <= 0) return errReply(app, .value, "Distance must be positive", .{});
+            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= n or b >= n or a == b) return errReply(app, .index, "Atom indices out of range (1..{d})", .{n});
+            break :blk .{ .distance = .{ a, b, args[2] } };
+        },
+        .angle => |args| blk: {
+            if (!std.math.isFinite(args[3])) return errReply(app, .value, "Angle must be finite", .{});
+            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const c_idx = args[2].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= n or b >= n or c_idx >= n or a == b or b == c_idx or a == c_idx) return errReply(app, .index, "Atom indices out of range (1..{d})", .{n});
+            break :blk .{ .angle = .{ a, b, c_idx, args[3] } };
+        },
+        .dihedral => |args| blk: {
+            if (!std.math.isFinite(args[4])) return errReply(app, .value, "Dihedral must be finite", .{});
+            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const c_idx = args[2].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            const d_idx = args[3].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
+            if (a >= n or b >= n or c_idx >= n or d_idx >= n or
+                a == b or a == c_idx or a == d_idx or b == c_idx or b == d_idx or c_idx == d_idx)
+            {
+                return errReply(app, .index, "Dihedral requires 4 distinct atom indices in 1..{d}", .{n});
+            }
+            break :blk .{ .dihedral = .{ a, b, c_idx, d_idx, args[4] } };
+        },
+    };
 
     var tx = app.beginEdit() catch |e| return errReply(app, .runtime, "Edit failed: {t}", .{e});
     defer tx.deinit();
@@ -666,33 +812,16 @@ fn applyInternalEdit(app: *App, edit: InternalEdit) py.Reply {
     defer graph.deinit(app.gpa);
     const p = tx.atoms.positions;
 
-    switch (edit) {
-        .distance => |args| {
-            if (!std.math.isFinite(args[2]) or args[2] <= 0) return errReply(app, .value, "Distance must be positive", .{});
-            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            if (a >= n or b >= n or a == b) return errReply(app, .index, "Atom indices out of range (1..{d})", .{n});
-            cv.geometry.setDistance(app.gpa, p, graph, a, b, args[2], app.edit_mode) catch |e| return errReply(app, .runtime, "set_distance failed: {t}", .{e});
-        },
-        .angle => |args| {
-            if (!std.math.isFinite(args[3])) return errReply(app, .value, "Angle must be finite", .{});
-            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            const c_idx = args[2].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            if (a >= n or b >= n or c_idx >= n or a == b or b == c_idx or a == c_idx) return errReply(app, .index, "Atom indices out of range (1..{d})", .{n});
-            cv.geometry.setAngle(app.gpa, p, graph, a, b, c_idx, std.math.degreesToRadians(args[3]), app.edit_mode) catch |e| return errReply(app, .runtime, "set_angle failed: {t}", .{e});
-        },
-        .dihedral => |args| {
-            if (!std.math.isFinite(args[4])) return errReply(app, .value, "Dihedral must be finite", .{});
-            const a = args[0].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            const b = args[1].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            const c_idx = args[2].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            const d_idx = args[3].toZero() orelse return errReply(app, .index, "Atom index must be >= 1", .{});
-            if (a >= n or b >= n or c_idx >= n or d_idx >= n) return errReply(app, .index, "Atom indices out of range (1..{d})", .{n});
-            cv.geometry.setDihedral(app.gpa, p, graph, a, b, c_idx, d_idx, std.math.degreesToRadians(args[4]), app.edit_mode) catch |e| return errReply(app, .runtime, "set_dihedral failed: {t}", .{e});
-        },
+    switch (valid) {
+        .distance => |v| cv.geometry.setDistance(app.gpa, p, graph, v[0], v[1], v[2], app.edit_mode) catch |e| return errReply(app, .runtime, "set_distance failed: {t}", .{e}),
+        .angle => |v| cv.geometry.setAngle(app.gpa, p, graph, v[0], v[1], v[2], std.math.degreesToRadians(v[3]), app.edit_mode) catch |e| return errReply(app, .runtime, "set_angle failed: {t}", .{e}),
+        .dihedral => |v| cv.geometry.setDihedral(app.gpa, p, graph, v[0], v[1], v[2], v[3], std.math.degreesToRadians(v[4]), app.edit_mode) catch |e| return errReply(app, .runtime, "set_dihedral failed: {t}", .{e}),
     }
-    _ = app.commitEdit(&tx) catch |e| return errReply(app, .runtime, "Commit failed: {t}", .{e});
+    const changed = app.commitEdit(&tx) catch |e| return errReply(app, .runtime, "Commit failed: {t}", .{e});
+    if (!changed and origin == .ui) {
+        app.refuse("Nothing to change", .{});
+        return errReply(app, .runtime, "Nothing to change", .{});
+    }
     return py.Reply.okNone();
 }
 
@@ -729,12 +858,69 @@ fn applyRigidEdit(app: *App, edit: RigidEdit) py.Reply {
         .twist => |tw| tw.atoms,
         .rotate => |r| r.atoms,
     };
-    const targets = resolveTargetAtoms(app, n, explicit_atoms) catch |e| switch (e) {
-        error.IndexOutOfRange => return errReply(app, .index, "Atom index out of range (1..{d})", .{n}),
-        error.OutOfMemory => return errReply(app, .runtime, "out of memory", .{}),
-    };
+
+    // Validate all inputs BEFORE calling beginEdit() so invalid arguments never mutate state.
+    const pos_ro = f.positions;
+    var targets: []u32 = undefined;
+    var resolved_from_base = false;
+    switch (edit) {
+        .move => |m| {
+            if (!isFiniteVec3(m.delta)) return errReply(app, .value, "delta must have finite coordinates", .{});
+            if (m.base) |b| {
+                const base_idx = b.toZero() orelse return errReply(app, .index, "base out of range", .{});
+                if (base_idx >= n) return errReply(app, .index, "base out of range (1..{d})", .{n});
+                if (m.atoms == null) {
+                    const sel = app.selected();
+                    const handle: u32 = if (sel.len > 0 and sel[0] != base_idx) sel[0] else blk: {
+                        for (0..n) |i| if (i != base_idx) break :blk @intCast(i);
+                        break :blk base_idx;
+                    };
+                    var graph = app.drawnGraph() catch |e| return errReply(app, .runtime, "Bond graph failed: {t}", .{e});
+                    defer graph.deinit(app.gpa);
+                    const choice = drag_mod.chooseGroup(app.gpa, graph, .translate, &.{base_idx}, handle) catch |e|
+                        return errReply(app, .runtime, "move failed: {t}", .{e});
+                    targets = choice.group;
+                    resolved_from_base = true;
+                }
+            }
+        },
+        .twist => |tw| {
+            if (!std.math.isFinite(tw.degrees)) return errReply(app, .value, "degrees must be finite", .{});
+            if (tw.base) |b| {
+                const bi = b.toZero() orelse return errReply(app, .index, "base out of range", .{});
+                if (bi >= n) return errReply(app, .index, "base out of range (1..{d})", .{n});
+            }
+            if (tw.grabbed) |g| {
+                const gi = g.toZero() orelse return errReply(app, .index, "grabbed out of range", .{});
+                if (gi >= n) return errReply(app, .index, "grabbed out of range (1..{d})", .{n});
+            }
+        },
+        .rotate => |rot| {
+            if (!std.math.isFinite(rot.degrees)) return errReply(app, .value, "degrees must be finite", .{});
+            if (!isFiniteVec3(rot.axis)) return errReply(app, .value, "axis must have finite coordinates", .{});
+            if (rot.pivot) |pv| if (!isFiniteVec3(pv)) return errReply(app, .value, "pivot must have finite coordinates", .{});
+            const axis: cv.Vec3 = .{ @floatCast(rot.axis[0]), @floatCast(rot.axis[1]), @floatCast(rot.axis[2]) };
+            if (cv.math.length(axis) < 1e-6) return errReply(app, .value, "Rotation axis is zero", .{});
+        },
+    }
+
+    if (!resolved_from_base) {
+        targets = resolveTargetAtoms(app, n, explicit_atoms) catch |e| switch (e) {
+            error.IndexOutOfRange => return errReply(app, .index, "Atom index out of range (1..{d})", .{n}),
+            error.OutOfMemory => return errReply(app, .runtime, "out of memory", .{}),
+        };
+    }
     defer app.gpa.free(targets);
     if (targets.len == 0) return py.Reply.okNone();
+
+    // Validate twist axis before beginning the edit transaction.
+    if (edit == .twist) {
+        const tw = edit.twist;
+        const base_idx = if (tw.base) |b| b.toZero().? else targets[0];
+        const pivot = pos_ro[base_idx];
+        const tip = if (tw.grabbed) |g| pos_ro[g.toZero().?] else centroidOf(pos_ro, targets);
+        if (cv.math.length(tip - pivot) < 1e-6) return errReply(app, .value, "Twist axis is degenerate", .{});
+    }
 
     var tx = app.beginEdit() catch |e| return errReply(app, .runtime, "Edit failed: {t}", .{e});
     defer tx.deinit();
@@ -746,24 +932,15 @@ fn applyRigidEdit(app: *App, edit: RigidEdit) py.Reply {
             for (targets) |idx| p[idx] += delta;
         },
         .twist => |tw| {
-            if (!std.math.isFinite(tw.degrees)) return errReply(app, .value, "degrees must be finite", .{});
-            const base_idx = if (tw.base) |b| b.toZero() orelse return errReply(app, .index, "base out of range", .{}) else targets[0];
-            if (base_idx >= n) return errReply(app, .index, "base out of range (1..{d})", .{n});
+            const base_idx = if (tw.base) |b| b.toZero().? else targets[0];
             const pivot = p[base_idx];
-            const tip = if (tw.grabbed) |g| blk: {
-                const gi = g.toZero() orelse return errReply(app, .index, "grabbed out of range", .{});
-                if (gi >= n) return errReply(app, .index, "grabbed out of range (1..{d})", .{n});
-                break :blk p[gi];
-            } else centroidOf(p, targets);
+            const tip = if (tw.grabbed) |g| p[g.toZero().?] else centroidOf(p, targets);
             const axis = tip - pivot;
-            if (cv.math.length(axis) < 1e-6) return errReply(app, .value, "Twist axis is degenerate", .{});
             const q = cv.math.Quat.fromAxisAngle(cv.math.normalize(axis), @floatCast(std.math.degreesToRadians(tw.degrees)));
             for (targets) |idx| p[idx] = pivot + q.rotate(p[idx] - pivot);
         },
         .rotate => |rot| {
-            if (!std.math.isFinite(rot.degrees)) return errReply(app, .value, "degrees must be finite", .{});
             const axis: cv.Vec3 = .{ @floatCast(rot.axis[0]), @floatCast(rot.axis[1]), @floatCast(rot.axis[2]) };
-            if (cv.math.length(axis) < 1e-6) return errReply(app, .value, "Rotation axis is zero", .{});
             const pivot: cv.Vec3 = if (rot.pivot) |pv|
                 .{ @floatCast(pv[0]), @floatCast(pv[1]), @floatCast(pv[2]) }
             else
@@ -772,7 +949,8 @@ fn applyRigidEdit(app: *App, edit: RigidEdit) py.Reply {
             for (targets) |idx| p[idx] = pivot + q.rotate(p[idx] - pivot);
         },
     }
-    _ = app.commitEdit(&tx) catch |e| return errReply(app, .runtime, "Commit failed: {t}", .{e});
+    const changed = app.commitEdit(&tx) catch |e| return errReply(app, .runtime, "Commit failed: {t}", .{e});
+    if (!changed) return py.Reply.okNone();
     return py.Reply.okNone();
 }
 
@@ -869,14 +1047,12 @@ fn executeQuery(app: *App, q: py.Query) py.Reply {
             };
             defer qf.deinit(app.gpa);
             const list = app.gpa.alloc([]u8, qf.frame.len()) catch return errReply(app, .runtime, "out of memory", .{});
-            var filled: usize = 0;
-            errdefer {
-                for (list[0..filled]) |s| app.gpa.free(s);
-                app.gpa.free(list);
-            }
-            for (qf.frame.numbers, list) |z, *dst| {
-                dst.* = app.gpa.dupe(u8, cv.elements.symbol(z)) catch return errReply(app, .runtime, "out of memory", .{});
-                filled += 1;
+            for (qf.frame.numbers, list, 0..) |z, *dst, filled| {
+                dst.* = app.gpa.dupe(u8, cv.elements.symbol(z)) catch {
+                    for (list[0..filled]) |s| app.gpa.free(s);
+                    app.gpa.free(list);
+                    return errReply(app, .runtime, "out of memory", .{});
+                };
             }
             return .{ .ok = .{ .str_list = list } };
         },
@@ -960,18 +1136,10 @@ fn executeQuery(app: *App, q: py.Query) py.Reply {
 fn inputCallback(data: [*c]c.ImGuiInputTextCallbackData) callconv(.c) c_int {
     const app: *App = @ptrCast(@alignCast(data.*.UserData));
     const s = &app.console;
-    if (data.*.EventFlag == c.ImGuiInputTextFlags_CallbackHistory) {
-        const cur: []const u8 = data.*.Buf[0..@intCast(@max(0, data.*.BufTextLen))];
-        const replacement: ?[]const u8 = if (data.*.EventKey == c.ImGuiKey_UpArrow)
-            s.log.historyPrev(cur) catch null
-        else if (data.*.EventKey == c.ImGuiKey_DownArrow)
-            s.log.historyNext()
-        else
-            null;
-        if (replacement) |rep| {
-            c.ImGuiInputTextCallbackData_DeleteChars(data, 0, data.*.BufTextLen);
-            c.ImGuiInputTextCallbackData_InsertChars(data, 0, rep.ptr, rep.ptr + rep.len);
-        }
+    if (s.pending_history) |rep| {
+        s.pending_history = null;
+        c.ImGuiInputTextCallbackData_DeleteChars(data, 0, data.*.BufTextLen);
+        c.ImGuiInputTextCallbackData_InsertChars(data, 0, rep.ptr, rep.ptr + rep.len);
     }
     return 0;
 }
@@ -1043,7 +1211,14 @@ pub fn draw(app: *App, timeline_h: f32) void {
     c.igSeparator();
 
     // Scrollable log region.
-    const footer_h = c.igGetFrameHeightWithSpacing() + fs * 0.4;
+    const cur_text = std.mem.sliceTo(&s.input_buf, 0);
+    var line_count: usize = 1;
+    for (cur_text) |ch| if (ch == '\n') {
+        line_count += 1;
+    };
+    const vis_lines: f32 = @floatFromInt(@min(line_count, 5));
+    const input_h = c.igGetTextLineHeight() * vis_lines + c.igGetStyle().*.FramePadding.y * 2;
+    const footer_h = input_h + c.igGetStyle().*.ItemSpacing.y * 2 + fs * 0.3;
     if (c.igBeginChild_Str("##console_log", ui.v2(0, -footer_h), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_HorizontalScrollbar)) {
         const is_dark = app.style.theme == .dark;
         const err_col = if (is_dark) ui.rgba(1.0, 0.48, 0.45, 1) else ui.rgba(0.70, 0.12, 0.12, 1);
@@ -1073,16 +1248,31 @@ pub fn draw(app: *App, timeline_h: f32) void {
 
     c.igSeparator();
 
-    // Input prompt at bottom.
+    // Multi-line input prompt at bottom: Enter runs, Shift+Enter inserts newline,
+    // Up/Down on single-line (or Alt+Up/Down) cycles history.
     if (s.refocus_input) {
         c.igSetKeyboardFocusHere(0);
         s.refocus_input = false;
     }
-    c.igSetNextItemWidth(-fs * 3.8);
-    const flags = c.ImGuiInputTextFlags_EnterReturnsTrue | c.ImGuiInputTextFlags_CallbackHistory;
-    const submitted_enter = c.igInputTextWithHint("##console_in", "cv.select([1, 2])", &s.input_buf, s.input_buf.len, flags, inputCallback, app);
+    const input_w = @max(fs * 6, c.igGetContentRegionAvail().x - fs * 3.8);
+    const flags = c.ImGuiInputTextFlags_EnterReturnsTrue |
+        c.ImGuiInputTextFlags_CtrlEnterForNewLine |
+        c.ImGuiInputTextFlags_CallbackAlways;
+    const submitted_enter = c.igInputTextMultiline("##console_in", &s.input_buf, s.input_buf.len, ui.v2(input_w, input_h), flags, inputCallback, app);
+    if (c.igIsItemActive()) {
+        const single_line = std.mem.findScalar(u8, std.mem.sliceTo(&s.input_buf, 0), '\n') == null;
+        const alt = (c.SDL_GetModState() & c.SDL_KMOD_ALT) != 0;
+        if (single_line or alt) {
+            if (c.igIsKeyPressed_Bool(c.ImGuiKey_UpArrow, true)) {
+                s.pending_history = s.log.historyPrev(std.mem.sliceTo(&s.input_buf, 0)) catch null;
+            } else if (c.igIsKeyPressed_Bool(c.ImGuiKey_DownArrow, true)) {
+                s.pending_history = s.log.historyNext();
+            }
+        }
+    }
+    ui.tooltip("Enter runs, Shift+Enter inserts a newline, Up/Down cycles history.");
     c.igSameLine(0, fs * 0.3);
-    const submitted_btn = c.igButton("Run", ui.v2(-1, 0));
+    const submitted_btn = c.igButton("Run", ui.v2(-1, input_h));
     if (submitted_enter or submitted_btn) {
         const text = std.mem.sliceTo(&s.input_buf, 0);
         submitConsoleInput(app, text);
@@ -1101,6 +1291,7 @@ pub fn submitConsoleInput(app: *App, raw: []const u8) void {
     }
     app.console.runtime.?.submit(trimmed, .interactive, "<console>") catch |e| switch (e) {
         error.Busy => app.console.log.append(.err, "A script is already running; click Stop first.", false) catch {},
+        error.Stopping => {},
         error.OutOfMemory => app.console.log.append(.err, "Out of memory", false) catch {},
     };
 }
@@ -1111,8 +1302,6 @@ fn copyScriptToClipboard(app: *App) void {
     app.console.log.writeScript(&out.writer) catch return app.fail("Could not copy script: OutOfMemory", .{});
     const text = out.written();
     if (text.len == 0) return app.inform("No commands to copy", .{});
-    const z = app.gpa.dupeSentinel(u8, text, 0) catch return;
-    defer app.gpa.free(z);
-    if (!c.SDL_SetClipboardText(z.ptr)) return app.fail("Could not copy script: {s}", .{c.SDL_GetError()});
+    App.setClipboardText(text) catch |e| return app.fail("Could not copy script: {t}", .{e});
     app.inform("Copied commands as Python script", .{});
 }

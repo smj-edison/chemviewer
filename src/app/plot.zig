@@ -266,6 +266,10 @@ pub fn playhead(app: *const App, d: *const App.Document) f64 {
 pub fn showAll(app: *App, n: usize) void {
     app.timeline.window = app.timeline.window.whole(n);
     resetScales(app);
+    console_mod.echoUi(app, .{ .view_window = .{
+        .start = app.timeline.window.lo + 1,
+        .end = app.timeline.window.hi + 1,
+    } }, false);
 }
 
 /// Zoom in (`factor` > 1) or out by a key, at the playhead if it is in view.
@@ -276,6 +280,10 @@ pub fn zoomKey(app: *App, factor: f64) void {
     const head = s.place(playhead(app, d));
     const at = if (head != null and s.window.containsAt(head.?)) head.? else s.window.middle();
     s.window = s.window.zoomed(at, factor, n);
+    console_mod.echoUi(app, .{ .view_window = .{
+        .start = s.window.lo + 1,
+        .end = s.window.hi + 1,
+    } }, false);
 }
 
 fn resetScales(app: *App) void {
@@ -728,13 +736,19 @@ fn plot(app: *App, d: *App.Document) void {
             s.range_document = app.documents_opened;
         } else {
             // A click clears it.
-            if (app.plot_drag == null) s.range = null;
+            if (app.plot_drag == null and s.range != null) {
+                s.range = null;
+                console_mod.echoUi(app, .{ .clear_range = .{} }, false);
+            }
             // Holding the button still isn't asking for the frame again (playback
             // may have moved on from it meanwhile).
             if (app.plot_drag == i) app.moveTo(i) else app.setFrame(i);
             app.plot_drag = i;
         }
     } else {
+        if (app.plot_drag) |dragged| {
+            console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(dragged) } }, false);
+        }
         app.plot_drag = null;
         // Shift+click without a drag marks nothing.
         if (s.range_from != null) if (s.range) |r| {

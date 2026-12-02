@@ -82,11 +82,21 @@ pub const Console = struct {
     pub fn recordInput(c: *Console, code: []const u8) Allocator.Error!void {
         const trimmed = std.mem.trim(u8, code, " \t\r\n");
         if (trimmed.len == 0) return;
+
+        // Allocate everything fallible before mutating history/draft/entries so OOM preserves state.
+        const entry_text = try stripAnsi(c.gpa, trimmed);
+        errdefer c.gpa.free(entry_text);
+        try c.entries.ensureUnusedCapacity(c.gpa, 1);
+
         const same_as_last = c.history.items.len > 0 and std.mem.eql(u8, c.history.items[c.history.items.len - 1], trimmed);
-        if (!same_as_last) {
+        const hist_copy: ?[]u8 = if (!same_as_last) blk: {
             const copy = try c.gpa.dupe(u8, trimmed);
             errdefer c.gpa.free(copy);
             try c.history.ensureUnusedCapacity(c.gpa, 1);
+            break :blk copy;
+        } else null;
+
+        if (hist_copy) |copy| {
             if (c.history.items.len >= c.max_history and c.max_history > 0) {
                 c.gpa.free(c.history.items[0]);
                 _ = c.history.orderedRemove(0);
@@ -98,7 +108,12 @@ pub const Console = struct {
             c.gpa.free(c.draft);
             c.draft = &.{};
         }
-        try c.append(.input, trimmed, false);
+        if (c.entries.items.len >= c.max_entries and c.max_entries > 0) {
+            c.gpa.free(c.entries.items[0].text);
+            _ = c.entries.orderedRemove(0);
+        }
+        c.entries.appendAssumeCapacity(.{ .kind = .input, .text = entry_text, .verbose = false });
+        c.generation += 1;
     }
 
     /// Move backward in input history (Up arrow), saving `current_input` as draft on first step.
@@ -108,8 +123,9 @@ pub const Console = struct {
             if (cur == 0) return c.history.items[0];
             c.history_cursor = cur - 1;
         } else {
+            const new_draft: []u8 = if (current_input.len > 0) try c.gpa.dupe(u8, current_input) else &.{};
             if (c.draft.len > 0) c.gpa.free(c.draft);
-            c.draft = if (current_input.len > 0) try c.gpa.dupe(u8, current_input) else &.{};
+            c.draft = new_draft;
             c.history_cursor = c.history.items.len - 1;
         }
         return c.history.items[c.history_cursor.?];
@@ -249,4 +265,27 @@ test "Console enforces max_entries bound" {
     try testing.expectEqual(@as(usize, 2), con.entries.items.len);
     try testing.expectEqualStrings("b", con.entries.items[0].text);
     try testing.expectEqualStrings("c", con.entries.items[1].text);
+}
+
+test "Console preserves state without double-free on OOM in historyPrev and recordInput" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var con: Console = .init(failing.allocator());
+    defer con.deinit();
+
+    try con.recordInput("first");
+    _ = try con.historyPrev("draft_one");
+    _ = con.historyNext();
+    try testing.expectEqualStrings("draft_one", con.draft);
+
+    // Force OOM inside historyPrev when saving a new draft: old draft stays valid and clean.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, con.historyPrev("draft_two"));
+    try testing.expectEqualStrings("draft_one", con.draft);
+    try testing.expectEqual(@as(?usize, null), con.history_cursor);
+
+    // Force OOM inside recordInput: history and draft stay untouched.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, con.recordInput("second"));
+    try testing.expectEqual(@as(usize, 1), con.history.items.len);
+    try testing.expectEqualStrings("draft_one", con.draft);
 }
