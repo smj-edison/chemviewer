@@ -33,15 +33,20 @@ pub fn draw(app: *App, h: f32) void {
 
     // Transport controls, greyed out when there is nothing to step through.
     c.igBeginDisabled(n < 2);
-    if (c.igButton("|<", ui.v2(0, 0))) app.setFrame(0);
+    if (c.igButton("|<", ui.v2(0, 0))) App.console_mod.runUi(app, .{ .goto = .{ .frame = .fromZero(0) } });
     c.igSameLine(0, -1);
-    if (c.igButton("<", ui.v2(0, 0))) app.stepBack(false);
+    if (c.igButton("<", ui.v2(0, 0))) {
+        app.stepBack(false);
+        App.console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, false);
+    }
     c.igSameLine(0, -1);
-    if (c.igButton(if (app.playing) "Pause" else " Play", ui.v2(c.igGetFontSize() * 4.6, 0))) app.togglePlay();
+    if (c.igButton(if (app.playing) "Pause" else " Play", ui.v2(c.igGetFontSize() * 4.6, 0))) {
+        App.console_mod.runUi(app, if (app.playing) .{ .pause = .{} } else .{ .play = .{} });
+    }
     c.igSameLine(0, -1);
-    if (c.igButton(">", ui.v2(0, 0))) app.setFrame(d.current + 1);
+    if (c.igButton(">", ui.v2(0, 0))) App.console_mod.runUi(app, .{ .goto = .{ .frame = .fromZero(@min(d.current + 1, n - 1)) } });
     c.igSameLine(0, -1);
-    if (c.igButton(">|", ui.v2(0, 0))) app.setFrame(n - 1);
+    if (c.igButton(">|", ui.v2(0, 0))) App.console_mod.runUi(app, .{ .goto = .{ .frame = .fromZero(n - 1) } });
     c.igSameLine(0, -1);
 
     // Frame number: type one and press Enter to go there, or select and copy it.
@@ -96,11 +101,15 @@ pub fn draw(app: *App, h: f32) void {
         // Slower than a frame a second either way is no rate at all.
         if (@abs(app.fps) < 1) app.fps = if (app.fps < 0) -1 else 1;
     }
+    if (c.igIsItemDeactivatedAfterEdit()) App.console_mod.echoUi(app, .{ .fps = .{ .rate = app.fps } }, false);
     ui.tooltip("Frames per second. Negative plays backwards. Ctrl+click to type it.");
     c.igSameLine(0, -1);
-    _ = c.igCheckbox("Loop", &app.loop_playback);
+    if (c.igCheckbox("Loop", &app.loop_playback)) App.console_mod.echoUi(app, .{ .loop = .{ .on = app.loop_playback } }, false);
     c.igSameLine(0, -1);
-    if (c.igCheckbox("Interpolate", &app.interpolate) and !app.interpolate and app.playing) app.moveTo(d.current);
+    if (c.igCheckbox("Interpolate", &app.interpolate)) {
+        if (!app.interpolate and app.playing) app.moveTo(d.current);
+        App.console_mod.echoUi(app, .{ .interpolate = .{ .on = app.interpolate } }, false);
+    }
     ui.tooltip("Play smoothly at the screen's frame rate: atoms follow a smooth curve through every real step (never overshooting between steps); the fps sets steps per second. Pausing or editing goes back to the step it was playing from.");
     c.igSameLine(0, -1);
     var lock = app.lock_rotation;

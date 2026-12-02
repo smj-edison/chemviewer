@@ -351,6 +351,8 @@ pub fn main(init: std.process.Init) !void {
     // ---- App
     var app = try App.init(io, gpa, window, gpu);
     defer app.deinit();
+    app.console.use_sdl_wake = true;
+    app.console.mirror_stdio = true;
     app.remembers_window = args.replay == null;
     if (pref_dir) |dir| {
         app.loadSettings(std.mem.span(dir));
@@ -442,7 +444,7 @@ pub fn main(init: std.process.Init) !void {
             reported = true;
             if (args.screenshot == null) break;
         };
-        const idle = !app.playing and app.saving == null and !app.data.reading() and app.isSettled() and startup.phase == .done;
+        const idle = !app.playing and app.saving == null and !app.data.reading() and !app.consoleBusy() and app.isSettled() and startup.phase == .done;
         var wait_ms: i32 = if (app.messages.fading(app.seconds())) 16 else 100;
         // Not past the next event of a replay, as the user's wasn't.
         if (player) |*p| if (replay_from) |from| {

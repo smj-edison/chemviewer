@@ -16,6 +16,7 @@ const measure = @import("measure.zig");
 const lasso = @import("lasso.zig");
 const drag_mod = @import("drag.zig");
 const messages_mod = @import("messages.zig");
+pub const console_mod = @import("console.zig");
 const Frame = cv.Frame;
 const Vec3 = cv.math.Vec3;
 
@@ -155,6 +156,8 @@ picks: cv.picks.Picks = .{},
 edit_mode: cv.geometry.Mode = .last,
 /// The current atoms of every frame, and the undo history.
 session: cv.edit.EditSession,
+/// Console panel, command log, and Python script worker (D36).
+console: console_mod.State,
 /// Left-button press in the viewport, to tell clicks from drags.
 press: ?struct { moved: f32 } = null,
 /// Active lasso (Ctrl+left drag): outline in window points.
@@ -174,7 +177,7 @@ const LockFollowed = struct { changes: u64, blend: f32, held: u64 };
 const pairKey = cv.picks.pairKey;
 
 pub fn init(io: Io, gpa: Allocator, window: *c.SDL_Window, gpu: *Gpu) !App {
-    return .{ .io = io, .gpa = gpa, .window = window, .renderer = try Renderer.init(gpa, gpu), .session = .init(gpa) };
+    return .{ .io = io, .gpa = gpa, .window = window, .renderer = try Renderer.init(gpa, gpu), .session = .init(gpa), .console = .init(gpa) };
 }
 
 pub fn deinit(app: *App) void {
@@ -184,6 +187,7 @@ pub fn deinit(app: *App) void {
 
 /// Everything but the renderer.
 fn deinitState(app: *App) void {
+    app.console.deinit(app.gpa);
     if (app.settings_changed or app.settings_unsaved) app.saveSettings();
     if (app.settings_path) |p| app.gpa.free(p);
     app.setHoverGroup(null, &.{});
@@ -570,6 +574,10 @@ pub fn goTo(app: *App, position: f64) void {
     if (!near) app.rest = .{ .frame = frame, .part = at - floor };
 }
 
+pub fn consoleBusy(app: *const App) bool {
+    return app.console.busy();
+}
+
 /// True when the displayed frame is the requested one, or that one can't be
 /// read (the last good frame then stays on screen).
 pub fn isSettled(app: *const App) bool {
@@ -590,6 +598,7 @@ pub fn update(app: *App) void {
     app.finishSaveDialog();
     app.saveSome(0.01);
     data_mod.update(app);
+    console_mod.update(app);
 
     const d = &(app.doc orelse return);
     app.advancePlayback();
@@ -657,7 +666,7 @@ pub fn refresh(app: *App) void {
 }
 
 /// Shows the requested frame if it's ready.
-fn pullFrame(app: *App) void {
+pub fn pullFrame(app: *App) void {
     const d = &(app.doc orelse return);
     if (d.display.real.frame != null and d.display.real.index == d.current) return;
     app.showFrame(d.current, app.takeFrame(d.current) orelse return);
@@ -1098,6 +1107,10 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 return;
             }
             if (want_keyboard) return;
+            if (ev.key.key == c.SDLK_GRAVE and (ev.key.mod & (c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT)) == 0) {
+                app.console.show = !app.console.show;
+                return;
+            }
             // A drag, which is in the hand, comes first.
             if (ev.key.key == c.SDLK_ESCAPE and app.saving != null and app.drag == null) {
                 app.stopSaving();
@@ -1196,13 +1209,42 @@ pub fn clearSelection(app: *App) void {
 
 /// Clear the selection by hand.
 pub fn deselect(app: *App) void {
+    console_mod.runUi(app, .{ .clear_selection = .{} });
+}
+
+pub fn deselectCore(app: *App) void {
     var before = app.beginGesture() orelse return;
     defer app.endGesture(&before);
     app.clearSelection();
 }
 
+/// Replace the selection with the given 1-based atoms in one selection step.
+pub fn selectAtomsExact(app: *App, atoms: []const cv.commands.AtomId) void {
+    var before = app.beginGesture() orelse return;
+    defer app.endGesture(&before);
+    app.picks.selection.clearRetainingCapacity();
+    for (atoms) |a| {
+        const idx = a.toZero() orelse continue;
+        if (app.isSelected(idx) == null) app.picks.selection.append(app.gpa, idx) catch return;
+    }
+}
+
+/// Remove the given 1-based atoms from the selection in one selection step.
+pub fn deselectAtoms(app: *App, atoms: []const cv.commands.AtomId) void {
+    var before = app.beginGesture() orelse return;
+    defer app.endGesture(&before);
+    for (atoms) |a| {
+        const idx = a.toZero() orelse continue;
+        if (app.isSelected(idx)) |k| _ = app.picks.selection.orderedRemove(k);
+    }
+}
+
 /// Cut or restore a bond by hand.
 fn cutBond(app: *App, a: u32, b: u32) void {
+    console_mod.runUi(app, .{ .cut_bond = .{ .i = .fromZero(a), .j = .fromZero(b) } });
+}
+
+pub fn cutBondCore(app: *App, a: u32, b: u32) void {
     var before = app.beginGesture() orelse return;
     defer app.endGesture(&before);
     app.toggleCutPair(a, b);
@@ -1254,9 +1296,19 @@ pub fn toggleCutPair(app: *App, a: u32, b: u32) void {
 }
 
 pub fn restoreCuts(app: *App) void {
+    console_mod.runUi(app, .{ .restore_cuts = .{} });
+}
+
+pub fn restoreCutsCore(app: *App) void {
     var before = app.beginGesture() orelse return;
     defer app.endGesture(&before);
     app.picks.cuts.clearRetainingCapacity();
+}
+
+pub fn selectAllGesture(app: *App) void {
+    var before = app.beginGesture() orelse return;
+    defer app.endGesture(&before);
+    app.selectAll();
 }
 
 fn selectAll(app: *App) void {
@@ -1270,6 +1322,16 @@ fn selectAll(app: *App) void {
 /// Ctrl+A: grow the selection to the whole molecules of the selected atoms;
 /// if that adds nothing (or nothing is selected), select everything.
 pub fn expandSelection(app: *App) void {
+    const before = app.picks.selection.items.len;
+    app.expandSelectionCore();
+    if (before == 0 or (app.doc != null and app.doc.?.display.real.frame != null and app.picks.selection.items.len == app.doc.?.display.real.frame.?.len())) {
+        console_mod.echoUi(app, .{ .select_all = .{} }, false);
+    } else {
+        console_mod.echoUi(app, .{ .select_molecule = .{} }, false);
+    }
+}
+
+pub fn expandSelectionCore(app: *App) void {
     const d = app.doc orelse return;
     const f = d.display.real.frame orelse return;
     var step = app.beginGesture() orelse return;
@@ -1332,6 +1394,7 @@ fn applyLasso(app: *App) void {
     app.inform("{s} {d} atom{s} ({d} selected)", .{
         if (app.lasso_remove) "Deselected" else "Selected", changed, if (changed == 1) "" else "s", app.picks.selection.items.len,
     });
+    if (changed > 0) app.echoSelection();
 }
 
 /// Draw the lasso outline while dragging.
@@ -1466,9 +1529,19 @@ pub fn clickAt(app: *App, x: f32, y: f32, clicks: u8) void {
             var before = app.beginGesture() orelse return;
             defer app.endGesture(&before);
             app.toggleSelect(atom);
+            app.echoSelection();
         },
         .bond => |pair| if (clicks == 2) app.cutBond(pair[0], pair[1]),
     }
+}
+
+fn echoSelection(app: *App) void {
+    const sel = app.picks.selection.items;
+    if (sel.len == 0) return console_mod.echoUi(app, .{ .clear_selection = .{} }, false);
+    const ids = app.gpa.alloc(cv.commands.AtomId, sel.len) catch return;
+    defer app.gpa.free(ids);
+    for (sel, ids) |a, *dst| dst.* = .fromZero(a);
+    console_mod.echoUi(app, .{ .select = .{ .atoms = ids } }, false);
 }
 
 /// Maps world positions to window points for overlays.
@@ -1804,6 +1877,10 @@ fn deleteSelectionInner(app: *App) !void {
 }
 
 pub fn undo(app: *App) void {
+    console_mod.runUi(app, .{ .undo = .{} });
+}
+
+pub fn undoCore(app: *App) void {
     app.endDrag(false);
     const crossed = app.session.undo(&app.picks) catch |e| return app.fail("Undo failed: {t}", .{e});
     switch (crossed orelse return) {
@@ -1816,6 +1893,10 @@ pub fn undo(app: *App) void {
 }
 
 pub fn redo(app: *App) void {
+    console_mod.runUi(app, .{ .redo = .{} });
+}
+
+pub fn redoCore(app: *App) void {
     app.endDrag(false);
     const crossed = app.session.redo(&app.picks) catch |e| return app.fail("Redo failed: {t}", .{e});
     switch (crossed orelse return) {
@@ -2147,6 +2228,7 @@ pub fn drawUi(app: *App) void {
     if (app.show_inspector) app.inspector(timeline_h);
     if (app.show_diff) app.diffPanel();
     if (app.data.show_panel) data_mod.panel(app, timeline_h);
+    console_mod.draw(app, timeline_h);
     if (app.show_help) app.helpWindow();
     if (app.show_frame_times) app.frameTimes();
     if (app.doc == null) app.emptyView(timeline_h);
@@ -2210,6 +2292,7 @@ fn menuBar(app: *App) void {
     if (c.igBeginMenu("View", true)) {
         _ = c.igMenuItem_BoolPtr("Inspector", null, &app.show_inspector, true);
         _ = c.igMenuItem_BoolPtr("Diff", null, &app.show_diff, true);
+        _ = c.igMenuItem_BoolPtr("Console", "`", &app.console.show, true);
         const has_cell = if (app.doc) |d| (if (d.display.real.frame) |f| f.cell != null else false) else false;
         _ = c.igMenuItem_BoolPtr("Unit cell box", null, &app.style.show_cell, has_cell);
         if (c.igIsItemHovered(c.ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -2541,6 +2624,8 @@ fn applyLooks(app: *App, s: cv.settings.Settings) void {
     }
     app.bond_params.cutoff_factor = s.cutoff_factor;
     app.ui_scale = s.ui_scale;
+    app.console.show = s.console_open;
+    app.console.log.verbose = s.console_verbose;
 }
 
 fn styleValue(comptime name: []const u8, v: anytype) @FieldType(Renderer.Style, name) {
@@ -2566,6 +2651,9 @@ fn looks(app: *const App) cv.settings.Settings {
     }
     s.cutoff_factor = app.bond_params.cutoff_factor;
     s.ui_scale = app.ui_scale;
+    s.console_open = app.console.show;
+    s.console_verbose = app.console.log.verbose;
+    s.python_path = app.settings.python_path;
     return s;
 }
 
@@ -2754,7 +2842,7 @@ const TestApp = struct {
 
     /// Three H atoms in a row per frame, with the frame number as energy.
     fn init(frames: usize) !TestApp {
-        var t: TestApp = .{ .app = .{ .io = io, .gpa = gpa, .window = @ptrFromInt(64), .renderer = undefined, .session = .init(gpa) } };
+        var t: TestApp = .{ .app = .{ .io = io, .gpa = gpa, .window = @ptrFromInt(64), .renderer = undefined, .session = .init(gpa), .console = .init(gpa) } };
         // Whatever the constant says; some tests switch it off.
         t.app.session.selection_steps = true;
         errdefer t.deinit();
@@ -5811,6 +5899,64 @@ test "saving as ASE .traj writes a readable trajectory and honours dialog filter
     const saved_bytes = try std.Io.Dir.cwd().readFileAlloc(TestApp.io, switched, TestApp.gpa, .unlimited);
     defer TestApp.gpa.free(saved_bytes);
     try expect(std.mem.startsWith(u8, saved_bytes, "- of Ulm"));
+}
+
+test "Console and Python worker drive core commands with identical undo and error paths" {
+    var t: TestApp = try .init(3);
+    defer t.deinit();
+    try t.show(0);
+
+    // 1. UI actions echo runnable Python commands.
+    t.app.cutBond(0, 1);
+    try expect(t.app.isCut(0, 1));
+    t.app.restoreCuts();
+    try expect(!t.app.isCut(0, 1));
+    t.app.undo();
+    try expect(t.app.isCut(0, 1));
+    t.app.redo();
+    try expect(!t.app.isCut(0, 1));
+    try expectEqual(@as(usize, 4), t.app.console.log.entries.items.len);
+    try std.testing.expectEqualStrings("cv.cut_bond(1, 2)", t.app.console.log.entries.items[0].text);
+    try std.testing.expectEqualStrings("cv.restore_cuts()", t.app.console.log.entries.items[1].text);
+    try std.testing.expectEqualStrings("cv.undo()", t.app.console.log.entries.items[2].text);
+    try std.testing.expectEqualStrings("cv.redo()", t.app.console.log.entries.items[3].text);
+
+    // 2. Python script runs on worker thread and drives the same dispatcher.
+    const script =
+        \\cv.select([1, 3])
+        \\assert cv.selected() == [1, 3]
+        \\cv.goto(2)
+        \\assert cv.frame() == 2
+        \\cv0 = cv.zero_indexed()
+        \\assert cv0.frame() == 1
+        \\assert cv0.selected() == [0, 2]
+        \\cv.cut_bond(1, 2)
+        \\cv.fps(-15)
+        \\cv.loop(on=False)
+        \\try:
+        \\    cv.select([1, 99])
+        \\    assert False, "expected IndexError"
+        \\except IndexError:
+        \\    pass
+        \\assert cv.selected() == [1, 3]
+    ;
+    try expect(console_mod.startRuntime(&t.app));
+    try t.app.console.runtime.?.submit(script, .file, "<test_core>");
+    while (t.app.console.busy()) {
+        console_mod.update(&t.app);
+        t.app.pullFrame();
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try expect(!t.app.console.runtime.?.lastJobFailed());
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, t.app.selected());
+    try expectEqual(@as(usize, 1), t.app.doc.?.current);
+    try expect(t.app.isCut(0, 1));
+    try expectEqual(@as(f32, -15), t.app.fps);
+    try expect(!t.app.loop_playback);
+
+    // Undo from UI undoes the cut made by Python.
+    t.app.undo();
+    try expect(!t.app.isCut(0, 1));
 }
 
 test "Alt-dragging a bond is refused" {
