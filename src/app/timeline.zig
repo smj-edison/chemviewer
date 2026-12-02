@@ -92,7 +92,11 @@ pub fn draw(app: *App, h: f32) void {
         c.igSameLine(0, -1);
     }
     c.igSetNextItemWidth(c.igGetFontSize() * 10);
-    _ = c.igSliderFloat("##fps", &app.fps, 1, 240, "%.0f fps", c.ImGuiSliderFlags_Logarithmic);
+    if (c.igSliderFloat("##fps", &app.fps, -240, 240, "%.0f fps", c.ImGuiSliderFlags_Logarithmic)) {
+        // Slower than a frame a second either way is no rate at all.
+        if (@abs(app.fps) < 1) app.fps = if (app.fps < 0) -1 else 1;
+    }
+    ui.tooltip("Frames per second. Negative plays backwards. Ctrl+click to type it.");
     c.igSameLine(0, -1);
     _ = c.igCheckbox("Loop", &app.loop_playback);
     c.igSameLine(0, -1);

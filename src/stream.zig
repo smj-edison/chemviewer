@@ -138,14 +138,22 @@ pub const FrameStream = struct {
         return null;
     }
 
-    /// The last frame before `index` that hasn't failed, or null.
-    pub fn prevPlayable(s: *FrameStream, index: usize) ?usize {
+    /// The last frame before `index` that hasn't failed; with `wrap`, from the end
+    /// on; or null.
+    pub fn prevPlayable(s: *FrameStream, index: usize, wrap: bool) ?usize {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         var i = index;
         while (i > 0) {
             i -= 1;
             if (s.failures[i] == null) return i;
+        }
+        if (wrap) {
+            i = s.failures.len;
+            while (i > index) {
+                i -= 1;
+                if (s.failures[i] == null) return i;
+            }
         }
         return null;
     }

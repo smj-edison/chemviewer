@@ -17,6 +17,7 @@ pub const Playhead = struct {
 
 pub const Input = struct {
     now: Io.Timestamp,
+    /// Steps per second; negative plays backwards.
     fps: f32,
     loop: bool,
     interpolate: bool,
@@ -33,8 +34,8 @@ pub fn advance(p: *Playhead, stream: *FrameStream, in: Input) void {
         p.t = 0;
         return step(p, stream, in);
     }
-    if (in.interpolate) return advanceInterpolated(p, stream, in);
-    const period_ns: i96 = @intFromFloat(1e9 / @max(in.fps, 0.1));
+    if (in.interpolate) return if (in.fps < 0) advanceBackwards(p, stream, in) else advanceInterpolated(p, stream, in);
+    const period_ns: i96 = @intFromFloat(1e9 / @max(@abs(in.fps), 0.1));
     const late = p.last.durationTo(in.now).nanoseconds;
     if (late < period_ns) return;
     // Don't run ahead of the loader: wait until the current frame is on screen.
@@ -46,9 +47,11 @@ pub fn advance(p: *Playhead, stream: *FrameStream, in: Input) void {
     step(p, stream, in);
 }
 
-/// On to the next frame that isn't known to have failed, or stop.
+/// On to the next frame (the one before, playing backwards) that isn't known to have
+/// failed, or stop.
 fn step(p: *Playhead, stream: *FrameStream, in: Input) void {
-    if (stream.nextPlayable(p.current, in.loop)) |next| {
+    const to = if (in.fps < 0) stream.prevPlayable(p.current, in.loop) else stream.nextPlayable(p.current, in.loop);
+    if (to) |next| {
         p.current = next;
     } else {
         p.playing = false;
@@ -89,6 +92,33 @@ fn advanceInterpolated(p: *Playhead, stream: *FrameStream, in: Input) void {
     p.t = if (p.playing and p.current > from) rest else 0;
 }
 
+/// Interpolated, backwards. A blend runs from a step to the one after it, so going back
+/// is that fraction running down to 0, then the step before, at nearly 1. As forwards:
+/// at most one step per rendered frame, a hold until the step before is loaded, and no
+/// blend across the loop's wrap.
+fn advanceBackwards(p: *Playhead, stream: *FrameStream, in: Input) void {
+    const dt_ns = p.last.durationTo(in.now).nanoseconds;
+    p.last = in.now;
+    if (in.shown != p.current) return;
+    const dt: f32 = @min(@as(f32, @floatFromInt(dt_ns)) / 1e9, 0.1);
+    const inc = dt * -in.fps;
+    if (inc < 1 and p.t - inc > 0) {
+        p.t -= inc;
+        return;
+    }
+    const from = p.current;
+    const prev = stream.prevPlayable(from, in.loop);
+    if (prev) |i| if (i + 1 == from and stream.state(i) == .pending) {
+        // Wait for it at this step.
+        p.t = 0;
+        return;
+    };
+    step(p, stream, in);
+    // On into the blend that ends at the step it came from.
+    const left = if (inc >= 1) 0 else inc - p.t;
+    p.t = if (p.playing and p.current + 1 == from) @max(1 - left, 0) else 0;
+}
+
 // --------------------------------------------------------------- tests
 
 const TestTrajectory = @import("stream.zig").TestTrajectory;
@@ -106,7 +136,8 @@ fn play(n: usize, bad: []const usize, max: usize, loop: bool, interpolate: bool,
     var t: TestTrajectory = undefined;
     try t.init(n, bad, .{ .stream = .{ .prefetch = 4 } });
     defer t.deinit();
-    var out: Played = .{ .head = .{ .current = 0, .last = .zero } };
+    // Backwards, from the end.
+    var out: Played = .{ .head = .{ .current = if (fps < 0) n - 1 else 0, .last = .zero } };
     errdefer out.shown.deinit(gpa);
     var now: Io.Timestamp = .zero;
     var shown: ?usize = null;
@@ -132,7 +163,11 @@ fn play(n: usize, bad: []const usize, max: usize, loop: bool, interpolate: bool,
 }
 
 fn expectPlayed(want: []const usize, n: usize, bad: []const usize, loop: bool) !void {
-    for ([_]bool{ false, true }) |interpolate| for ([_]f32{ 10, 1000 }) |fps| {
+    try expectPlayedAt(want, n, bad, loop, &.{ 10, 1000 });
+}
+
+fn expectPlayedAt(want: []const usize, n: usize, bad: []const usize, loop: bool, rates: []const f32) !void {
+    for ([_]bool{ false, true }) |interpolate| for (rates) |fps| {
         errdefer std.debug.print("interpolate={} fps={d}\n", .{ interpolate, fps });
         var p = try play(n, bad, if (loop) want.len else n + 1, loop, interpolate, fps);
         defer p.shown.deinit(std.testing.allocator);
@@ -158,6 +193,38 @@ test "playback ends or loops normally when the last or first frames failed" {
     try expectPlayed(&.{ 0, 1, 2 }, 5, &.{ 3, 4 }, false);
     try expectPlayed(&.{ 0, 1, 2, 0, 1 }, 4, &.{3}, true);
     try expectPlayed(&.{ 1, 2, 1, 2 }, 4, &.{ 0, 3 }, true);
+}
+
+test "a negative rate plays backwards: every frame, then it ends or wraps to the end" {
+    const back = [_]f32{ -10, -1000 };
+    try expectPlayedAt(&.{ 3, 2, 1, 0 }, 4, &.{}, false, &back);
+    try expectPlayedAt(&.{ 2, 1, 0, 2, 1 }, 3, &.{}, true, &back);
+    try expectPlayedAt(&.{ 7, 6, 3, 1, 0 }, 8, &.{ 2, 4, 5 }, false, &back);
+    try expectPlayedAt(&.{ 2, 1, 2, 1 }, 4, &.{ 0, 3 }, true, &back);
+}
+
+test "interpolated playback backwards blends into the step before, once it is loaded" {
+    var t: TestTrajectory = undefined;
+    try t.init(100, &.{}, .{ .start = false });
+    defer t.deinit();
+    var head: Playhead = .{ .current = 5, .last = .zero };
+    var now: Io.Timestamp = .zero;
+    // Frame 4 isn't loaded: it waits at 5.
+    now = now.addDuration(.fromMilliseconds(20));
+    advance(&head, &t.stream, .{ .now = now, .fps = -10, .loop = false, .interpolate = true, .shown = 5 });
+    try std.testing.expectEqual(5, head.current);
+    try std.testing.expectEqual(0, head.t);
+    try t.stream.start();
+    t.stream.request(5);
+    _ = try t.settle(4);
+    // Then it is between 4 and 5, near 5, and runs down.
+    now = now.addDuration(.fromMilliseconds(20));
+    advance(&head, &t.stream, .{ .now = now, .fps = -10, .loop = false, .interpolate = true, .shown = 5 });
+    try std.testing.expectEqual(4, head.current);
+    try std.testing.expectApproxEqAbs(0.8, head.t, 1e-5);
+    now = now.addDuration(.fromMilliseconds(30));
+    advance(&head, &t.stream, .{ .now = now, .fps = -10, .loop = false, .interpolate = true, .shown = 4 });
+    try std.testing.expectApproxEqAbs(0.5, head.t, 1e-5);
 }
 
 test "playback stops when no frame can be read" {

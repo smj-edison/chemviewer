@@ -732,7 +732,7 @@ fn updateNextFrame(app: *App) void {
     const next = if (on) d.stream.nextPlayable(i, false) else null;
     const next2 = if (next) |k| d.stream.nextPlayable(k, false) else null;
     app.keepFrame(.next, next);
-    app.keepFrame(.prev, if (next != null and i >= 1) d.stream.prevPlayable(i) else null);
+    app.keepFrame(.prev, if (next != null and i >= 1) d.stream.prevPlayable(i, false) else null);
     app.keepFrame(.next2, next2);
 }
 
