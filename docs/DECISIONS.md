@@ -488,3 +488,78 @@ energies, which runs on the UI thread a slice per frame, takes 200,000 values pe
 + and - zoom the timeline at the playhead (the spec's "zoom ... by keys"). Choosing
 "unknown" as a time unit is the user's choice like any other: a unit found later doesn't
 replace it, and it is remembered.
+
+### D35 — The inbox of 2026-12-01: smaller items
+*Decided with the user 2026-12-01 (triage and grilling); not yet implemented.*
+- **Fit** fits the selection if there is one, else everything, with at least 3 Å around
+  it; no new key. The menu says "Fit to selection" while something is selected.
+- **The rotation lock** holds still the atoms selected when it is switched on; with none,
+  a robust fit of all atoms (reweighted, so that the part that stays rigid decides).
+  Fitting every atom equally swung the view by up to 5° a frame where the molecule changes
+  shape (mlip/snapshot, frames 7690–9090: RMSD to the anchor up to 4.9 Å, the eigenvalue
+  gap of Horn's matrix down to 0.08), though atoms moved 0.08 Å.
+- **Ctrl+Shift+N** and File > New window start another chemviewer, empty.
+- **The window** remembers its size and whether it was maximized, in the settings; the
+  first run is maximized. KWin's xdg-session-management would restore it, but SDL doesn't
+  use it and the window would have to be made by hand: again when SDL supports it.
+- **Negative FPS** plays backwards; Loop wraps from the first frame to the last.
+- **The tooltip** shows a frame's title (an XYZ comment, without the energy), cut at about
+  80 characters.
+- **PLUMED's energy unit** (from plumed.log or plumed.dat, else kJ/mol, said to be the
+  default) is that of `*.bias`, `*.rbias`, `metad.rct` and HILLS's `height`.
+- **Files beside a trajectory** open the Data panel, under "Found beside it", instead of
+  a line in the bar (replaces that part of D33); once per trajectory, never attached by
+  themselves. The Data panel opens in the top-right corner if there is room.
+- **Atom numbers** sit on a small rounded label of the theme's panel colour.
+- **Shift+drag** on the plots or the strip marks a range, a band on every plot; a click or
+  Esc over the timeline clears it. "Save range as XYZ..." (File menu, and the band's
+  right-click menu) saves it with edits. Min and max over it show in each lane's readout.
+- **Frozen bonds**: "Bonds of the reference" in the Diff panel draws the reference frame's
+  bonds on every frame, by atom number, in the colours they had there; only their shape
+  follows the atoms. Bonds that would form instead aren't drawn, and are counted.
+
+### D36 — Commands, a console, and Python
+*Decided with the user 2026-12-01; not yet implemented.* As in FreeCAD, every user action
+is a named command with arguments, run through one dispatcher, and echoed in a console as
+a line of Python (`cv.select([12, 15])`) with its result or error. Gestures are echoed
+when they end; camera moves aren't, unless "Verbose" (a checkbox, remembered) is on, which
+also echoes the steps inside gestures. Hover is never echoed. Scripts run any command, with
+the same undo and the same questions as the user: the app is driven through the same layer
+it is scripted through. The commands and console come first; Python runs them later.
+
+Python is CPython through its stable ABI, 3.9 and newer: a bundled interpreter (pip
+installs into it), or one the user points to (conda, pixi, venv). The API is plain Python,
+for old interpreters. Atoms and frames are numbered from 1, as in the UI; `zero_indexed()`
+converts. Input recordings (`--record`) stay separate: they reproduce lag, scripts
+reproduce work. LuaJIT was faster to embed but few researchers know it.
+
+### D37 — Measured variables and finding frames
+*Decided with the user 2026-12-01; not yet implemented.* `d(i-j)`, `a(i-j-k)` and
+`t(i-j-k-l)` (Chemcraft's notation; Å and degrees; atoms from 1), and arithmetic between
+them, are variables computed in the background over all frames, from edited atoms where
+there are edits, and stale as D32 says; each can be a lane. They are chemviewer's own, not
+PLUMED's; "Copy as PLUMED" writes the equivalent input. "Find frames" takes conditions in
+the same notation (`d(1-10) < 2.5 and t(1-2-3-4) > 150`); matches are marked on the axis,
+and N / Shift+N go to the next and previous. Centres of mass and coordination numbers
+later.
+
+### D38 — Trying out PLUMED input
+*Decided with the user 2026-12-01; not yet implemented.* A PLUMED panel takes input as in
+plumed.dat and shows, for the current frame, every labelled action's value and each bias's
+energy; it is re-evaluated as it is typed, with PLUMED's errors at their lines. A graph
+shows a bias against one of its arguments, the others on sliders that "Use the current
+structure" sets from the frame; one bias, or the total. "Show over the trajectory" runs it
+over every frame into lanes. The input is remembered per trajectory, and can be copied or
+saved. Forces as arrows later.
+
+PLUMED 2.10.2 is linked in statically: a pinned dependency built by our build.zig (its
+generated files written by it), compiled into the program so that its actions' static
+registrations are kept. Its default modules without cltools, molfile and xdrfile, with
+opes; without asmjit (Lepton interprets CUSTOM), so every platform is the same. A new
+PLUMED object per evaluation, through `plumed_cmd_nothrow`. A bias against a CV uses
+`PUT` and `setValue` with no atoms. PLUMED is LGPL-3: its texts and notices are shipped,
+and the About box names it.
+
+Order of work: the small items of D35, then the labels, ranges and frozen bonds, saving
+ASE trajectories, then D36's commands and console, D37, D38, and Python last; each larger
+one with a spec reviewed before any code.
