@@ -102,7 +102,7 @@ something is picked up.
   a glass H2O icon and the .xyz/.gjf/.traj file types (.log, .inp and .out are
   too generic to claim). Not published to the AUR: that needs the user's AUR
   account, and the project has no license yet.*
-- [ ] Split Flat + checkbox into Flat and Flat+. Remove aero background. Double
+- [x] Split Flat + checkbox into Flat and Flat+. Remove aero background. Double
   check contrast for all text for all themes. Make Flat's bigger atoms not quite
   as relatively big (the gold in particular stands out.) Also in the File
   section, why do you have the atom types with their atomic number? Shouldn't it
@@ -116,7 +116,7 @@ something is picked up.
   "34 C" in the element key (it was a count), File/Bonds/Display collapse and are
   remembered, "Unit cell box" says when there is none (it draws the periodic box),
   UI scale applies on release, Mouse & keys is a table. Agreed in
-  `.scratch/ui-and-timeline/decisions.md`.*
+  `.scratch/ui-and-timeline/decisions.md`. Tried by the user 2026-12-01: good.*
 - [x] Audit current UI design based on the principles in "The Design of Everyday
   Things." Make sure we have signifiers for standard things and progressive
   discoverability for others. Also make sure we avoid modes as much as
@@ -134,7 +134,7 @@ something is picked up.
   the timeline where it describes what mouse button does what operation.
   *Done (D17): the bar shows the hint for every selection. Messages are inline
   in that bar and fade; refusals and errors are marked and last longer.*
-- [ ] Design discussion: I'd like to be able to have multiple values plotted in
+- [x] Design discussion: I'd like to be able to have multiple values plotted in
   the timeline, both overlayed on one timeline, and with multiple timelines. I'd
   like to be able to ingest data from PLUMED log files, ASE dynamics logs, and
   such. This does mean that the scrubber will need to be based on time when more
@@ -148,8 +148,94 @@ something is picked up.
   should be easy later on, and so should organizing graphs. The timeline will
   probably also need a zoom feature. I have a feeling taking navgation ideas
   from video editors would be a good start.
-  *In progress: spec (reviewed) and tickets in `.scratch/ui-and-timeline/`.*
-- [ ] Right dragging up and down in the molecule view is reversed.
+  *Done 2026-12-01: spec and all 11 tickets in `.scratch/ui-and-timeline/` resolved;
+  measured on the test run and on 8 lanes of a million points (D34).*
+- [x] ~~Right dragging up and down in the molecule view is reversed.~~
   *Asked for in conversation, 2026-11-24; for later. Now up is closer.*
+  It's actually super confusing to have scrolling up zoom in, but right clicking
+  and moving up zoom out, so I've decided to keep it as is.
+  *Won't fix, by the user's choice (triage 2026-12-01).*
 - [ ] Saving as an ASE trajectory (.traj), as well as XYZ.
   *Asked for in conversation, 2026-11-24; for later.*
+  *Triage 2026-12-01: medium, ready for an agent; the reader exists, so writing is
+  well defined.*
+- [ ] Search for constraint criteria. Look into lua or python integration? So
+  you can use custom filters. Maybe lua would be better because of luajit and
+  embedding, but also python is more familiar to computational chemists.
+  Actually this could generalize to both search and plot for constraints. For
+  example, I might want to get the min and max for a certain section and
+  constraints. Or we could also use something like chemcraft's notation for
+  constraints, "d(1-10)=2.5", "a(1-10-13)=130", etc. Definitely worth discussing
+  this feature.
+  *Triage 2026-12-01: large, needs a design session. Proposed start: Chemcraft-style
+  notation as computed series on the timeline (the spec left room for them), then
+  search and min/max over a range on top; scripting only if the notation runs out.
+  Decided: notation lanes and "Find frames" (D37); scripting as FreeCAD does it, every
+  action a command echoed as Python, with CPython later (D36). Specs to come.*
+- [x] Fit to selected.
+  *Triage 2026-12-01: small. No new key: F (and Fit to view) fits the selection if
+  anything is selected, else the whole structure.*
+- [x] Lock rotation should work with scrubbing as well.
+  *Triage 2026-12-01: small; check first what scrubbing does to the lock now.
+  Found: not scrubbing; fitting every atom swings the view where the molecule changes
+  shape (frames 7690-9090). Decided: hold the selected atoms still, else a robust fit
+  (D35). Done 2026-12-01: the selection is held still. The robust fit made it worse on
+  this run (125° jumps) and was dropped; pulling toward the last rotation halves the
+  swing but makes the view depend on the path: for the user to decide.*
+- [x] Ctrl + Shift + N opens a new window.
+  *Triage 2026-12-01: small: starts a second chemviewer process (with a copy of the
+  environment: see the KDE fix). The remembered file is already written safely by
+  several windows.*
+- [x] Fit to view should account for open menus.
+  *Done 2026-11-25: fitting puts the molecule in the middle of what the timeline,
+  the inspector, the Data and Diff panels and the menu bar leave free.*
+- [x] Text contrast for atom numbers on atoms isn't great, ideas for how to make
+  it easier to read with so many different atom colors?
+  *Triage 2026-12-01: medium. The user leans to a small rounded label behind each
+  number; try that first (the other idea: black or white text by the atom's
+  lightness, with a halo).*
+- [x] IRC convention is to have the more dramatic drop in energy go to the right.
+  It also has the cursor start at the highest point. It would also be nice if it
+  had a marker marking the highest point.
+  *Done 2026-11-25 for Gaussian IRC logs, with timeline ticket 07: the larger total
+  drop goes to the right, they open at the highest point, and a triangle marks it.*
+- [x] I'd like to be able to select a range in the timeline, and export just the
+  selection as XYZ.
+  *Triage 2026-12-01: medium. Shift+drag on the timeline selects the range (it was
+  taken out once, for plots, so check what it does now); then "Export range...".*
+- [x] Have an ability to "freeze" all current bond assocations and strengths, so
+  when you change the reaction coordinate you can see whether those previous bonds
+  still make sense. A "frozen topology from reference frame checkbox."
+  *Triage 2026-12-01: medium. The reference frame's bonds are drawn on every frame
+  with exactly the colours (character) they had there; only their shape follows the
+  atoms. Probably tied to the diff reference.*
+- [x] Negative FPS to go backwards instead of forwards.
+  *Triage 2026-12-01: small.*
+- [ ] Ability to trial PLUMED constraints.
+  *Triage 2026-12-01: needs info: what "trial" means; probably related to the
+  constraint search above. Decided: a PLUMED panel for prototyping input, with values
+  and bias energies for the frame and a graph of a bias against its argument; PLUMED
+  linked in statically (D38). Spec to come.*
+- [x] Chemviewer fails to open when opened from KDE start menu (it seems to be hanging?)
+  *Fixed 2026-12-01: SDL removes the XDG_ACTIVATION_TOKEN Plasma passes, which left a
+  hole in the environment Zig's I/O had kept; the first log line panicked, and the
+  panic handler hung. The environment is scanned before SDL starts now. Reproduced
+  and checked headless; to be checked from the menu once the package is rebuilt.
+  Pushed 2026-12-01.*
+- [x] Tooltip in the timeline view should show the title for each step in the multi-step
+  xyz file (is this already the case?)
+  *Triage 2026-12-01: small. It isn't: the comment line is read and kept, but not
+  shown.*
+- [x] Data dialog should open in top-right corner if there's room.
+  *Triage 2026-12-01: small.*
+- [x] Open window with full window size
+  *Triage 2026-12-01: small. Follow the window manager if it remembers the size;
+  otherwise start maximized. Decided: remember size and maximized state ourselves,
+  maximized the first time; KWin's session protocol when SDL supports it (D35).*
+- [x] Report units for bias when present (such as metad.bias, which should show something
+  kcal/mol if that's what the bias is in)
+  *Triage 2026-12-01: small. The energy unit is already in what is read of
+  plumed.log, but only the time unit is used; PLUMED's default is kJ/mol.*
+- [x] Instead of suggesting related files in the bar above the timeline, open the data viewer.
+  *Triage 2026-12-01: small. Replaces the bar line (ticket 10, D33): the Data panel
+  opens with them under "Found", once per trajectory, never attached by themselves.*
