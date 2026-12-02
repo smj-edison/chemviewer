@@ -169,7 +169,7 @@ zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.
 | ← → keys or , . | previous / next frame |
 | PgUp / PgDn | jump 5% |
 | Home / End | first / last frame |
-| F | fit to view, in the middle of what panels leave free |
+| F | fit the selection, or everything if nothing is selected, in the middle of what panels leave free |
 | F12 | frame rate and frame times |
 | Esc | cancel a fragment drag, else clear selection |
 | Ctrl+A | grow selection to whole molecules; again: select all |

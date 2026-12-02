@@ -35,6 +35,8 @@ pub const Document = struct {
     /// What is on screen (its frame may lag `current` while that loads).
     display: cv.display.DisplayedGeometry = .{},
     needs_fit: bool = true,
+    /// The fit asked for is of the selection, if there is one.
+    fit_selection: bool = false,
     /// Its absolute path, if it is a file: what is remembered of it is under this.
     remembered_as: ?[]u8 = null,
     /// Which version of the file it is.
@@ -632,10 +634,7 @@ fn sceneKey(app: *const App) SceneKey {
 /// moved camera with the old scene).
 pub fn refresh(app: *App) void {
     app.updateDiff();
-    if (app.doc) |*d| if (d.needs_fit and d.display.real.frame != null) {
-        d.needs_fit = false;
-        app.fitCamera();
-    };
+    app.fitIfAsked();
     app.followRotationLock();
     const key = app.sceneKey();
     if (std.meta.eql(app.scene_key, @as(?SceneKey, key))) return;
@@ -751,14 +750,51 @@ pub fn blendTime(app: *const App) f32 {
     return if (app.nextReady()) app.interp_t else 0;
 }
 
-/// Fit once every panel has been drawn, so that it knows what they cover.
+/// Fit the selection, or everything if nothing is selected, once every panel has been
+/// drawn, so that it knows what they cover.
 pub fn requestFit(app: *App) void {
-    if (app.doc) |*d| d.needs_fit = true;
+    if (app.doc) |*d| {
+        d.needs_fit = true;
+        d.fit_selection = true;
+    }
+}
+
+/// The fit asked for, once there is a frame to fit.
+fn fitIfAsked(app: *App) void {
+    const d = &(app.doc orelse return);
+    if (!d.needs_fit or d.display.real.frame == null) return;
+    d.needs_fit = false;
+    if (d.fit_selection) app.fitSelection() else app.fitCamera();
+    d.fit_selection = false;
 }
 
 pub fn fitCamera(app: *App) void {
     const s = app.boundingSphere() orelse return;
     app.camera.fit(s.center, s.radius, app.room());
+}
+
+/// The least radius a fit of the selection leaves around it: one atom shouldn't fill
+/// the window.
+pub const least_fit_radius: f32 = 3;
+
+/// Fit the selected atoms, or everything if none are.
+pub fn fitSelection(app: *App) void {
+    // Also the scene's radius, which the projection needs whatever is fitted.
+    const all = app.boundingSphere() orelse return;
+    const sel = app.selected();
+    const pos = app.drawnPositions() orelse return;
+    const f = app.doc.?.display.real.frame orelse return;
+    if (sel.len == 0) return app.camera.fit(all.center, all.radius, app.room());
+    var lo: Vec3 = pos[sel[0]];
+    var hi: Vec3 = lo;
+    for (sel) |i| {
+        lo = @min(lo, pos[i]);
+        hi = @max(hi, pos[i]);
+    }
+    const center = (lo + hi) * cv.math.splat(0.5);
+    var radius: f32 = least_fit_radius;
+    for (sel) |i| radius = @max(radius, cv.math.length(pos[i] - center) + app.style.atomRadius(f.numbers[i]));
+    app.camera.fit(center, radius, app.room());
 }
 
 /// What panels leave free of the window.
@@ -2103,7 +2139,8 @@ fn menuBar(app: *App) void {
         _ = c.igMenuItem_BoolPtr("Atom numbers", "N", &app.show_atom_numbers, true);
         _ = c.igMenuItem_BoolPtr("Element labels", null, &app.show_element_labels, true);
         ui.tooltip("Show element symbols on atoms whose colour could be mistaken for another element in the structure (the rarer of the two).");
-        if (c.igMenuItem_Bool("Fit to view", "F", false, app.doc != null)) app.requestFit();
+        const fit_label: [:0]const u8 = if (app.selected().len > 0) "Fit to selection" else "Fit to view";
+        if (c.igMenuItem_Bool(fit_label.ptr, "F", false, app.doc != null)) app.requestFit();
         _ = c.igMenuItem_BoolPtr("Frame times", "F12", &app.show_frame_times, true);
         ui.tooltip("Frames per second, and how long the parts of a frame take (medians of the last 60). The app draws only when something changes.");
         c.igSeparator();
@@ -2293,7 +2330,8 @@ fn displaySection(app: *App) void {
     }
     _ = c.igSliderFloat("Atom scale", &app.style.atom_scale, 0.2, 3.0, "%.2f", 0);
     _ = c.igSliderFloat("Bond radius", &app.style.bond_radius, 0.03, 0.3, "%.2f Å", 0);
-    if (c.igButton("Fit to view (F)", ui.v2(0, 0))) app.requestFit();
+    const fit_button: [:0]const u8 = if (app.selected().len > 0) "Fit to selection (F)###fit" else "Fit to view (F)###fit";
+    if (c.igButton(fit_button.ptr, ui.v2(0, 0))) app.requestFit();
     c.igSameLine(0, -1);
     if (c.igButton("Reset to defaults##display", ui.v2(0, 0))) app.resetLooks(&.{
         "theme",              "shading",  "liquid",   "outline_px",      "atom_scale", "bond_radius",
@@ -2308,7 +2346,7 @@ const help = .{
         .{ "Right drag up/down", "zoom (up = closer)" },
         .{ "Middle drag, or Shift + left or right drag", "translate" },
         .{ "Wheel", "zoom" },
-        .{ "F", "fit to view" },
+        .{ "F", "fit the selection, or everything" },
         .{ "F12", "frame rate and times" },
     } },
     .{ "Selecting", .{
@@ -4081,6 +4119,29 @@ test "plots from the top: the energy, if shown, then the lanes" {
     s.energy_slot.collapsed = true;
     try t.open(3);
     try expect(s.show_energy and !s.energy_slot.collapsed);
+}
+
+test "F fits the selection, with room around one atom, or everything without one" {
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    try t.show(0);
+    t.app.fitSelection();
+    const all = t.app.camera;
+    // Atoms at z = 0, 1, 2: everything is around the middle one.
+    try std.testing.expectApproxEqAbs(1, all.target[2], 1e-4);
+    t.select(&.{2});
+    t.app.fitSelection();
+    try std.testing.expectApproxEqAbs(2, t.app.camera.target[2], 1e-4);
+    // One atom is no smaller on screen than the least radius.
+    var least = t.app.camera;
+    least.fit(.{ 0, 0, 2 }, least_fit_radius, t.app.room());
+    try std.testing.expectApproxEqAbs(least.distance, t.app.camera.distance, 1e-4);
+    // As asked for: once, then everything again when nothing is selected.
+    t.app.clearSelection();
+    t.app.requestFit();
+    t.app.fitIfAsked();
+    try std.testing.expectApproxEqAbs(all.distance, t.app.camera.distance, 1e-4);
+    try expect(!t.app.doc.?.fit_selection);
 }
 
 test "+ and - zoom the timeline at the playhead, if it is in view" {
