@@ -18,6 +18,7 @@ const cv = @import("chemviewer");
 const Gpu = @import("render/Gpu.zig");
 const App = @import("app/App.zig");
 const data_mod = @import("app/data.zig");
+const plot_mod = @import("app/plot.zig");
 
 pub const std_options: std.Options = .{
     // On Windows Zig's handler sees exceptions before the code that raised
@@ -367,6 +368,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     var startup: Startup = .{ .args = args, .start = Io.Timestamp.now(io, .awake) };
+    if (args.profile != null and args.lanes_len > 0) startup.timeline = .{ .gpa = gpa, .io = io };
+    defer if (startup.timeline) |*t| t.frames.deinit(gpa);
     if (args.file != null) {
         if (args.diff_ref) |r| app.setFrame(r) else if (args.frame) |f| if (!args.lock_rotation) app.setFrame(f);
         if (args.play) app.togglePlay();
@@ -473,6 +476,7 @@ pub fn main(init: std.process.Init) !void {
         const parts = [_]u32{ micros(t_start, t_ui), micros(t_ui, t_scene), micros(t_scene, t_wait), micros(t_wait, t_end) };
         const interval = if (last_start) |l| micros(l, t_start) else 0;
         app.frame_times.add(interval, parts);
+        if (startup.timeline) |*t| t.measured(&app, interval, parts);
         if (replay_from != null and replay_done == null) replayed.add(gpa, interval, parts);
         recorder.frame(io, interval, parts);
         switch (action) {
@@ -703,6 +707,8 @@ const Startup = struct {
 
     /// A replay is running, which may take longer than starting.
     replaying: bool = false,
+    /// With --profile and lanes.
+    timeline: ?TimelineProfile = null,
     const Action = enum { none, exit, screenshot };
 
     /// Whether anything here acts on a particular frame and then reports back.
@@ -769,8 +775,10 @@ const Startup = struct {
     }
 
     /// Orbits the camera a little every frame (so nothing can be cached) and
-    /// reports the mean GPU time of the background pass and the rest.
+    /// reports the mean GPU time of the background pass and the rest. With lanes,
+    /// the timeline instead: see `TimelineProfile`.
     fn profile(s: *Startup, app: *App, n: u32, w: c_int, h: c_int) bool {
+        if (s.timeline) |*t| return t.step(app, n);
         const Renderer = @import("render/Renderer.zig");
         s.settle_frames += 1;
         if (s.settle_frames == 4) Renderer.Profile.begin(&app.renderer);
@@ -813,6 +821,120 @@ const Startup = struct {
         // Bring the scene in line with the edit.
         app.update();
         if (s.args.save) |path| app.saveFrame(path);
+    }
+};
+
+/// How long whole frames take while files are read, and then while the timeline pans,
+/// zooms and plays, each for as many frames as --profile says; then how much memory
+/// the process took at most.
+const TimelineProfile = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    phase: Phase = .reading,
+    frames: Frames = .{},
+    /// Of the phase.
+    count: u32 = 0,
+    zooming_in: bool = true,
+    /// While reading: the slowest frame, and which it was.
+    slowest: u32 = 0,
+    slowest_at: usize = 0,
+    seen: usize = 0,
+
+    const Phase = enum { reading, pan, zoom, play, done };
+    /// The first frames build pipelines and fonts, whatever is read.
+    const warm_up = 5;
+
+    /// Every frame, from the first.
+    fn measured(t: *TimelineProfile, app: *App, interval: u32, parts: [cv.frame_times.parts_len]u32) void {
+        t.seen += 1;
+        if (t.phase == .reading) {
+            if (t.seen <= warm_up or !reading(app)) return;
+            if (interval > t.slowest) {
+                t.slowest = interval;
+                t.slowest_at = t.seen;
+            }
+        }
+        if (t.phase != .done) t.frames.add(t.gpa, interval, parts);
+    }
+
+    fn reading(app: *App) bool {
+        const d = app.doc orelse return false;
+        return app.data.reading() or d.stream.energiesScanned() < d.frameCount();
+    }
+
+    /// Called in the settle phase. True when it is over.
+    fn step(t: *TimelineProfile, app: *App, frames: u32) bool {
+        const d = &app.doc.?;
+        const n = d.frameCount();
+        const tl = &app.timeline;
+        switch (t.phase) {
+            .reading => if (!reading(app)) {
+                t.report(app);
+                t.next(app);
+            },
+            .pan => {
+                tl.window = tl.window.panned(tl.window.span() * 0.01, n);
+                if (t.count == 0) tl.window = tl.window.zoomed(tl.window.middle(), 20, n);
+            },
+            .zoom => {
+                const w = tl.window.zoomed(tl.window.middle(), if (t.zooming_in) 1.05 else 1.0 / 1.05, n);
+                // At either end, back.
+                if (w.span() == tl.window.span()) t.zooming_in = !t.zooming_in;
+                tl.window = w;
+            },
+            .play => if (t.count == 0) {
+                plot_mod.showAll(app, n);
+                app.fps = 60;
+                if (!app.playing) app.togglePlay();
+            },
+            .done => return true,
+        }
+        if (t.phase == .reading) return false;
+        t.count += 1;
+        if (t.count < frames) return false;
+        t.report(app);
+        t.next(app);
+        if (t.phase != .done) return false;
+        t.memory();
+        // How each file was lined up, by itself.
+        for (app.data.sources.items) |a| {
+            a.lock();
+            defer a.unlock();
+            const al = a.aligned(n);
+            var words: [128]u8 = undefined;
+            std.debug.print("{s}: {d} samples, {s}, {d} frames per sample, offset {d}: {s}\n", .{
+                std.fs.path.basename(a.path), a.table.rows, al.rule.label(), al.frames_per_row, al.offset, al.evidence(&words),
+            });
+        }
+        return true;
+    }
+
+    fn next(t: *TimelineProfile, app: *App) void {
+        t.phase = @fromBackingInt(@intCast(@backingInt(t.phase) + 1));
+        t.count = 0;
+        t.frames.deinit(t.gpa);
+        t.frames = .{};
+        if (t.phase == .done and app.playing) app.togglePlay();
+    }
+
+    fn report(t: *TimelineProfile, app: *const App) void {
+        const s = t.frames.summary(t.gpa) orelse return;
+        std.debug.print("{t}: {d} frames, {d:.1} fps, slowest {d:.1} ms; median ms: ui {d:.2}, scene {d:.2}, wait {d:.2}, draw {d:.2}\n", .{
+            t.phase, s.frames, s.fps, s.slowest_interval, s.median[0], s.median[1], s.median[2], s.median[3],
+        });
+        if (t.phase == .reading) std.debug.print("reading: slowest frame {d:.1} ms (frame {d}), {d} lanes, {d} frames\n", .{
+            @as(f64, @floatFromInt(t.slowest)) / 1000, t.slowest_at, app.data.lanes.items.len, app.doc.?.frameCount(),
+        });
+    }
+
+    /// The most the process had in memory, and has now.
+    fn memory(t: *const TimelineProfile) void {
+        var buf: [4096]u8 = undefined;
+        const f = std.Io.Dir.cwd().readFile(t.io, "/proc/self/status", &buf) catch return;
+        var lines = std.mem.splitScalar(u8, f, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "VmHWM") or std.mem.startsWith(u8, line, "VmRSS")) std.debug.print("{s}\n", .{line});
+        }
     }
 };
 
