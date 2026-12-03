@@ -117,11 +117,33 @@ const probe_script =
     \\    if p: print(p)
 ;
 
+/// Snapshot libc's live `environ` into an `Environ.Map` on POSIX.
+///
+/// On Wayland, `SDL_Init` removes `XDG_ACTIVATION_TOKEN` via `unsetenv`, which
+/// leaves a trailing NULL inside Zig's pre-SDL `io.environ` slice; passing a
+/// fresh `environ_map` avoids dereferencing that hole inside `std.process.run`.
+fn liveEnvironMap(gpa: Allocator) Allocator.Error!?std.process.Environ.Map {
+    if (builtin.os.tag == .windows) return null;
+    var map: std.process.Environ.Map = .init(gpa);
+    errdefer map.deinit();
+    var i: usize = 0;
+    while (std.c.environ[i]) |raw| : (i += 1) {
+        const entry = std.mem.span(raw);
+        const eq = std.mem.findScalar(u8, entry, '=') orelse continue;
+        try map.put(entry[0..eq], entry[eq + 1 ..]);
+    }
+    return map;
+}
+
 /// Probe a Python executable (`python3`, `.venv/bin/python`, conda/pixi python)
 /// to locate its shared `libpython`, verify version >= 3.9, and collect `sys.path`.
 pub fn probeExecutable(io: Io, gpa: Allocator, exe_path: []const u8) Error!Probe {
+    var live_env = try liveEnvironMap(gpa);
+    defer if (live_env) |*m| m.deinit();
+
     const res = std.process.run(gpa, io, .{
         .argv = &.{ exe_path, "-S", "-c", "import site; site.main()\n" ++ probe_script },
+        .environ_map = if (live_env) |*m| m else null,
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(64 * 1024),
     }) catch |e| switch (e) {
@@ -449,4 +471,23 @@ test "discover locates a usable Python 3.9+ interpreter on this machine" {
     try testing.expect(probe.version_major >= 3);
     if (probe.version_major == 3) try testing.expect(probe.version_minor >= 9);
     try testing.expect(probe.lib_path.len > 0);
+}
+
+test "probeExecutable survives null hole in io.environ left by SDL unsetenv on KDE Wayland" {
+    if (builtin.os.tag == .windows) return;
+    var path_entry = "PATH=/usr/local/bin:/usr/bin:/bin".*;
+    var token_entry = "XDG_ACTIVATION_TOKEN=kde-plasma-token".*;
+    var hole = [_:null]?[*:0]u8{ &path_entry, &token_entry };
+    var threaded: Io.Threaded = .init(testing.allocator, .{
+        .environ = .{ .block = .{ .slice = hole[0..2 :null] } },
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+    // Same pre-SDL warmup as main.zig, then simulate SDL_Init calling unsetenv("XDG_ACTIVATION_TOKEN").
+    if (io.lockStderr(&.{}, null)) |_| io.unlockStderr() else |_| {}
+    hole[1] = null;
+
+    var probe = try probeExecutable(io, testing.allocator, "python3");
+    defer probe.deinit(testing.allocator);
+    try testing.expect(probe.version_major >= 3);
 }
