@@ -353,7 +353,7 @@ fn handleScriptRequest(app: *App, req: py.Request) DispatchOutcome {
                     if (!op.discard and (app.session.anyUnsaved() or app.saving != null)) {
                         const doc_id = app.documents_opened;
                         app.messages = .{};
-                        app.leaveToOpen(op.path);
+                        app.leaveToOpenWith(op.path, op.offer_data);
                         if (app.leaving != null) return .{ .park = .{ .leave = .{ .document = doc_id, .kind = .open } } };
                         if (app.messages.last) |m| if (m.kind == .failure or m.kind == .refusal) return .{ .reply = errReply(app, .runtime, "{s}", .{m.text()}) };
                         return settleDocumentFrame(app);
@@ -455,7 +455,7 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
                 if (app.messages.last) |m| return errReply(app, .runtime, "{s}", .{m.text()});
                 return errReply(app, .runtime, "Could not open {s}", .{op.path});
             }
-            recall_mod.opened(app);
+            recall_mod.openedWith(app, op.offer_data);
             return py.Reply.okNone();
         },
         .save => |sv| {

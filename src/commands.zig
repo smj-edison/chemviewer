@@ -44,7 +44,7 @@ pub const Backdrop = enum { none, space, cells };
 
 pub const Command = union(enum) {
     // File
-    open: struct { path: []const u8, discard: bool = false },
+    open: struct { path: []const u8, discard: bool = false, offer_data: ?bool = null },
     save: struct { path: []const u8, what: SaveWhat = .frame, frame: ?FrameId = null, range: ?[2]FrameId = null },
     reload: struct { discard: bool = false },
     close: struct { discard: bool = false },
@@ -297,7 +297,7 @@ const sample_atoms = [_]AtomId{ AtomId.fromZero(0), AtomId.fromZero(4), AtomId.f
 /// and the exhaustive CPython round-trip test.
 pub fn sampleForTag(tag: Command.Tag) Command {
     return switch (tag) {
-        .open => .{ .open = .{ .path = "dir/with \"quotes\"\nand\\slash.xyz", .discard = true } },
+        .open => .{ .open = .{ .path = "dir/with \"quotes\"\nand\\slash.xyz", .discard = true, .offer_data = true } },
         .save => .{ .save = .{ .path = "out.traj", .what = .range, .range = .{ FrameId.fromZero(1), FrameId.fromZero(9) } } },
         .reload => .{ .reload = .{ .discard = true } },
         .close => .{ .close = .{} },

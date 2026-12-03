@@ -265,7 +265,11 @@ pub fn closeDocument(app: *App) void {
 
 /// With what was remembered of it.
 pub fn openFile(app: *App, path: []const u8) void {
-    if (app.openFileAs(path)) recall_mod.opened(app);
+    app.openFileWith(path, null);
+}
+
+pub fn openFileWith(app: *App, path: []const u8, offer_data: ?bool) void {
+    if (app.openFileAs(path)) recall_mod.openedWith(app, offer_data);
 }
 
 /// Without what was remembered of it. False if it couldn't be opened: it says why.
@@ -2194,7 +2198,7 @@ pub const Leaving = union(enum) {
     quit,
     close,
     /// Opens that file.
-    open: struct { buf: [4096]u8, len: usize },
+    open: struct { buf: [4096]u8, len: usize, offer_data: ?bool = null },
     /// Pastes as a new structure from clipboard.
     paste,
     /// Pastes explicit text as a new structure (from Python `cv.paste(..., as_new=True)`).
@@ -2219,7 +2223,11 @@ pub fn leave(app: *App, to: Leaving) void {
 }
 
 pub fn leaveToOpen(app: *App, path: []const u8) void {
-    var to: Leaving = .{ .open = .{ .buf = undefined, .len = path.len } };
+    app.leaveToOpenWith(path, null);
+}
+
+pub fn leaveToOpenWith(app: *App, path: []const u8, offer_data: ?bool) void {
+    var to: Leaving = .{ .open = .{ .buf = undefined, .len = path.len, .offer_data = offer_data } };
     if (path.len > to.open.buf.len) return app.fail("Could not open {s}: the path is too long", .{std.fs.path.basename(path)});
     @memcpy(to.open.buf[0..path.len], path);
     app.leave(to);
@@ -2251,10 +2259,10 @@ fn leaveNow(app: *App) void {
             app.closeDocument();
             if (!from_script) console_mod.echoUi(app, .{ .close = .{} }, false);
         },
-        .open => |path| {
-            const p = path.buf[0..path.len];
-            app.openFile(p);
-            if (!from_script and app.doc != null) console_mod.echoUi(app, .{ .open = .{ .path = p } }, false);
+        .open => |op| {
+            const p = op.buf[0..op.len];
+            app.openFileWith(p, op.offer_data);
+            if (!from_script and app.doc != null) console_mod.echoUi(app, .{ .open = .{ .path = p, .offer_data = op.offer_data } }, false);
         },
         .paste => app.pasteXyz(true),
         .paste_text => |text| {
@@ -6618,4 +6626,48 @@ test "D36 review regressions: streamed open/diff_ref settling, save Esc cancel, 
         try TestApp.io.sleep(.fromMilliseconds(1), .awake);
     }
     try expect(!t.app.console.runtime.?.lastJobFailed());
+}
+
+test "cv.open offer_data kwarg controls Data panel auto-open when companion files exist" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    try f.table("COLVAR", "time d1");
+    const run_path = try f.path("run.xyz");
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    t.app.keeper = try f.keeper();
+
+    // 1. offer_data=False suppresses auto-opening the Data panel even on first open.
+    var buf: [512]u8 = undefined;
+    const s_false = try std.fmt.bufPrint(&buf, "cv.open(\"{s}\", discard=True, offer_data=False)", .{run_path});
+    try runPython(&t, s_false);
+    try expect(!t.app.data.show_panel);
+    try expectEqual(@as(usize, 0), t.app.data.offered.items.len);
+
+    // 2. offer_data=True scans beside the trajectory and opens the Data panel when files are found.
+    const s_true = try std.fmt.bufPrint(&buf, "cv.open(\"{s}\", discard=True, offer_data=True)", .{run_path});
+    try runPython(&t, s_true);
+    try expect(t.app.data.show_panel);
+    try expectEqual(@as(usize, 1), t.app.data.offered.items.len);
+
+    // 3. After closing (saving offered=true in recall), reopening with default offer_data=None
+    //    respects D33 (does not re-offer), while offer_data=True explicitly re-offers and opens it.
+    t.app.data.show_panel = false;
+    t.app.closeDocument();
+    var buf2: [512]u8 = undefined;
+    const s_default = try std.fmt.bufPrint(&buf2, "cv.open(\"{s}\", discard=True)", .{run_path});
+    try runPython(&t, s_default);
+    try expect(!t.app.data.show_panel);
+    try expectEqual(@as(usize, 0), t.app.data.offered.items.len);
+
+    try runPython(&t, s_true);
+    try expect(t.app.data.show_panel);
+    try expectEqual(@as(usize, 1), t.app.data.offered.items.len);
+
+    // 4. offer_data=True when NO companion data files exist does NOT open the Data panel.
+    t.app.data.show_panel = false;
+    try runPython(&t, "cv.open(\"src/testdata/ethanol.traj\", discard=True, offer_data=True)");
+    try expect(!t.app.data.show_panel);
+    try expectEqual(@as(usize, 0), t.app.data.offered.items.len);
 }

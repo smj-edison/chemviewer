@@ -137,13 +137,29 @@ pub const How = enum {
 /// After a trajectory is opened: what was remembered of it, and files beside it that
 /// haven't been offered yet.
 pub fn opened(app: *App) void {
-    const k = &(app.keeper orelse return);
-    const path = app.doc.?.remembered_as orelse return;
-    var arena: std.heap.ArenaAllocator = .init(app.gpa);
-    defer arena.deinit();
-    const entry = k.recall(arena.allocator(), path) catch null;
-    if (entry) |e| restore(app, e, .reopen);
-    if (!app.data.offered_beside) data_mod.lookBeside(app, path);
+    openedWith(app, null);
+}
+
+/// Like `opened`, with an explicit override for scanning companion data files
+/// beside the trajectory: `true` always scans and opens the Data panel if any
+/// unattached data files are detected, `false` skips scanning, and `null`
+/// follows the D33 default (scan once per trajectory when recall is enabled).
+pub fn openedWith(app: *App, offer_data: ?bool) void {
+    const d = app.doc orelse return;
+    const path = d.remembered_as orelse d.path;
+    if (app.keeper) |*k| {
+        if (d.remembered_as) |rem| {
+            var arena: std.heap.ArenaAllocator = .init(app.gpa);
+            defer arena.deinit();
+            const entry = k.recall(arena.allocator(), rem) catch null;
+            if (entry) |e| restore(app, e, .reopen);
+        }
+    }
+    const should_offer = if (offer_data) |explicit|
+        explicit
+    else
+        app.keeper != null and !app.data.offered_beside;
+    if (should_offer) data_mod.lookBeside(app, path);
 }
 
 /// Read the trajectory and its data again, keeping what was made of them.
