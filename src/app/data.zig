@@ -159,6 +159,75 @@ pub const State = struct {
         }
     }
 
+    pub const SourceLookup = union(enum) {
+        found: *Attached,
+        not_found,
+        ambiguous,
+    };
+
+    pub const ColumnError = error{ SourceNotFound, AmbiguousSource, ColumnNotFound, OutOfMemory };
+
+    /// Shortest unambiguous identifier for `target` among currently attached sources:
+    /// its basename when unique, else its full path.
+    pub fn sourceLabel(s: *const State, target: *const Attached) []const u8 {
+        const base = std.fs.path.basename(target.path);
+        for (s.sources.items) |a| {
+            if (a != target and std.mem.eql(u8, std.fs.path.basename(a.path), base)) return target.path;
+        }
+        return base;
+    }
+
+    /// Resolve an attached source by exact path, or by unique basename.
+    pub fn findSource(s: *const State, query: []const u8) SourceLookup {
+        for (s.sources.items) |a| {
+            if (std.mem.eql(u8, a.path, query)) return .{ .found = a };
+        }
+        var matched: ?*Attached = null;
+        for (s.sources.items) |a| {
+            if (std.mem.eql(u8, std.fs.path.basename(a.path), query)) {
+                if (matched != null) return .ambiguous;
+                matched = a;
+            }
+        }
+        return if (matched) |m| .{ .found = m } else .not_found;
+    }
+
+    /// Add a lane for `variable` in a specific attached `source`.
+    pub fn addLaneFrom(s: *State, gpa: std.mem.Allocator, source_query: []const u8, variable: []const u8) ColumnError!void {
+        const a = switch (s.findSource(source_query)) {
+            .found => |src| src,
+            .not_found => return error.SourceNotFound,
+            .ambiguous => return error.AmbiguousSource,
+        };
+        const col_idx: usize = blk: {
+            a.lock();
+            defer a.unlock();
+            for (a.table.columns, 0..) |*col, k| {
+                if (std.mem.eql(u8, col.name, variable)) break :blk k;
+            }
+            return error.ColumnNotFound;
+        };
+        if (s.laneOf(a, col_idx) == null) try s.toggleLane(gpa, a, col_idx);
+    }
+
+    /// Choose `variable` in a specific attached `source` as the timeline axis.
+    pub fn chooseAxisFrom(s: *State, source_query: []const u8, variable: []const u8) error{ SourceNotFound, AmbiguousSource, ColumnNotFound }!void {
+        const a = switch (s.findSource(source_query)) {
+            .found => |src| src,
+            .not_found => return error.SourceNotFound,
+            .ambiguous => return error.AmbiguousSource,
+        };
+        const col_idx: usize = blk: {
+            a.lock();
+            defer a.unlock();
+            for (a.table.columns, 0..) |*col, k| {
+                if (std.mem.eql(u8, col.name, variable)) break :blk k;
+            }
+            return error.ColumnNotFound;
+        };
+        s.axis = .{ .variable = .{ .source = a, .column = col_idx } };
+    }
+
     /// A lane for the first column of that name. False if there is none.
     pub fn addLane(s: *State, gpa: std.mem.Allocator, name: []const u8) !bool {
         for (s.sources.items) |a| for (a.table.columns, 0..) |*col, k| {
@@ -700,7 +769,7 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
             app.fail("Could not show {s}: {t}", .{ name, e });
             return;
         };
-        if (on) console_mod.echoUi(app, .{ .add_lane = .{ .variable = a.table.columns[k].name } }, false);
+        if (on) console_mod.echoUi(app, .{ .add_lane = .{ .source = s.sourceLabel(a), .variable = a.table.columns[k].name } }, false);
     }
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());

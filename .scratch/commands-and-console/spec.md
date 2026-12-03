@@ -54,7 +54,7 @@ Introduce a FreeCAD-style **command** layer, a floating **console** panel, and a
 - **Editing**: `set_distance(i, j, value)`, `set_angle(i, j, k, value)`, `set_dihedral(i, j, k, l, value)`, `move(delta, atoms=None, base=None)`, `twist(degrees, atoms=None, base=None, grabbed=None)`, `rotate(axis, degrees, atoms=None, pivot=None)`, `delete()`, `paste(text, as_new=False, discard=False)`, `revert_frame()`, `undo()`, `redo()`.
 - **Diff**: `diff_ref(frame=None)`, `clear_diff()`, `ref_bonds(on=True)`, `overlay(on=True)`.
 - **Display & camera**: `style(name)`, `theme(name)`, `backdrop(name)`, `atom_numbers(on=True)`, `fit()`, and verbose-only camera commands `orbit(dx, dy)`, `pan(dx, dy)`, `zoom(steps)`.
-- **Data & timeline**: `attach_data(path)`, `add_lane(variable)`, `set_axis(name)`, `view_window(start, end)`.
+- **Data & timeline**: `attach_data(path)`, `add_lane(source, variable)`, `set_axis(name, source=None)` (`source` required for data variables; omitted only for built-in `"frame"` / `"path"`), `view_window(start, end)`.
 - **Read-only queries** (return plain Python lists/tuples/ints/floats/strings/None; accept optional `frame=` where frame-dependent): `frame()`, `frame_count()`, `selected()`, `positions(frame=None)`, `numbers(frame=None)`, `elements(frame=None)`, `energy(frame=None)`, `cell(frame=None)`, `pbc(frame=None)`, `distance(i, j, frame=None)`, `angle(i, j, k, frame=None)`, `dihedral(i, j, k, l, frame=None)`, `zero_indexed()`.
 - **Indexing**: 1-based by default for atoms and frames; out-of-range indices raise `IndexError`. `cv.zero_indexed()` returns a view object that offsets incoming/outgoing atom and frame indices by 1 without changing global state.
 

@@ -100,8 +100,8 @@ pub const Command = union(enum) {
 
     // Data & timeline
     attach_data: struct { path: []const u8 },
-    add_lane: struct { variable: []const u8 },
-    set_axis: struct { name: []const u8 },
+    add_lane: struct { source: []const u8, variable: []const u8 },
+    set_axis: struct { name: []const u8, source: ?[]const u8 = null },
     view_window: struct { start: f64, end: f64 },
 
     pub const Tag = std.meta.Tag(Command);
@@ -194,7 +194,10 @@ pub const Command = union(enum) {
 fn cloneField(gpa: Allocator, comptime T: type, v: T) Allocator.Error!T {
     if (T == []const u8) return gpa.dupe(u8, v);
     if (T == []const AtomId) return gpa.dupe(AtomId, v);
-    if (T == ?[]const AtomId) return if (v) |s| try gpa.dupe(AtomId, s) else null;
+    if (@typeInfo(T) == .optional) {
+        const child = @typeInfo(T).optional.child;
+        return if (v) |inner| try cloneField(gpa, child, inner) else null;
+    }
     return v;
 }
 
@@ -203,8 +206,9 @@ fn freeField(gpa: Allocator, comptime T: type, v: T) void {
         if (v.len > 0) gpa.free(v);
     } else if (T == []const AtomId) {
         if (v.len > 0) gpa.free(v);
-    } else if (T == ?[]const AtomId) {
-        if (v) |s| if (s.len > 0) gpa.free(s);
+    } else if (@typeInfo(T) == .optional) {
+        const child = @typeInfo(T).optional.child;
+        if (v) |inner| freeField(gpa, child, inner);
     }
 }
 
@@ -341,8 +345,8 @@ pub fn sampleForTag(tag: Command.Tag) Command {
         .pan => .{ .pan = .{ .dx = -3.0, .dy = 7.5 } },
         .zoom => .{ .zoom = .{ .steps = 2.0 } },
         .attach_data => .{ .attach_data = .{ .path = "COLVAR" } },
-        .add_lane => .{ .add_lane = .{ .variable = "metad.bias" } },
-        .set_axis => .{ .set_axis = .{ .name = "time" } },
+        .add_lane => .{ .add_lane = .{ .source = "COLVAR", .variable = "metad.bias" } },
+        .set_axis => .{ .set_axis = .{ .name = "time", .source = "COLVAR" } },
         .view_window => .{ .view_window = .{ .start = 10.0, .end = 250.5 } },
     };
 }

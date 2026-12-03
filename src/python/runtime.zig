@@ -974,8 +974,9 @@ fn freeParsedField(gpa: Allocator, comptime T: type, v: T) void {
         if (v.len > 0) gpa.free(v);
     } else if (T == []const AtomId) {
         if (v.len > 0) gpa.free(v);
-    } else if (T == ?[]const AtomId) {
-        if (v) |s| if (s.len > 0) gpa.free(s);
+    } else if (@typeInfo(T) == .optional) {
+        const child = @typeInfo(T).optional.child;
+        if (v) |inner| freeParsedField(gpa, child, inner);
     }
 }
 

@@ -484,7 +484,7 @@ fn axisMenu(app: *App, n: usize) void {
             const flags: c_int = if (refused != null) c.ImGuiSelectableFlags_Disabled else 0;
             if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) {
                 s.axis = .{ .variable = .{ .source = a, .column = k } };
-                console_mod.echoUi(app, .{ .set_axis = .{ .name = col.name } }, false);
+                console_mod.echoUi(app, .{ .set_axis = .{ .name = col.name, .source = s.sourceLabel(a) } }, false);
             }
         }
     }

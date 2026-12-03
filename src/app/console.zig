@@ -717,21 +717,35 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
         .add_lane => |al| {
-            const added = app.data.addLane(app.gpa, al.variable) catch |e| return errReply(app, .runtime, "add_lane failed: {t}", .{e});
-            if (!added) return errReply(app, .value, "No variable named '{s}'", .{al.variable});
+            app.data.addLaneFrom(app.gpa, al.source, al.variable) catch |e| switch (e) {
+                error.SourceNotFound => return errReply(app, .value, "No attached data source named '{s}'", .{al.source}),
+                error.AmbiguousSource => return errReply(app, .value, "Multiple attached sources match '{s}'; pass the full path", .{al.source}),
+                error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ al.variable, al.source }),
+                error.OutOfMemory => return errReply(app, .runtime, "add_lane failed: OutOfMemory", .{}),
+            };
             return py.Reply.okNone();
         },
         .set_axis => |sa| {
-            if (app.data.chooseAxis(sa.name)) return py.Reply.okNone();
-            if (std.mem.eql(u8, sa.name, "path") and app.doc != null and app.doc.?.reaction_path != null) {
-                app.data.axis = .path;
+            if (sa.source) |src| {
+                app.data.chooseAxisFrom(src, sa.name) catch |e| switch (e) {
+                    error.SourceNotFound => return errReply(app, .value, "No attached data source named '{s}'", .{src}),
+                    error.AmbiguousSource => return errReply(app, .value, "Multiple attached sources match '{s}'; pass the full path", .{src}),
+                    error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ sa.name, src }),
+                };
                 return py.Reply.okNone();
             }
             if (std.mem.eql(u8, sa.name, "frame")) {
                 app.data.axis = null;
                 return py.Reply.okNone();
             }
-            return errReply(app, .value, "No axis named '{s}'", .{sa.name});
+            if (std.mem.eql(u8, sa.name, "path")) {
+                if (app.doc != null and app.doc.?.reaction_path != null) {
+                    app.data.axis = .path;
+                    return py.Reply.okNone();
+                }
+                return errReply(app, .value, "Current document has no reaction path axis", .{});
+            }
+            return errReply(app, .value, "Variable axis '{s}' requires source=... (only 'frame' and 'path' have no source)", .{sa.name});
         },
         .view_window => |vw| {
             if (!std.math.isFinite(vw.start) or !std.math.isFinite(vw.end) or vw.start >= vw.end) {

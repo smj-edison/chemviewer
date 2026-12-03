@@ -6420,8 +6420,15 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
         \\
     ;
     try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "COLVAR", .data = colvar });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "HILLS", .data = colvar });
+    try tmp.dir.createDirPath(TestApp.io, "alt");
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "alt/COLVAR", .data = colvar });
     var colvar_buf: [256]u8 = undefined;
     const colvar_path = try std.fmt.bufPrint(&colvar_buf, ".zig-cache/tmp/{s}/COLVAR", .{&tmp.sub_path});
+    var hills_buf: [256]u8 = undefined;
+    const hills_path = try std.fmt.bufPrint(&hills_buf, ".zig-cache/tmp/{s}/HILLS", .{&tmp.sub_path});
+    var alt_buf: [256]u8 = undefined;
+    const alt_colvar_path = try std.fmt.bufPrint(&alt_buf, ".zig-cache/tmp/{s}/alt/COLVAR", .{&tmp.sub_path});
 
     var t: TestApp = try .init(3);
     defer t.deinit();
@@ -6452,17 +6459,23 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
         \\cv.mark_range(1, 3)
         \\cv.view_window(1.0, 3.0)
         \\cv.attach_data("{s}")
+        \\cv.attach_data("{s}")
         \\try:
         \\    cv.style("bogus")
         \\    assert False
         \\except ValueError:
         \\    pass
         \\try:
-        \\    cv.add_lane("nonexistent_col")
+        \\    cv.add_lane("d1")  # missing required source
+        \\    assert False
+        \\except TypeError:
+        \\    pass
+        \\try:
+        \\    cv.add_lane("COLVAR", "nonexistent_col")
         \\    assert False
         \\except ValueError:
         \\    pass
-    , .{colvar_path});
+    , .{ colvar_path, hills_path });
     try runPython(&t, script);
 
     try expect(t.app.diff != null);
@@ -6475,7 +6488,7 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
     try expect(t.app.show_atom_numbers);
     try expectEqual([2]usize{ 0, 2 }, t.app.timeline.range.?);
 
-    // Wait for attached COLVAR background reader, then test add_lane and set_axis.
+    // Wait for attached COLVAR + HILLS background readers, then test source-keyed add_lane and set_axis.
     for (t.app.data.sources.items) |a| {
         while (true) {
             a.lock();
@@ -6486,15 +6499,51 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
         }
     }
     try runPython(&t,
-        \\cv.add_lane("d1")
-        \\cv.set_axis("time")
+        \\cv.add_lane("COLVAR", "d1")
+        \\cv.add_lane("HILLS", "d1")
+        \\cv.set_axis("time", source="HILLS")
+        \\try:
+        \\    cv.set_axis("time")  # variable axis requires source=
+        \\    assert False
+        \\except ValueError:
+        \\    pass
         \\cv.clear_range()
         \\cv.clear_diff()
     );
-    try expectEqual(@as(usize, 1), t.app.data.lanes.items.len);
-    try expect(t.app.data.axis != null);
+    try expectEqual(@as(usize, 2), t.app.data.lanes.items.len);
+    try expect(t.app.data.lanes.items[0].source != t.app.data.lanes.items[1].source);
+    try expect(t.app.data.axis != null and t.app.data.axis.? == .variable);
+    try expect(std.mem.endsWith(u8, t.app.data.axis.?.variable.source.path, "HILLS"));
     try expect(t.app.timeline.range == null);
     try expect(t.app.diff == null);
+
+    // Attaching a second file with the same basename makes "COLVAR" ambiguous until full path is given.
+    var amb_buf: [1024]u8 = undefined;
+    const amb_script = try std.fmt.bufPrint(&amb_buf,
+        \\cv.attach_data("{s}")
+    , .{alt_colvar_path});
+    try runPython(&t, amb_script);
+    for (t.app.data.sources.items) |a| {
+        while (true) {
+            a.lock();
+            const reading = a.state == .reading;
+            a.unlock();
+            if (!reading) break;
+            try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+    const alt_full = t.app.data.sources.items[2].path;
+    const amb_check = try std.fmt.bufPrint(&amb_buf,
+        \\try:
+        \\    cv.add_lane("COLVAR", "bias")
+        \\    assert False
+        \\except ValueError:
+        \\    pass
+        \\cv.add_lane("{s}", "bias")
+    , .{alt_full});
+    try runPython(&t, amb_check);
+    try expectEqual(@as(usize, 3), t.app.data.lanes.items.len);
+    try expectEqual(t.app.data.sources.items[2], t.app.data.lanes.items[2].source);
 }
 
 test "Ticket 06: Read-only queries, fast frame= reads without playhead move, and zero_indexed()" {
