@@ -785,21 +785,27 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
 
-        // ---- Data & timeline (Ticket 05)
+        // ---- Data & timeline (Ticket 05, D37 Ticket 01)
         .attach_data => |ad| {
             if (app.doc == null) return errReply(app, .runtime, "No document is open", .{});
-            _ = data_mod.add(app, ad.path, null) catch |e| return errReply(app, .runtime, "Could not attach {s}: {t}", .{ ad.path, e });
+            const resolved = cv.source_path.resolve(app.io, app.gpa, data_mod.docPath(app), ad.path) catch |e| switch (e) {
+                error.NoDocumentDirectory => return errReply(app, .value, "Relative data path '{s}' requires a document on disk (use an absolute path)", .{ad.path}),
+                error.EmptyPath => return errReply(app, .value, "Data path must not be empty", .{}),
+                else => return errReply(app, .runtime, "Could not attach {s}: {t}", .{ ad.path, e }),
+            };
+            defer app.gpa.free(resolved);
+            _ = data_mod.add(app, resolved, null) catch |e| return errReply(app, .runtime, "Could not attach {s}: {t}", .{ ad.path, e });
             app.data.show_panel = true;
             return py.Reply.okNone();
         },
         .detach_data => |dd| {
-            app.data.detachByPath(app.io, app.gpa, dd.source) catch {
+            app.data.detachByPath(app.io, app.gpa, data_mod.docPath(app), dd.source) catch {
                 return errReply(app, .value, "No attached data source at '{s}'", .{dd.source});
             };
             return py.Reply.okNone();
         },
         .add_lane => |al| {
-            app.data.addLaneFrom(app.io, app.gpa, al.source, al.variable) catch |e| switch (e) {
+            app.data.addLaneFrom(app.io, app.gpa, data_mod.docPath(app), al.source, al.variable) catch |e| switch (e) {
                 error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{al.source}),
                 error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ al.variable, al.source }),
                 error.OutOfMemory => return errReply(app, .runtime, "add_lane failed: OutOfMemory", .{}),
@@ -807,7 +813,7 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
         .remove_lane => |rl| {
-            app.data.removeLaneFrom(app.io, app.gpa, rl.source, rl.variable) catch |e| switch (e) {
+            app.data.removeLaneFrom(app.io, app.gpa, data_mod.docPath(app), rl.source, rl.variable) catch |e| switch (e) {
                 error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{rl.source}),
                 error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ rl.variable, rl.source }),
                 error.LaneNotFound => return errReply(app, .value, "No active lane for '{s}' in '{s}'", .{ rl.variable, rl.source }),
@@ -815,7 +821,7 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
         .lane_dots => |ld| {
-            app.data.setLaneDots(app.io, app.gpa, ld.source, ld.variable, ld.on) catch |e| switch (e) {
+            app.data.setLaneDots(app.io, app.gpa, data_mod.docPath(app), ld.source, ld.variable, ld.on) catch |e| switch (e) {
                 error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{ld.source}),
                 error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ ld.variable, ld.source }),
                 error.LaneNotFound => return errReply(app, .value, "No active lane for '{s}' in '{s}'", .{ ld.variable, ld.source }),
@@ -827,7 +833,7 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
         .set_time_unit => |su| {
-            const a = app.data.findSource(app.io, app.gpa, su.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{su.source});
+            const a = app.data.findSource(app.io, app.gpa, data_mod.docPath(app), su.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{su.source});
             a.lock();
             defer a.unlock();
             a.unit = switch (su.unit) {
@@ -841,14 +847,14 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
         .confirm_alignment => |ca| {
             const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
-            const a = app.data.findSource(app.io, app.gpa, ca.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{ca.source});
+            const a = app.data.findSource(app.io, app.gpa, data_mod.docPath(app), ca.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{ca.source});
             a.lock();
             defer a.unlock();
             a.confirm(d.frameCount());
             return py.Reply.okNone();
         },
         .reset_alignment => |ra| {
-            const a = app.data.findSource(app.io, app.gpa, ra.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{ra.source});
+            const a = app.data.findSource(app.io, app.gpa, data_mod.docPath(app), ra.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{ra.source});
             a.lock();
             defer a.unlock();
             a.unset();
@@ -856,7 +862,7 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
         .set_alignment_rule => |sr| {
             const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
-            const a = app.data.findSource(app.io, app.gpa, sr.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{sr.source});
+            const a = app.data.findSource(app.io, app.gpa, data_mod.docPath(app), sr.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{sr.source});
             a.lock();
             defer a.unlock();
             if (a.byRule(sr.rule, d.frameCount()) == null) {
@@ -866,7 +872,7 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
         .set_alignment => |sa| {
-            const a = app.data.findSource(app.io, app.gpa, sa.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{sa.source});
+            const a = app.data.findSource(app.io, app.gpa, data_mod.docPath(app), sa.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{sa.source});
             const manual = cv.alignment.Alignment.byHand(sa.offset, sa.frames_per_sample) orelse {
                 return errReply(app, .value, "set_alignment requires finite offset and positive frames_per_sample", .{});
             };
@@ -877,7 +883,7 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
         .set_axis => |sa| {
             if (sa.source) |src| {
-                app.data.chooseAxisFrom(app.io, app.gpa, src, sa.name) catch |e| switch (e) {
+                app.data.chooseAxisFrom(app.io, app.gpa, data_mod.docPath(app), src, sa.name) catch |e| switch (e) {
                     error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{src}),
                     error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ sa.name, src }),
                 };
@@ -1191,6 +1197,18 @@ fn executeQuery(app: *App, q: py.Query) py.Reply {
             const list = app.gpa.alloc(i64, sel.len) catch return errReply(app, .runtime, "out of memory", .{});
             for (sel, list) |a, *dst| dst.* = @intCast(a + 1);
             return .{ .ok = .{ .index_list = list } };
+        },
+        .sources => {
+            const items = app.data.sources.items;
+            const list = app.gpa.alloc([]u8, items.len) catch return errReply(app, .runtime, "out of memory", .{});
+            for (items, list, 0..) |a, *dst, filled| {
+                dst.* = app.gpa.dupe(u8, a.path) catch {
+                    for (list[0..filled]) |s| app.gpa.free(s);
+                    app.gpa.free(list);
+                    return errReply(app, .runtime, "out of memory", .{});
+                };
+            }
+            return .{ .ok = .{ .str_list = list } };
         },
         .positions => |p| {
             var qf = switch (loadFrameForQuery(app, p.frame)) {

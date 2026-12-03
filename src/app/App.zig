@@ -6437,11 +6437,17 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
     try tmp.dir.createDirPath(TestApp.io, "alt");
     try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "alt/COLVAR", .data = colvar });
     var colvar_buf: [256]u8 = undefined;
-    const colvar_path = try std.fmt.bufPrint(&colvar_buf, ".zig-cache/tmp/{s}/COLVAR", .{&tmp.sub_path});
+    const colvar_rel = try std.fmt.bufPrint(&colvar_buf, ".zig-cache/tmp/{s}/COLVAR", .{&tmp.sub_path});
+    const colvar_path = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, colvar_rel, TestApp.gpa);
+    defer TestApp.gpa.free(colvar_path);
     var hills_buf: [256]u8 = undefined;
-    const hills_path = try std.fmt.bufPrint(&hills_buf, ".zig-cache/tmp/{s}/HILLS", .{&tmp.sub_path});
+    const hills_rel = try std.fmt.bufPrint(&hills_buf, ".zig-cache/tmp/{s}/HILLS", .{&tmp.sub_path});
+    const hills_path = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, hills_rel, TestApp.gpa);
+    defer TestApp.gpa.free(hills_path);
     var alt_buf: [256]u8 = undefined;
-    const alt_colvar_path = try std.fmt.bufPrint(&alt_buf, ".zig-cache/tmp/{s}/alt/COLVAR", .{&tmp.sub_path});
+    const alt_colvar_rel = try std.fmt.bufPrint(&alt_buf, ".zig-cache/tmp/{s}/alt/COLVAR", .{&tmp.sub_path});
+    const alt_colvar_path = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, alt_colvar_rel, TestApp.gpa);
+    defer TestApp.gpa.free(alt_colvar_path);
 
     var t: TestApp = try .init(3);
     defer t.deinit();
@@ -6747,8 +6753,13 @@ test "Data panel commands: remove_lane, lane_dots, show_energy, time unit, align
     var f: RecallFiles = try .init();
     defer f.deinit();
     try f.table("COLVAR", "time d1");
+    try f.tmp.dir.createDirPath(TestApp.io, "other");
+    try f.table("other/ALT_COLVAR", "time d2");
     const run_path = try f.path("run.xyz");
-    const colvar_path = try f.path("COLVAR");
+    const colvar_path = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, try f.path("COLVAR"), TestApp.gpa);
+    defer TestApp.gpa.free(colvar_path);
+    const alt_path = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, try f.path("other/ALT_COLVAR"), TestApp.gpa);
+    defer TestApp.gpa.free(alt_path);
 
     var t: TestApp = try .init(1);
     defer t.deinit();
@@ -6757,16 +6768,17 @@ test "Data panel commands: remove_lane, lane_dots, show_energy, time unit, align
     const script = try std.fmt.bufPrint(&script_buf,
         \\cv.open("{s}", discard=True, offer_data=False)
         \\cv.attach_data("{s}")
+        \\cv.attach_data("{s}")
         \\cv.add_lane("{s}", "d1")
         \\cv.lane_dots("{s}", "d1", True)
         \\cv.show_energy(False)
         \\cv.set_time_unit("{s}", "ns")
         \\cv.set_alignment("{s}", offset=1.5, frames_per_sample=2.0)
         \\cv.confirm_alignment("{s}")
-    , .{ run_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path });
+    , .{ run_path, colvar_path, alt_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path });
     try runPython(&t, script);
 
-    try expectEqual(@as(usize, 1), t.app.data.sources.items.len);
+    try expectEqual(@as(usize, 2), t.app.data.sources.items.len);
     try expectEqual(@as(usize, 1), t.app.data.lanes.items.len);
     try expect(t.app.data.lanes.items[0].points);
     try expect(!t.app.data.show_energy);
@@ -6777,7 +6789,9 @@ test "Data panel commands: remove_lane, lane_dots, show_energy, time unit, align
     try expectEqual(@as(f64, 2.0), src.alignment.?.frames_per_row);
     try expect(src.alignment.?.confirmed);
 
-    // Reset alignment, switch rule, remove lane, detach source, and verify strict errors.
+    // Reset alignment, switch rule, remove lane, detach sources, and verify strict errors:
+    // bare "ALT_COLVAR" does NOT match "other/ALT_COLVAR" (zero fuzzy matching), while
+    // relative "COLVAR" resolves strictly to the COLVAR beside run.xyz.
     const script2 = try std.fmt.bufPrint(&script_buf,
         \\cv.reset_alignment("{s}")
         \\cv.set_alignment_rule("{s}", "whole")
@@ -6788,15 +6802,16 @@ test "Data panel commands: remove_lane, lane_dots, show_energy, time unit, align
         \\    lambda: cv.remove_lane("{s}", "d1"),
         \\    lambda: cv.set_alignment("{s}", offset=0.0, frames_per_sample=0.0),
         \\    lambda: cv.set_alignment("{s}", offset=float("nan"), frames_per_sample=1.0),
-        \\    lambda: cv.detach_data("COLVAR"),
+        \\    lambda: cv.detach_data("ALT_COLVAR"),
         \\):
         \\    try:
         \\        bad()
         \\        assert False
         \\    except ValueError:
         \\        pass
-        \\cv.detach_data("{s}")
-    , .{ colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path });
+        \\cv.detach_data("COLVAR")
+        \\cv.detach_data("other/ALT_COLVAR")
+    , .{ colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path });
     try runPython(&t, script2);
 
     try expectEqual(@as(usize, 0), t.app.data.lanes.items.len);
@@ -6878,4 +6893,188 @@ test "Bonds, Display, Diff, Edit-mode, Scale commands and selectable Console log
     const text = items[0 .. items.len - 1];
     try expect(std.mem.indexOf(u8, text, ">>> 1 + 1") != null);
     try expect(std.mem.indexOf(u8, text, "cv.reset_bonds()") != null);
+}
+
+test "D37 Ticket 01: cv.sources() returns canonical paths of attached sources without echoing" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    try f.table("COLVAR", "time d1");
+    try f.table("HILLS", "time height");
+    const run_path = try f.path("run.xyz");
+    const colvar_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, try f.path("COLVAR"), TestApp.gpa);
+    defer TestApp.gpa.free(colvar_abs);
+    const hills_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, try f.path("HILLS"), TestApp.gpa);
+    defer TestApp.gpa.free(hills_abs);
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    t.app.openFileWith(run_path, false);
+    t.app.console.log.clear();
+
+    var script_buf: [2048]u8 = undefined;
+    const script = try std.fmt.bufPrint(&script_buf,
+        \\assert cv.sources() == []
+        \\assert cv.zero_indexed().sources() == []
+        \\cv.attach_data("{s}")
+        \\cv.attach_data("{s}")
+        \\assert cv.sources() == ["{s}", "{s}"]
+        \\assert cv.zero_indexed().sources() == ["{s}", "{s}"]
+        \\try:
+        \\    cv.sources("unexpected")
+        \\    assert False
+        \\except TypeError:
+        \\    pass
+    , .{ colvar_abs, hills_abs, colvar_abs, hills_abs, colvar_abs, hills_abs });
+    try runPython(&t, script);
+
+    // Read-only query must not echo to Console.
+    try expectEqual(@as(usize, 0), t.app.console.log.entries.items.len);
+}
+
+test "D37 Ticket 01: document-relative paths across all data commands, strict rejection, and UI echoing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const xyz_3 =
+        \\3
+        \\energy=0
+        \\H 0 0 0
+        \\H 0 0 1
+        \\H 0 0 2
+        \\3
+        \\energy=1
+        \\H 0 0 0
+        \\H 0 0 1
+        \\H 0 0 2
+        \\3
+        \\energy=2
+        \\H 0 0 0
+        \\H 0 0 1
+        \\H 0 0 2
+        \\
+    ;
+    const colvar =
+        \\#! FIELDS time d1 bias
+        \\0.0 1.2 0.1
+        \\1.0 1.5 0.2
+        \\2.0 1.8 0.3
+        \\
+    ;
+    try tmp.dir.createDirPath(TestApp.io, "sim/sub");
+    try tmp.dir.createDirPath(TestApp.io, "outside");
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "sim/run.xyz", .data = xyz_3 });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "sim/COLVAR", .data = colvar });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "sim/sub/COLVAR", .data = colvar });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "outside/OTHER", .data = colvar });
+
+    var rel_buf: [256]u8 = undefined;
+    const run_rel = try std.fmt.bufPrint(&rel_buf, ".zig-cache/tmp/{s}/sim/run.xyz", .{&tmp.sub_path});
+    const run_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, run_rel, TestApp.gpa);
+    defer TestApp.gpa.free(run_abs);
+
+    const colvar_rel = try std.fmt.bufPrint(&rel_buf, ".zig-cache/tmp/{s}/sim/COLVAR", .{&tmp.sub_path});
+    const colvar_cwd_rel = try TestApp.gpa.dupe(u8, colvar_rel);
+    defer TestApp.gpa.free(colvar_cwd_rel);
+    const colvar_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, colvar_rel, TestApp.gpa);
+    defer TestApp.gpa.free(colvar_abs);
+
+    const sub_rel = try std.fmt.bufPrint(&rel_buf, ".zig-cache/tmp/{s}/sim/sub/COLVAR", .{&tmp.sub_path});
+    const sub_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, sub_rel, TestApp.gpa);
+    defer TestApp.gpa.free(sub_abs);
+
+    const outside_rel = try std.fmt.bufPrint(&rel_buf, ".zig-cache/tmp/{s}/outside/OTHER", .{&tmp.sub_path});
+    const outside_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, outside_rel, TestApp.gpa);
+    defer TestApp.gpa.free(outside_abs);
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+
+    // 1. Open on-disk document, attach nested relative and outside absolute first.
+    var script_buf: [4096]u8 = undefined;
+    const s1 = try std.fmt.bufPrint(&script_buf,
+        \\cv.open("{s}", discard=True, offer_data=False)
+        \\cv.attach_data("sub/COLVAR")
+        \\cv.attach_data("{s}")
+        \\assert cv.sources() == ["{s}", "{s}"]
+        \\# Zero fuzzy matching: bare "COLVAR" does NOT match "sub/COLVAR", and bare "OTHER" does NOT match outside/OTHER!
+        \\for bad in (
+        \\    lambda: cv.add_lane("COLVAR", "d1"),
+        \\    lambda: cv.add_lane("OTHER", "d1"),
+        \\    lambda: cv.detach_data("COLVAR"),
+        \\    lambda: cv.detach_data("OTHER"),
+        \\):
+        \\    try:
+        \\        bad()
+        \\        assert False
+        \\    except ValueError:
+        \\        pass
+        \\# Now attach document-directory "COLVAR" by relative path and exercise all 11 data commands.
+        \\cv.attach_data("COLVAR")
+        \\assert cv.sources() == ["{s}", "{s}", "{s}"]
+    , .{ run_abs, outside_abs, sub_abs, outside_abs, sub_abs, outside_abs, colvar_abs });
+    try runPython(&t, s1);
+    try readAll(&t.app);
+
+    const s2 = try std.fmt.bufPrint(&script_buf,
+        \\cv.add_lane("COLVAR", "d1")
+        \\cv.add_lane("sub/COLVAR", "bias")
+        \\cv.add_lane("{s}", "d1")
+        \\cv.lane_dots("COLVAR", "d1", True)
+        \\cv.set_axis("time", source="sub/COLVAR")
+        \\cv.set_time_unit("COLVAR", "ps")
+        \\cv.set_alignment("COLVAR", offset=0.5, frames_per_sample=1.0)
+        \\cv.confirm_alignment("COLVAR")
+        \\cv.reset_alignment("COLVAR")
+        \\cv.set_alignment_rule("COLVAR", "whole")
+        \\cv.remove_lane("COLVAR", "d1")
+        \\cv.detach_data("COLVAR")
+        \\cv.detach_data("sub/COLVAR")
+        \\cv.detach_data("{s}")
+        \\assert cv.sources() == []
+    , .{ outside_abs, outside_abs });
+    try runPython(&t, s2);
+    try expectEqual(@as(usize, 0), t.app.data.sources.items.len);
+    try expectEqual(@as(usize, 0), t.app.data.lanes.items.len);
+
+    // 2. UI actions echo clean relative paths inside document dir, canonical path outside.
+    t.app.console.log.clear();
+    data_mod.attach(&t.app, colvar_abs);
+    data_mod.attach(&t.app, sub_abs);
+    data_mod.attach(&t.app, outside_abs);
+    try expectEqual(@as(usize, 3), t.app.console.log.entries.items.len);
+    try std.testing.expectEqualStrings("cv.attach_data(\"COLVAR\")", t.app.console.log.entries.items[0].text);
+    try std.testing.expectEqualStrings("cv.attach_data(\"sub/COLVAR\")", t.app.console.log.entries.items[1].text);
+    const want_outside_echo = try std.fmt.allocPrint(TestApp.gpa, "cv.attach_data(\"{s}\")", .{outside_abs});
+    defer TestApp.gpa.free(want_outside_echo);
+    try std.testing.expectEqualStrings(want_outside_echo, t.app.console.log.entries.items[2].text);
+
+    // 3. Unsaved/pasted document: relative paths (even valid CWD-relative ones) strictly fail; absolute paths succeed.
+    const s3 = try std.fmt.bufPrint(&script_buf,
+        \\cv.paste("1\n\nH 0 0 0\n", as_new=True, discard=True)
+        \\assert cv.sources() == []
+        \\for bad_rel in ("COLVAR", "{s}"):
+        \\    try:
+        \\        cv.attach_data(bad_rel)
+        \\        assert False, f"expected ValueError for relative path {{bad_rel}} on unsaved doc"
+        \\    except ValueError:
+        \\        pass
+        \\cv.attach_data("{s}")
+        \\assert cv.sources() == ["{s}"]
+        \\for bad_rel in ("COLVAR", "{s}"):
+        \\    try:
+        \\        cv.detach_data(bad_rel)
+        \\        assert False
+        \\    except ValueError:
+        \\        pass
+        \\cv.detach_data("{s}")
+        \\assert cv.sources() == []
+    , .{ colvar_cwd_rel, colvar_abs, colvar_abs, colvar_cwd_rel, colvar_abs });
+    try runPython(&t, s3);
+
+    // UI echo on unsaved document uses canonical absolute path.
+    t.app.console.log.clear();
+    data_mod.attach(&t.app, colvar_abs);
+    const want_unsaved_echo = try std.fmt.allocPrint(TestApp.gpa, "cv.attach_data(\"{s}\")", .{colvar_abs});
+    defer TestApp.gpa.free(want_unsaved_echo);
+    try std.testing.expectEqualStrings(want_unsaved_echo, t.app.console.log.entries.items[0].text);
 }

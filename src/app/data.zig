@@ -161,35 +161,32 @@ pub const State = struct {
 
     pub const ColumnError = error{ SourceNotFound, ColumnNotFound, OutOfMemory };
 
-    /// Resolve an attached source strictly by canonical path (exact match against
-    /// `a.path`, or canonicalizing `path` the same way `add()` does). No fuzzy
-    /// basename matching.
-    pub fn findSourceIndex(s: *const State, io: Io, gpa: std.mem.Allocator, path: []const u8) ?usize {
+    /// Resolve an attached source strictly by document-relative or absolute path
+    /// (canonicalizing relative paths against `dirname(doc_path)`). No CWD fallback,
+    /// no fuzzy basename matching.
+    pub fn findSourceIndex(s: *const State, io: Io, gpa: std.mem.Allocator, doc_path: ?[]const u8, path: []const u8) ?usize {
+        const resolved = cv.source_path.resolveForLookup(io, gpa, doc_path, path) catch return null;
+        defer gpa.free(resolved);
         for (s.sources.items, 0..) |a, i| {
-            if (std.mem.eql(u8, a.path, path)) return i;
-        }
-        const full: [:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, path, gpa) catch return null;
-        defer gpa.free(full);
-        for (s.sources.items, 0..) |a, i| {
-            if (std.mem.eql(u8, a.path, full)) return i;
+            if (std.mem.eql(u8, a.path, resolved)) return i;
         }
         return null;
     }
 
-    pub fn findSource(s: *const State, io: Io, gpa: std.mem.Allocator, path: []const u8) ?*Attached {
-        const i = s.findSourceIndex(io, gpa, path) orelse return null;
+    pub fn findSource(s: *const State, io: Io, gpa: std.mem.Allocator, doc_path: ?[]const u8, path: []const u8) ?*Attached {
+        const i = s.findSourceIndex(io, gpa, doc_path, path) orelse return null;
         return s.sources.items[i];
     }
 
-    /// Detach an attached source strictly by canonical path.
-    pub fn detachByPath(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8) error{SourceNotFound}!void {
-        const i = s.findSourceIndex(io, gpa, source_path) orelse return error.SourceNotFound;
+    /// Detach an attached source strictly by document-relative or absolute path.
+    pub fn detachByPath(s: *State, io: Io, gpa: std.mem.Allocator, doc_path: ?[]const u8, source_path: []const u8) error{SourceNotFound}!void {
+        const i = s.findSourceIndex(io, gpa, doc_path, source_path) orelse return error.SourceNotFound;
         s.detach(i);
     }
 
     /// Add a lane for `variable` in a specific attached `source` (identified by path).
-    pub fn addLaneFrom(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8, variable: []const u8) ColumnError!void {
-        const a = s.findSource(io, gpa, source_path) orelse return error.SourceNotFound;
+    pub fn addLaneFrom(s: *State, io: Io, gpa: std.mem.Allocator, doc_path: ?[]const u8, source_path: []const u8, variable: []const u8) ColumnError!void {
+        const a = s.findSource(io, gpa, doc_path, source_path) orelse return error.SourceNotFound;
         const col_idx: usize = blk: {
             a.lock();
             defer a.unlock();
@@ -202,8 +199,8 @@ pub const State = struct {
     }
 
     /// Remove the lane for `variable` in a specific attached `source`.
-    pub fn removeLaneFrom(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8, variable: []const u8) error{ SourceNotFound, ColumnNotFound, LaneNotFound }!void {
-        const a = s.findSource(io, gpa, source_path) orelse return error.SourceNotFound;
+    pub fn removeLaneFrom(s: *State, io: Io, gpa: std.mem.Allocator, doc_path: ?[]const u8, source_path: []const u8, variable: []const u8) error{ SourceNotFound, ColumnNotFound, LaneNotFound }!void {
+        const a = s.findSource(io, gpa, doc_path, source_path) orelse return error.SourceNotFound;
         const col_idx: usize = blk: {
             a.lock();
             defer a.unlock();
@@ -217,8 +214,8 @@ pub const State = struct {
     }
 
     /// Toggle dot rendering (`points`) on an existing lane for `(source_path, variable)`.
-    pub fn setLaneDots(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8, variable: []const u8, on: bool) error{ SourceNotFound, ColumnNotFound, LaneNotFound }!void {
-        const a = s.findSource(io, gpa, source_path) orelse return error.SourceNotFound;
+    pub fn setLaneDots(s: *State, io: Io, gpa: std.mem.Allocator, doc_path: ?[]const u8, source_path: []const u8, variable: []const u8, on: bool) error{ SourceNotFound, ColumnNotFound, LaneNotFound }!void {
+        const a = s.findSource(io, gpa, doc_path, source_path) orelse return error.SourceNotFound;
         const col_idx: usize = blk: {
             a.lock();
             defer a.unlock();
@@ -232,8 +229,8 @@ pub const State = struct {
     }
 
     /// Choose `variable` in a specific attached `source` (identified by path) as the axis.
-    pub fn chooseAxisFrom(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8, variable: []const u8) error{ SourceNotFound, ColumnNotFound }!void {
-        const a = s.findSource(io, gpa, source_path) orelse return error.SourceNotFound;
+    pub fn chooseAxisFrom(s: *State, io: Io, gpa: std.mem.Allocator, doc_path: ?[]const u8, source_path: []const u8, variable: []const u8) error{ SourceNotFound, ColumnNotFound }!void {
+        const a = s.findSource(io, gpa, doc_path, source_path) orelse return error.SourceNotFound;
         const col_idx: usize = blk: {
             a.lock();
             defer a.unlock();
@@ -288,15 +285,27 @@ pub fn reach(app: *App) [2]f64 {
     return r;
 }
 
+/// Canonical path of the open document on disk, or null for unsaved/pasted structures.
+pub fn docPath(app: *const App) ?[]const u8 {
+    const d = app.doc orelse return null;
+    return d.remembered_as;
+}
+
+/// Format a canonical source path for Console echoing: clean relative path if inside
+/// the open document's directory, else the canonical path unchanged.
+pub fn echoPath(app: *const App, source_path: []const u8) []const u8 {
+    return cv.source_path.formatForDoc(docPath(app), source_path);
+}
+
 // ------------------------------------------------------------ attaching
 
 pub fn attach(app: *App, path: []const u8) void {
     const name = std.fs.path.basename(path);
     if (app.doc == null) return app.refuse("Open a trajectory first, then its data", .{});
-    _ = add(app, path, null) catch |e| return tellNotAttached(app, name, e);
+    const a = add(app, path, null) catch |e| return tellNotAttached(app, name, e);
     app.data.show_panel = true;
     app.inform("Attached {s}", .{name});
-    console_mod.echoUi(app, .{ .attach_data = .{ .path = path } }, false);
+    console_mod.echoUi(app, .{ .attach_data = .{ .path = echoPath(app, a.path) } }, false);
 }
 
 /// Why `add` didn't attach the file called `name`.
@@ -604,7 +613,7 @@ pub fn panel(app: *App, timeline_h: f32) void {
         if (sourceTree(app, s.sources.items[i])) remove = i;
     }
     if (remove) |i| {
-        console_mod.echoUi(app, .{ .detach_data = .{ .source = s.sources.items[i].path } }, false);
+        console_mod.echoUi(app, .{ .detach_data = .{ .source = echoPath(app, s.sources.items[i].path) } }, false);
         s.detach(i);
     }
     if (forget) |i| s.forget(i);
@@ -732,12 +741,12 @@ fn unitChoice(app: *App, a: *Attached) void {
         for (std.enums.values(cv.units.TimeUnit)) |u| {
             if (c.igSelectable_Bool(@tagName(u).ptr, a.unit.unit == u, 0, ui.v2(0, 0))) {
                 a.unit = .{ .unit = u, .origin = .user };
-                console_mod.echoUi(app, .{ .set_time_unit = .{ .source = a.path, .unit = timeUnitToCmd(u) } }, false);
+                console_mod.echoUi(app, .{ .set_time_unit = .{ .source = echoPath(app, a.path), .unit = timeUnitToCmd(u) } }, false);
             }
         }
         if (c.igSelectable_Bool("unknown", a.unit.unit == null, 0, ui.v2(0, 0))) {
             a.unit = .{ .origin = .user };
-            console_mod.echoUi(app, .{ .set_time_unit = .{ .source = a.path, .unit = .unknown } }, false);
+            console_mod.echoUi(app, .{ .set_time_unit = .{ .source = echoPath(app, a.path), .unit = .unknown } }, false);
         }
         c.igEndCombo();
     }
@@ -761,7 +770,7 @@ fn position(app: *App, a: *Attached, frames: usize) void {
     c.igBeginDisabled(a.alignment == null and a.preferred == null);
     if (c.igSmallButton("Back to the proposal")) {
         a.unset();
-        console_mod.echoUi(app, .{ .reset_alignment = .{ .source = a.path } }, false);
+        console_mod.echoUi(app, .{ .reset_alignment = .{ .source = echoPath(app, a.path) } }, false);
     }
     c.igEndDisabled();
 
@@ -774,7 +783,7 @@ fn position(app: *App, a: *Attached, frames: usize) void {
             if (a.byRule(rule, frames) == null) continue;
             if (c.igSelectable_Bool(rule.label().ptr, rule == al.rule, 0, ui.v2(0, 0))) {
                 a.prefer(rule);
-                console_mod.echoUi(app, .{ .set_alignment_rule = .{ .source = a.path, .rule = rule } }, false);
+                console_mod.echoUi(app, .{ .set_alignment_rule = .{ .source = echoPath(app, a.path), .rule = rule } }, false);
             }
         }
         c.igEndCombo();
@@ -794,7 +803,7 @@ fn position(app: *App, a: *Attached, frames: usize) void {
     };
     if (committed) if (a.alignment) |x| {
         console_mod.echoUi(app, .{ .set_alignment = .{
-            .source = a.path,
+            .source = echoPath(app, a.path),
             .offset = x.offset,
             .frames_per_sample = x.frames_per_row,
         } }, false);
@@ -807,7 +816,7 @@ pub fn confirmButton(app: *App, a: *Attached, frames: usize) void {
     defer c.igEndDisabled();
     if (c.igSmallButton("Confirm")) {
         a.confirm(frames);
-        console_mod.echoUi(app, .{ .confirm_alignment = .{ .source = a.path } }, false);
+        console_mod.echoUi(app, .{ .confirm_alignment = .{ .source = echoPath(app, a.path) } }, false);
     }
     ui.tooltip("Its samples are where they should be. Nothing found later changes that.");
 }
@@ -826,16 +835,16 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
             return;
         };
         if (on) {
-            console_mod.echoUi(app, .{ .add_lane = .{ .source = a.path, .variable = a.table.columns[k].name } }, false);
+            console_mod.echoUi(app, .{ .add_lane = .{ .source = echoPath(app, a.path), .variable = a.table.columns[k].name } }, false);
         } else {
-            console_mod.echoUi(app, .{ .remove_lane = .{ .source = a.path, .variable = a.table.columns[k].name } }, false);
+            console_mod.echoUi(app, .{ .remove_lane = .{ .source = echoPath(app, a.path), .variable = a.table.columns[k].name } }, false);
         }
     }
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());
         if (c.igCheckbox("dots##switch", &s.lanes.items[i].points)) {
             console_mod.echoUi(app, .{ .lane_dots = .{
-                .source = a.path,
+                .source = echoPath(app, a.path),
                 .variable = a.table.columns[k].name,
                 .on = s.lanes.items[i].points,
             } }, false);

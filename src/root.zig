@@ -45,6 +45,7 @@ pub const recall = @import("data/recall.zig");
 pub const axis = @import("data/axis.zig");
 pub const units = @import("data/units.zig");
 pub const attached = @import("data/attached.zig");
+pub const source_path = @import("data/source_path.zig");
 
 pub const Frame = structure.Frame;
 pub const Vec3 = math.Vec3;
