@@ -164,16 +164,27 @@ pub const State = struct {
     /// Resolve an attached source strictly by canonical path (exact match against
     /// `a.path`, or canonicalizing `path` the same way `add()` does). No fuzzy
     /// basename matching.
-    pub fn findSource(s: *const State, io: Io, gpa: std.mem.Allocator, path: []const u8) ?*Attached {
-        for (s.sources.items) |a| {
-            if (std.mem.eql(u8, a.path, path)) return a;
+    pub fn findSourceIndex(s: *const State, io: Io, gpa: std.mem.Allocator, path: []const u8) ?usize {
+        for (s.sources.items, 0..) |a, i| {
+            if (std.mem.eql(u8, a.path, path)) return i;
         }
         const full: [:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, path, gpa) catch return null;
         defer gpa.free(full);
-        for (s.sources.items) |a| {
-            if (std.mem.eql(u8, a.path, full)) return a;
+        for (s.sources.items, 0..) |a, i| {
+            if (std.mem.eql(u8, a.path, full)) return i;
         }
         return null;
+    }
+
+    pub fn findSource(s: *const State, io: Io, gpa: std.mem.Allocator, path: []const u8) ?*Attached {
+        const i = s.findSourceIndex(io, gpa, path) orelse return null;
+        return s.sources.items[i];
+    }
+
+    /// Detach an attached source strictly by canonical path.
+    pub fn detachByPath(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8) error{SourceNotFound}!void {
+        const i = s.findSourceIndex(io, gpa, source_path) orelse return error.SourceNotFound;
+        s.detach(i);
     }
 
     /// Add a lane for `variable` in a specific attached `source` (identified by path).
@@ -188,6 +199,36 @@ pub const State = struct {
             return error.ColumnNotFound;
         };
         if (s.laneOf(a, col_idx) == null) try s.toggleLane(gpa, a, col_idx);
+    }
+
+    /// Remove the lane for `variable` in a specific attached `source`.
+    pub fn removeLaneFrom(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8, variable: []const u8) error{ SourceNotFound, ColumnNotFound, LaneNotFound }!void {
+        const a = s.findSource(io, gpa, source_path) orelse return error.SourceNotFound;
+        const col_idx: usize = blk: {
+            a.lock();
+            defer a.unlock();
+            for (a.table.columns, 0..) |*col, k| {
+                if (std.mem.eql(u8, col.name, variable)) break :blk k;
+            }
+            return error.ColumnNotFound;
+        };
+        const lane_idx = s.laneOf(a, col_idx) orelse return error.LaneNotFound;
+        _ = s.lanes.orderedRemove(lane_idx);
+    }
+
+    /// Toggle dot rendering (`points`) on an existing lane for `(source_path, variable)`.
+    pub fn setLaneDots(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8, variable: []const u8, on: bool) error{ SourceNotFound, ColumnNotFound, LaneNotFound }!void {
+        const a = s.findSource(io, gpa, source_path) orelse return error.SourceNotFound;
+        const col_idx: usize = blk: {
+            a.lock();
+            defer a.unlock();
+            for (a.table.columns, 0..) |*col, k| {
+                if (std.mem.eql(u8, col.name, variable)) break :blk k;
+            }
+            return error.ColumnNotFound;
+        };
+        const lane_idx = s.laneOf(a, col_idx) orelse return error.LaneNotFound;
+        s.lanes.items[lane_idx].points = on;
     }
 
     /// Choose `variable` in a specific attached `source` (identified by path) as the axis.
@@ -540,7 +581,10 @@ pub fn panel(app: *App, timeline_h: f32) void {
 
     if (s.offered.items.len > 0) offers(app);
     c.igSeparator();
-    _ = c.igCheckbox("Energy (trajectory)", &s.show_energy);
+    var show_e = s.show_energy;
+    if (c.igCheckbox("Energy (trajectory)", &show_e)) {
+        console_mod.runUi(app, .{ .show_energy = .{ .on = show_e } });
+    }
 
     var remove: ?usize = null;
     var forget: ?usize = null;
@@ -559,7 +603,10 @@ pub fn panel(app: *App, timeline_h: f32) void {
         defer c.igPopID();
         if (sourceTree(app, s.sources.items[i])) remove = i;
     }
-    if (remove) |i| s.detach(i);
+    if (remove) |i| {
+        console_mod.echoUi(app, .{ .detach_data = .{ .source = s.sources.items[i].path } }, false);
+        s.detach(i);
+    }
     if (forget) |i| s.forget(i);
 }
 
@@ -632,12 +679,12 @@ fn sourceTree(app: *App, a: *Attached) bool {
     if (t.skipped > 0) ui.textWrapped("{d} line{s} skipped: not numbers for every variable, or cut short", .{ t.skipped, if (t.skipped == 1) "" else "s" });
     if (t.rewinds > 0) ui.textWrapped("Time went back {d} time{s}: later samples were kept", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
     const frames = app.doc.?.frameCount();
-    if (t.time != null) unitChoice(a);
+    if (t.time != null) unitChoice(app, a);
     if (a.hasEnergies()) {
         var why: [128]u8 = undefined;
         ui.textDisabled("Energies in {s}, {s}", .{ a.energy.name(), a.energy.why(&why) });
     }
-    position(a, frames);
+    position(app, a, frames);
     const al = a.aligned(frames);
     const before = al.rowsBefore(t.rows);
     if (before > 0 and a.state != .reading) ui.textDisabled("{d} sample{s} before the first frame", .{ before, if (before == 1) "" else "s" });
@@ -663,8 +710,17 @@ fn sourceTree(app: *App, a: *Attached) bool {
     return remove;
 }
 
+fn timeUnitToCmd(u: cv.units.TimeUnit) cv.commands.TimeUnit {
+    return switch (u) {
+        .fs => .fs,
+        .ps => .ps,
+        .ns => .ns,
+        .us => .us,
+    };
+}
+
 /// Call with the source locked.
-fn unitChoice(a: *Attached) void {
+fn unitChoice(app: *App, a: *Attached) void {
     var buf: [128]u8 = undefined;
     const fs = c.igGetFontSize();
     c.igAlignTextToFramePadding();
@@ -674,9 +730,15 @@ fn unitChoice(a: *Attached) void {
     const preview: [:0]const u8 = if (a.unit.unit) |u| @tagName(u) else "unknown";
     if (c.igBeginCombo("##unit", preview.ptr, 0)) {
         for (std.enums.values(cv.units.TimeUnit)) |u| {
-            if (c.igSelectable_Bool(@tagName(u).ptr, a.unit.unit == u, 0, ui.v2(0, 0))) a.unit = .{ .unit = u, .origin = .user };
+            if (c.igSelectable_Bool(@tagName(u).ptr, a.unit.unit == u, 0, ui.v2(0, 0))) {
+                a.unit = .{ .unit = u, .origin = .user };
+                console_mod.echoUi(app, .{ .set_time_unit = .{ .source = a.path, .unit = timeUnitToCmd(u) } }, false);
+            }
         }
-        if (c.igSelectable_Bool("unknown", a.unit.unit == null, 0, ui.v2(0, 0))) a.unit = .{ .origin = .user };
+        if (c.igSelectable_Bool("unknown", a.unit.unit == null, 0, ui.v2(0, 0))) {
+            a.unit = .{ .origin = .user };
+            console_mod.echoUi(app, .{ .set_time_unit = .{ .source = a.path, .unit = .unknown } }, false);
+        }
         c.igEndCombo();
     }
     ui.tooltip("Of its times. With both units known, a file can be lined up by the clock of another.");
@@ -687,17 +749,20 @@ fn unitChoice(a: *Attached) void {
 }
 
 /// Where the rows are, why, and the means to change that. Call with the source locked.
-fn position(a: *Attached, frames: usize) void {
+fn position(app: *App, a: *Attached, frames: usize) void {
     const fs = c.igGetFontSize();
     const al = a.aligned(frames);
     var words: [128]u8 = undefined;
     ui.textWrapped("Position ({s}{s}): {s}", .{ al.standing(), if (al.isGuess() and !al.confirmed) " from the number of samples" else "", al.evidence(&words) });
     if (!al.confirmed) {
-        confirmButton(a, frames);
+        confirmButton(app, a, frames);
         c.igSameLine(0, -1);
     }
     c.igBeginDisabled(a.alignment == null and a.preferred == null);
-    if (c.igSmallButton("Back to the proposal")) a.unset();
+    if (c.igSmallButton("Back to the proposal")) {
+        a.unset();
+        console_mod.echoUi(app, .{ .reset_alignment = .{ .source = a.path } }, false);
+    }
     c.igEndDisabled();
 
     c.igAlignTextToFramePadding();
@@ -707,7 +772,10 @@ fn position(a: *Attached, frames: usize) void {
     if (c.igBeginCombo("##rule", al.rule.label().ptr, 0)) {
         for (std.enums.values(cv.alignment.Rule)) |rule| {
             if (a.byRule(rule, frames) == null) continue;
-            if (c.igSelectable_Bool(rule.label().ptr, rule == al.rule, 0, ui.v2(0, 0))) a.prefer(rule);
+            if (c.igSelectable_Bool(rule.label().ptr, rule == al.rule, 0, ui.v2(0, 0))) {
+                a.prefer(rule);
+                console_mod.echoUi(app, .{ .set_alignment_rule = .{ .source = a.path, .rule = rule } }, false);
+            }
         }
         c.igEndCombo();
     }
@@ -715,20 +783,32 @@ fn position(a: *Attached, frames: usize) void {
     var offset = al.offset;
     c.igSetNextItemWidth(fs * 7);
     var edited = c.igInputDouble("frames per sample", &per, 0, 0, "%.10g", 0);
+    var committed = c.igIsItemDeactivatedAfterEdit();
     c.igSetNextItemWidth(fs * 7);
     edited = c.igInputDouble("frame offset", &offset, 0, 0, "%.10g", 0) or edited;
+    committed = c.igIsItemDeactivatedAfterEdit() or committed;
     ui.tooltip("How many frames after the first frame the first sample is. Negative if the data starts before the trajectory.");
     // While it is being typed it may not be a number that can be used.
     if (edited) if (cv.alignment.Alignment.byHand(offset, per)) |x| {
         a.alignment = x;
     };
+    if (committed) if (a.alignment) |x| {
+        console_mod.echoUi(app, .{ .set_alignment = .{
+            .source = a.path,
+            .offset = x.offset,
+            .frames_per_sample = x.frames_per_row,
+        } }, false);
+    };
 }
 
 /// Call with the source locked.
-pub fn confirmButton(a: *Attached, frames: usize) void {
+pub fn confirmButton(app: *App, a: *Attached, frames: usize) void {
     c.igBeginDisabled(a.state == .reading);
     defer c.igEndDisabled();
-    if (c.igSmallButton("Confirm")) a.confirm(frames);
+    if (c.igSmallButton("Confirm")) {
+        a.confirm(frames);
+        console_mod.echoUi(app, .{ .confirm_alignment = .{ .source = a.path } }, false);
+    }
     ui.tooltip("Its samples are where they should be. Nothing found later changes that.");
 }
 
@@ -745,10 +825,20 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
             app.fail("Could not show {s}: {t}", .{ name, e });
             return;
         };
-        if (on) console_mod.echoUi(app, .{ .add_lane = .{ .source = a.path, .variable = a.table.columns[k].name } }, false);
+        if (on) {
+            console_mod.echoUi(app, .{ .add_lane = .{ .source = a.path, .variable = a.table.columns[k].name } }, false);
+        } else {
+            console_mod.echoUi(app, .{ .remove_lane = .{ .source = a.path, .variable = a.table.columns[k].name } }, false);
+        }
     }
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());
-        _ = c.igCheckbox("dots##switch", &s.lanes.items[i].points);
+        if (c.igCheckbox("dots##switch", &s.lanes.items[i].points)) {
+            console_mod.echoUi(app, .{ .lane_dots = .{
+                .source = a.path,
+                .variable = a.table.columns[k].name,
+                .on = s.lanes.items[i].points,
+            } }, false);
+        }
     }
 }

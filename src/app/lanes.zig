@@ -125,7 +125,7 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
         outside(dl, al, t.rows, n, axis, top, h);
         if (!whole.known()) {
             const label = ui.printZ(&buf, "{s}: {s}  {s}  ", .{ name, column, if (a.state == .reading) "reading..." else "no values" }) catch "";
-            laneLabel(a, axis, top, label, doubt, label_col, n, al.confirmed);
+            laneLabel(app, a, axis, top, label, doubt, label_col, n, al.confirmed);
             break :draw;
         }
         const scale: Scale = lane.fitted orelse .{ .lo = whole.lo, .hi = whole.hi };
@@ -141,7 +141,7 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
             if (al.confirmed) "" else "position ", if (al.confirmed) "" else al.standing(),
             if (al.confirmed) "" else ": ",
         }) catch "";
-        laneLabel(a, axis, top, label, doubt, label_col, n, al.confirmed);
+        laneLabel(app, a, axis, top, label, doubt, label_col, n, al.confirmed);
         if (plot.markedRange(app)) |r| if (h > c.igGetFontSize() * 3) {
             rangeNote(dl, axis.x0 + 6, top + c.igGetFontSize() * 1.3, label_col, r, rangeLocked(a, lane.column, al, r));
         };
@@ -164,7 +164,7 @@ pub fn cut(s: []const u8, most: usize) []const u8 {
 
 /// What a lane is, why it is where it is, and Confirm, which is always in reach.
 /// Call with the source locked.
-fn laneLabel(a: *cv.attached.Attached, axis: plot.Axis, top: f32, label: []const u8, doubt: []const u8, col: u32, n: usize, confirmed: bool) void {
+fn laneLabel(app: *App, a: *cv.attached.Attached, axis: plot.Axis, top: f32, label: []const u8, doubt: []const u8, col: u32, n: usize, confirmed: bool) void {
     const fs = c.igGetFontSize();
     var buf: [400]u8 = undefined;
     const full = ui.printZ(&buf, "{s}{s}", .{ label, doubt }) catch return;
@@ -179,7 +179,7 @@ fn laneLabel(a: *cv.attached.Attached, axis: plot.Axis, top: f32, label: []const
     c.ImDrawList_PopClipRect(dl);
     if (confirmed) return;
     c.igSetCursorScreenPos(ui.v2(x, top + 3));
-    data_mod.confirmButton(a, n);
+    data_mod.confirmButton(app, a, n);
 }
 
 fn dashed(dl: *c.ImDrawList, from: f32, to: f32, y: f32, col: u32) void {

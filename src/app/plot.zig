@@ -264,12 +264,14 @@ pub fn playhead(app: *const App, d: *const App.Document) f64 {
 
 /// Show every frame, and every value.
 pub fn showAll(app: *App, n: usize) void {
+    const was_fitted = isFitted(app);
     app.timeline.window = app.timeline.window.whole(n);
     resetScales(app);
     console_mod.echoUi(app, .{ .view_window = .{
         .start = app.timeline.window.lo + 1,
         .end = app.timeline.window.hi + 1,
     } }, false);
+    if (was_fitted) console_mod.echoUi(app, .{ .reset_scales = .{} }, false);
 }
 
 /// Zoom in (`factor` > 1) or out by a key, at the playhead if it is in view.
@@ -286,7 +288,12 @@ pub fn zoomKey(app: *App, factor: f64) void {
     } }, false);
 }
 
-fn resetScales(app: *App) void {
+pub fn fitScales(app: *App) void {
+    app.timeline.fitted = app.timeline.scaleInView();
+    for (app.data.lanes.items) |*l| l.fitted = lanes.scaleInView(app, l.*);
+}
+
+pub fn resetScales(app: *App) void {
     app.timeline.fitted = null;
     for (app.data.lanes.items) |*l| l.fitted = null;
 }
@@ -580,12 +587,20 @@ pub fn draw(app: *App, d: *App.Document) void {
 }
 
 /// The wheel over an item whose axis this is.
-fn wheel(s: *State, axis: Axis, n: usize) void {
+fn wheel(app: *App, axis: Axis, n: usize) void {
+    const s = &app.timeline;
+    const before = s.window;
     const mods = c.SDL_GetModState();
     var moved = s.wheel;
     moved.ctrl = (mods & c.SDL_KMOD_CTRL) != 0;
     moved.shift = (mods & c.SDL_KMOD_SHIFT) != 0;
     s.window = s.window.wheeled(axis.window.fromX(c.igGetMousePos().x, axis.x0, axis.width), moved, n);
+    if (s.window.lo != before.lo or s.window.hi != before.hi) {
+        console_mod.echoUi(app, .{ .view_window = .{
+            .start = s.window.lo + 1,
+            .end = s.window.hi + 1,
+        } }, true);
+    }
 }
 
 /// The buttons that collapse plots, and the edges between them, to drag.
@@ -708,7 +723,7 @@ fn plot(app: *App, d: *App.Document) void {
     // Pan and zoom first, so that everything below is drawn where it ends up.
     if (over) {
         s.hovered = true;
-        wheel(s, .{ .window = s.window, .x0 = p0.x, .width = w }, n);
+        wheel(app, .{ .window = s.window, .x0 = p0.x, .width = w }, n);
         if (c.igIsMouseClicked_Bool(c.ImGuiMouseButton_Middle, false)) s.pan_x = mouse.x;
         if (c.igIsMouseClicked_Bool(c.ImGuiMouseButton_Right, false)) app.beginFineScrub();
     }
@@ -716,7 +731,13 @@ fn plot(app: *App, d: *App.Document) void {
         if (c.igIsMouseDown_Nil(c.ImGuiMouseButton_Middle)) {
             s.window = s.window.dragged(mouse.x - x, w, n);
             s.pan_x = mouse.x;
-        } else s.pan_x = null;
+        } else {
+            s.pan_x = null;
+            console_mod.echoUi(app, .{ .view_window = .{
+                .start = s.window.lo + 1,
+                .end = s.window.hi + 1,
+            } }, false);
+        }
     }
     const axis = s.axis(p0.x, w);
 
@@ -1071,7 +1092,7 @@ fn strip(app: *App, d: *App.Document) void {
         null;
     if (hovered) {
         s.hovered = true;
-        wheel(s, whole, n);
+        wheel(app, whole, n);
         if (part == .lo or part == .hi) c.igSetMouseCursor(c.ImGuiMouseCursor_ResizeEW);
         if (c.igIsItemActivated()) {
             // Beside the window, it comes to the mouse.
@@ -1087,6 +1108,10 @@ fn strip(app: *App, d: *App.Document) void {
     if (s.grab) |*g| {
         if (!c.igIsItemActive()) {
             s.grab = null;
+            console_mod.echoUi(app, .{ .view_window = .{
+                .start = s.window.lo + 1,
+                .end = s.window.hi + 1,
+            } }, false);
         } else if (mouse.x != g.x) {
             const at = whole.window.fromX(mouse.x - g.off, whole.x0, whole.width);
             s.window = switch (g.part) {
@@ -1127,16 +1152,19 @@ fn strip(app: *App, d: *App.Document) void {
         const at = if (s.window.containsAt(current)) current else s.window.middle();
         s.window = s.window.atLevel(level, at, n);
     }
+    if (c.igIsItemDeactivatedAfterEdit()) {
+        console_mod.echoUi(app, .{ .view_window = .{
+            .start = s.window.lo + 1,
+            .end = s.window.hi + 1,
+        } }, false);
+    }
     ui.tooltip("Zoom in around the playhead, or the middle if it is out of view.");
     c.igSameLine(0, -1);
     if (!isFitted(app)) {
-        if (c.igButton("Fit scales##scale", ui.v2(fit_w, 0))) {
-            s.fitted = s.scaleInView();
-            for (app.data.lanes.items) |*l| l.fitted = lanes.scaleInView(app, l.*);
-        }
+        if (c.igButton("Fit scales##scale", ui.v2(fit_w, 0))) console_mod.runUi(app, .{ .fit_scales = .{} });
         ui.tooltip("Fit every plot's scale to what is in view now. They stay so until you reset them.");
     } else {
-        if (c.igButton("Reset scales##scale", ui.v2(fit_w, 0))) resetScales(app);
+        if (c.igButton("Reset scales##scale", ui.v2(fit_w, 0))) console_mod.runUi(app, .{ .reset_scales = .{} });
         ui.tooltip("Back to the scales of the whole trajectory.");
     }
 }

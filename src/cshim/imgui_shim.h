@@ -9,3 +9,5 @@ void cvImGuiDestroyContext(void);
 bool cvImGuiWantCaptureMouse(void);
 // True while a text field is being edited: app shortcuts should yield.
 bool cvImGuiWantTextInput(void);
+// Replace ImGui's clipboard writer (e.g. with a Wayland-safe SDL3 provider).
+void cvImGuiSetClipboardFn(void (*fn)(const char *text));

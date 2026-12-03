@@ -356,6 +356,15 @@ pub fn main(init: std.process.Init) !u8 {
     var applied_theme: ?ThemeKey = null;
     if (!c.ImGui_ImplSDL3_InitForVulkan(window)) return error.ImGuiInit;
     defer c.ImGui_ImplSDL3_Shutdown();
+    // Route all ImGui Ctrl+C copies (Console log, Inspector fields, value boxes)
+    // through App.setClipboardText so Wayland clipboard ownership stays valid (D15).
+    const ClipboardBridge = struct {
+        fn set(text: [*c]const u8) callconv(.c) void {
+            if (text == null) return;
+            App.setClipboardText(std.mem.span(text)) catch {};
+        }
+    };
+    c.cvImGuiSetClipboardFn(ClipboardBridge.set);
     if (!c.cvImGuiVulkanInit(&.{
         .api_version = @bitCast(Gpu.api_version),
         .get_instance_proc_addr = @constCast(gpu.getInstanceProcAddr()),

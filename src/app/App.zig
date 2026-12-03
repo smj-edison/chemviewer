@@ -2430,7 +2430,10 @@ fn menuBar(app: *App) void {
         _ = c.igMenuItem_BoolPtr("Diff", null, &app.show_diff, true);
         _ = c.igMenuItem_BoolPtr("Console", "`", &app.console.show, true);
         const has_cell = if (app.doc) |d| (if (d.display.real.frame) |f| f.cell != null else false) else false;
-        _ = c.igMenuItem_BoolPtr("Unit cell box", null, &app.style.show_cell, has_cell);
+        var show_cell = app.style.show_cell;
+        if (c.igMenuItem_BoolPtr("Unit cell box", null, &show_cell, has_cell)) {
+            console_mod.runUi(app, .{ .unit_cell = .{ .on = show_cell } });
+        }
         if (c.igIsItemHovered(c.ImGuiHoveredFlags_AllowWhenDisabled)) {
             const why: [:0]const u8 = if (has_cell) "Draw the periodic box that repeats to fill space." else "This frame has no unit cell.";
             _ = c.igSetTooltip("%s", why.ptr);
@@ -2439,7 +2442,10 @@ fn menuBar(app: *App) void {
         if (c.igMenuItem_BoolPtr("Atom numbers", "N", &atom_nums, true)) {
             console_mod.runUi(app, .{ .atom_numbers = .{ .on = atom_nums } });
         }
-        _ = c.igMenuItem_BoolPtr("Element labels", null, &app.show_element_labels, true);
+        var show_el = app.show_element_labels;
+        if (c.igMenuItem_BoolPtr("Element labels", null, &show_el, true)) {
+            console_mod.runUi(app, .{ .element_labels = .{ .on = show_el } });
+        }
         ui.tooltip("Show element symbols on atoms whose colour could be mistaken for another element in the structure (the rarer of the two).");
         const fit_label: [:0]const u8 = if (app.selected().len > 0) "Fit to selection" else "Fit to view";
         if (c.igMenuItem_Bool(fit_label.ptr, "F", false, app.doc != null)) app.requestFit();
@@ -2568,18 +2574,24 @@ fn fileSection(app: *App, d: Document) void {
 
 fn bondsSection(app: *App) void {
     var coloring: c_int = @backingInt(app.style.bond_coloring);
+    const coloring_before = coloring;
     _ = c.igRadioButton_IntPtr("Character gradient", &coloring, 0);
     c.igSameLine(0, -1);
     _ = c.igRadioButton_IntPtr("Element", &coloring, 1);
-    app.style.bond_coloring = @fromBackingInt(@intCast(coloring));
+    if (coloring != coloring_before) {
+        console_mod.runUi(app, .{ .bond_coloring = .{ .mode = if (coloring == 0) .gradient else .element } });
+    }
     ui.gradientLegend(app.style.theme, app.style.snap);
     _ = c.igSliderFloat("Colour steps", &app.style.snap, 0, 1, "%.2f", 0);
+    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .color_steps = .{ .snap = app.style.snap } }, false);
     ui.tooltip("How strongly colours settle on whole bond orders. 0 = linear in bond character, 1 = flat plateaus at single/double/triple.");
     _ = c.igSliderFloat("Longest bond", &app.bond_params.cutoff_factor, 1.0, 1.8, "%.2f x single", 0);
+    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .longest_bond = .{ .factor = app.bond_params.cutoff_factor } }, false);
     ui.tooltip("Pairs closer than this multiple of their single-bond length are bonded.");
     _ = c.igSliderFloat("Hide weaker", &app.style.min_character, 0, 3, "%.2f", 0);
+    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .hide_weaker = .{ .min_character = app.style.min_character } }, false);
     ui.tooltip("Hide bonds whose character is below this value (1 = single). Only drawn bonds connect atoms when moving groups or selecting molecules.");
-    if (c.igButton("Reset to defaults##bonds", ui.v2(0, 0))) app.resetLooks(&.{ "bond_coloring", "snap", "cutoff_factor", "min_character" });
+    if (c.igButton("Reset to defaults##bonds", ui.v2(0, 0))) console_mod.runUi(app, .{ .reset_bonds = .{} });
 }
 
 fn displaySection(app: *App) void {
@@ -2615,6 +2627,7 @@ fn displaySection(app: *App) void {
     }
     if (app.style.shading == .cel) {
         _ = c.igSliderFloat("Outline", &app.style.outline_px, 0, 4, "%.1f px", 0);
+        if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .outline = .{ .px = app.style.outline_px } }, false);
     }
     c.igAlignTextToFramePadding();
     ui.text("Background", .{});
@@ -2635,17 +2648,17 @@ fn displaySection(app: *App) void {
     }
     if (app.style.background_pattern) {
         _ = c.igSliderFloat("Background blur", &app.style.background_blur, 0, 2.5, "%.2f", 0);
+        if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .bg_blur = .{ .amount = app.style.background_blur } }, false);
         ui.tooltip("Depth of field: the molecule stays in focus and the backdrop blurs with distance. Zooming in blurs it more.");
     }
     _ = c.igSliderFloat("Atom scale", &app.style.atom_scale, 0.2, 3.0, "%.2f", 0);
+    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .atom_scale = .{ .scale = app.style.atom_scale } }, false);
     _ = c.igSliderFloat("Bond radius", &app.style.bond_radius, 0.03, 0.3, "%.2f Å", 0);
+    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .bond_radius = .{ .radius = app.style.bond_radius } }, false);
     const fit_button: [:0]const u8 = if (app.selected().len > 0) "Fit to selection (F)###fit" else "Fit to view (F)###fit";
     if (c.igButton(fit_button.ptr, ui.v2(0, 0))) app.requestFit();
     c.igSameLine(0, -1);
-    if (c.igButton("Reset to defaults##display", ui.v2(0, 0))) app.resetLooks(&.{
-        "theme",              "shading",  "liquid",   "outline_px",      "atom_scale", "bond_radius",
-        "background_pattern", "backdrop", "flat_pop", "background_blur",
-    });
+    if (c.igButton("Reset to defaults##display", ui.v2(0, 0))) console_mod.runUi(app, .{ .reset_display = .{} });
 }
 
 const help = .{
@@ -2829,7 +2842,7 @@ fn rememberLooks(app: *App, held: bool) void {
 }
 
 /// The named looks as they were at first.
-fn resetLooks(app: *App, comptime names: []const []const u8) void {
+pub fn resetLooks(app: *App, comptime names: []const []const u8) void {
     var s = app.looks();
     const default: cv.settings.Settings = .{};
     inline for (names) |name| @field(s, name) = @field(default, name);
@@ -2933,7 +2946,7 @@ fn diffPanel(app: *App) void {
     c.igAlignTextToFramePadding();
     ui.text("Reference: frame {d}", .{df.reference.index + 1});
     c.igSameLine(0, -1);
-    if (c.igSmallButton("Jump to it")) app.setFrame(df.reference.index);
+    if (c.igSmallButton("Jump to it")) console_mod.runUi(app, .{ .goto = .{ .frame = .fromZero(df.reference.index) } });
     c.igSameLine(0, -1);
     if (c.igSmallButton("Clear")) {
         app.clearDiff();
@@ -2955,7 +2968,7 @@ fn diffPanel(app: *App) void {
             ui.text(o[0], .{});
         }
     }
-    if (c.igSmallButton("Show unaligned")) app.resetPlacement();
+    if (c.igSmallButton("Show unaligned")) console_mod.runUi(app, .{ .show_unaligned = .{} });
     ui.tooltip("Show both frames where the file has them, without lining the reference up with the current one. This switches Lock rotation off; switching it on lines them up again.");
     if (app.frozenBonds()) {
         const d = &app.doc.?;
@@ -6728,4 +6741,141 @@ test "cv.open offer_data kwarg controls Data panel auto-open when companion file
     try runPython(&t, "cv.open(\"src/testdata/ethanol.traj\", discard=True, offer_data=True)");
     try expect(!t.app.data.show_panel);
     try expectEqual(@as(usize, 0), t.app.data.offered.items.len);
+}
+
+test "Data panel commands: remove_lane, lane_dots, show_energy, time unit, alignment, detach_data" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    try f.table("COLVAR", "time d1");
+    const run_path = try f.path("run.xyz");
+    const colvar_path = try f.path("COLVAR");
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+
+    var script_buf: [2048]u8 = undefined;
+    const script = try std.fmt.bufPrint(&script_buf,
+        \\cv.open("{s}", discard=True, offer_data=False)
+        \\cv.attach_data("{s}")
+        \\cv.add_lane("{s}", "d1")
+        \\cv.lane_dots("{s}", "d1", True)
+        \\cv.show_energy(False)
+        \\cv.set_time_unit("{s}", "ns")
+        \\cv.set_alignment("{s}", offset=1.5, frames_per_sample=2.0)
+        \\cv.confirm_alignment("{s}")
+    , .{ run_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path });
+    try runPython(&t, script);
+
+    try expectEqual(@as(usize, 1), t.app.data.sources.items.len);
+    try expectEqual(@as(usize, 1), t.app.data.lanes.items.len);
+    try expect(t.app.data.lanes.items[0].points);
+    try expect(!t.app.data.show_energy);
+    const src = t.app.data.sources.items[0];
+    try expectEqual(@as(?cv.units.TimeUnit, .ns), src.unit.unit);
+    try expect(src.alignment != null);
+    try expectEqual(@as(f64, 1.5), src.alignment.?.offset);
+    try expectEqual(@as(f64, 2.0), src.alignment.?.frames_per_row);
+    try expect(src.alignment.?.confirmed);
+
+    // Reset alignment, switch rule, remove lane, detach source, and verify strict errors.
+    const script2 = try std.fmt.bufPrint(&script_buf,
+        \\cv.reset_alignment("{s}")
+        \\cv.set_alignment_rule("{s}", "whole")
+        \\cv.set_time_unit("{s}", "unknown")
+        \\cv.remove_lane("{s}", "d1")
+        \\cv.show_energy(True)
+        \\for bad in (
+        \\    lambda: cv.remove_lane("{s}", "d1"),
+        \\    lambda: cv.set_alignment("{s}", offset=0.0, frames_per_sample=0.0),
+        \\    lambda: cv.set_alignment("{s}", offset=float("nan"), frames_per_sample=1.0),
+        \\    lambda: cv.detach_data("COLVAR"),
+        \\):
+        \\    try:
+        \\        bad()
+        \\        assert False
+        \\    except ValueError:
+        \\        pass
+        \\cv.detach_data("{s}")
+    , .{ colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path, colvar_path });
+    try runPython(&t, script2);
+
+    try expectEqual(@as(usize, 0), t.app.data.lanes.items.len);
+    try expectEqual(@as(usize, 0), t.app.data.sources.items.len);
+    try expect(t.app.data.show_energy);
+}
+
+test "Bonds, Display, Diff, Edit-mode, Scale commands and selectable Console log buffer" {
+    var t: TestApp = try .init(4);
+    defer t.deinit();
+
+    try runPython(&t,
+        \\cv.edit_mode("last")
+        \\cv.bond_coloring("element")
+        \\cv.color_steps(0.5)
+        \\cv.longest_bond(1.4)
+        \\cv.hide_weaker(0.75)
+        \\cv.outline(2.5)
+        \\cv.bg_blur(1.25)
+        \\cv.atom_scale(1.5)
+        \\cv.bond_radius(0.18)
+        \\cv.unit_cell(False)
+        \\cv.element_labels(True)
+        \\cv.diff_ref(2)
+        \\cv.show_unaligned()
+        \\cv.fit_scales()
+    );
+
+    try expectEqual(cv.geometry.Mode.last, t.app.edit_mode);
+    try expectEqual(Renderer.BondColoring.element, t.app.style.bond_coloring);
+    try expectEqual(@as(f32, 0.5), t.app.style.snap);
+    try expectEqual(@as(f32, 1.4), t.app.bond_params.cutoff_factor);
+    try expectEqual(@as(f32, 0.75), t.app.style.min_character);
+    try expectEqual(@as(f32, 2.5), t.app.style.outline_px);
+    try expectEqual(@as(f32, 1.25), t.app.style.background_blur);
+    try expectEqual(@as(f32, 1.5), t.app.style.atom_scale);
+    try expectEqual(@as(f32, 0.18), t.app.style.bond_radius);
+    try expect(!t.app.style.show_cell);
+    try expect(t.app.show_element_labels);
+    try expect(!t.app.lock_rotation);
+
+    // Out-of-range checks and resets.
+    try runPython(&t,
+        \\for bad in (
+        \\    lambda: cv.color_steps(-0.1),
+        \\    lambda: cv.color_steps(1.1),
+        \\    lambda: cv.longest_bond(0.5),
+        \\    lambda: cv.hide_weaker(4.0),
+        \\    lambda: cv.outline(5.0),
+        \\    lambda: cv.bg_blur(-1.0),
+        \\    lambda: cv.atom_scale(0.1),
+        \\    lambda: cv.bond_radius(0.5),
+        \\):
+        \\    try:
+        \\        bad()
+        \\        assert False
+        \\    except ValueError:
+        \\        pass
+        \\cv.reset_bonds()
+        \\cv.reset_display()
+        \\cv.reset_scales()
+    );
+    const defaults: Renderer.Style = .{};
+    const default_bonds: cv.bonds.Params = .{};
+    try expectEqual(defaults.bond_coloring, t.app.style.bond_coloring);
+    try expectEqual(defaults.snap, t.app.style.snap);
+    try expectEqual(default_bonds.cutoff_factor, t.app.bond_params.cutoff_factor);
+    try expectEqual(defaults.atom_scale, t.app.style.atom_scale);
+    try expectEqual(defaults.bond_radius, t.app.style.bond_radius);
+    try expect(t.app.timeline.fitted == null);
+
+    // Console log buffer renders inputs with `>>> ` and echoed UI commands cleanly, NUL-terminated.
+    try t.app.console.log.recordInput("1 + 1");
+    console_mod.runUi(&t.app, .{ .reset_bonds = .{} });
+    console_mod.syncLogBuf(&t.app);
+    const items = t.app.console.log_buf.items;
+    try expect(items.len > 1);
+    try expectEqual(@as(u8, 0), items[items.len - 1]);
+    const text = items[0 .. items.len - 1];
+    try expect(std.mem.indexOf(u8, text, ">>> 1 + 1") != null);
+    try expect(std.mem.indexOf(u8, text, "cv.reset_bonds()") != null);
 }

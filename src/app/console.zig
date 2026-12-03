@@ -33,7 +33,12 @@ pub const State = struct {
 
     input_buf: [4096]u8 = @splat(0),
     python_path_buf: [512]u8 = @splat(0),
+    /// Cached NUL-terminated rendering of `log.entries` for the selectable
+    /// read-only multiline log view; rebuilt only when `log.generation` changes.
+    log_buf: std.ArrayList(u8) = .empty,
+    log_buf_gen: u64 = std.math.maxInt(u64),
     last_gen: u64 = 0,
+    scroll_to_bottom: u8 = 0,
     refocus_input: bool = false,
     pending_history: ?[]const u8 = null,
 
@@ -62,6 +67,7 @@ pub const State = struct {
             gpa.free(e);
             s.init_error = null;
         }
+        s.log_buf.deinit(gpa);
         s.log.deinit();
     }
 
@@ -582,6 +588,10 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
 
         // ---- Editing (Ticket 04)
+        .edit_mode => |em| {
+            app.edit_mode = em.mode;
+            return py.Reply.okNone();
+        },
         .set_distance => |e| return applyInternalEdit(app, .{ .distance = .{ e.i, e.j, e.value } }, origin),
         .set_angle => |e| return applyInternalEdit(app, .{ .angle = .{ e.i, e.j, e.k, e.value } }, origin),
         .set_dihedral => |e| return applyInternalEdit(app, .{ .dihedral = .{ e.i, e.j, e.k, e.l, e.value } }, origin),
@@ -636,8 +646,39 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             df.overlay = ov.on;
             return py.Reply.okNone();
         },
+        .show_unaligned => {
+            if (app.diff == null) return errReply(app, .runtime, "No diff reference is set", .{});
+            app.resetPlacement();
+            return py.Reply.okNone();
+        },
 
-        // ---- Display & camera (Ticket 05)
+        // ---- Bonds, display & camera (Ticket 05)
+        .bond_coloring => |bc| {
+            app.style.bond_coloring = switch (bc.mode) {
+                .gradient => .gradient,
+                .element => .element,
+            };
+            return py.Reply.okNone();
+        },
+        .color_steps => |cs| {
+            if (!std.math.isFinite(cs.snap) or cs.snap < 0 or cs.snap > 1) return errReply(app, .value, "color_steps snap must be in [0, 1]", .{});
+            app.style.snap = @floatCast(cs.snap);
+            return py.Reply.okNone();
+        },
+        .longest_bond => |lb| {
+            if (!std.math.isFinite(lb.factor) or lb.factor < 1.0 or lb.factor > 1.8) return errReply(app, .value, "longest_bond factor must be in [1.0, 1.8]", .{});
+            app.bond_params.cutoff_factor = @floatCast(lb.factor);
+            return py.Reply.okNone();
+        },
+        .hide_weaker => |hw| {
+            if (!std.math.isFinite(hw.min_character) or hw.min_character < 0 or hw.min_character > 3) return errReply(app, .value, "hide_weaker min_character must be in [0, 3]", .{});
+            app.style.min_character = @floatCast(hw.min_character);
+            return py.Reply.okNone();
+        },
+        .reset_bonds => {
+            app.resetLooks(&.{ "bond_coloring", "snap", "cutoff_factor", "min_character" });
+            return py.Reply.okNone();
+        },
         .style => |st| {
             switch (st.name) {
                 .cel => app.style.shading = .cel,
@@ -682,8 +723,43 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             }
             return py.Reply.okNone();
         },
+        .outline => |ol| {
+            if (!std.math.isFinite(ol.px) or ol.px < 0 or ol.px > 4) return errReply(app, .value, "outline px must be in [0, 4]", .{});
+            app.style.outline_px = @floatCast(ol.px);
+            return py.Reply.okNone();
+        },
+        .bg_blur => |bb| {
+            if (!std.math.isFinite(bb.amount) or bb.amount < 0 or bb.amount > 2.5) return errReply(app, .value, "bg_blur amount must be in [0, 2.5]", .{});
+            app.style.background_blur = @floatCast(bb.amount);
+            return py.Reply.okNone();
+        },
+        .atom_scale => |as| {
+            if (!std.math.isFinite(as.scale) or as.scale < 0.2 or as.scale > 3.0) return errReply(app, .value, "atom_scale must be in [0.2, 3.0]", .{});
+            app.style.atom_scale = @floatCast(as.scale);
+            return py.Reply.okNone();
+        },
+        .bond_radius => |br| {
+            if (!std.math.isFinite(br.radius) or br.radius < 0.03 or br.radius > 0.3) return errReply(app, .value, "bond_radius must be in [0.03, 0.3]", .{});
+            app.style.bond_radius = @floatCast(br.radius);
+            return py.Reply.okNone();
+        },
+        .unit_cell => |uc| {
+            app.style.show_cell = uc.on;
+            return py.Reply.okNone();
+        },
         .atom_numbers => |an| {
             app.show_atom_numbers = an.on;
+            return py.Reply.okNone();
+        },
+        .element_labels => |el| {
+            app.show_element_labels = el.on;
+            return py.Reply.okNone();
+        },
+        .reset_display => {
+            app.resetLooks(&.{
+                "theme",              "shading",  "liquid",   "outline_px",      "atom_scale", "bond_radius",
+                "background_pattern", "backdrop", "flat_pop", "background_blur",
+            });
             return py.Reply.okNone();
         },
         .fit => {
@@ -716,12 +792,87 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             app.data.show_panel = true;
             return py.Reply.okNone();
         },
+        .detach_data => |dd| {
+            app.data.detachByPath(app.io, app.gpa, dd.source) catch {
+                return errReply(app, .value, "No attached data source at '{s}'", .{dd.source});
+            };
+            return py.Reply.okNone();
+        },
         .add_lane => |al| {
             app.data.addLaneFrom(app.io, app.gpa, al.source, al.variable) catch |e| switch (e) {
                 error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{al.source}),
                 error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ al.variable, al.source }),
                 error.OutOfMemory => return errReply(app, .runtime, "add_lane failed: OutOfMemory", .{}),
             };
+            return py.Reply.okNone();
+        },
+        .remove_lane => |rl| {
+            app.data.removeLaneFrom(app.io, app.gpa, rl.source, rl.variable) catch |e| switch (e) {
+                error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{rl.source}),
+                error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ rl.variable, rl.source }),
+                error.LaneNotFound => return errReply(app, .value, "No active lane for '{s}' in '{s}'", .{ rl.variable, rl.source }),
+            };
+            return py.Reply.okNone();
+        },
+        .lane_dots => |ld| {
+            app.data.setLaneDots(app.io, app.gpa, ld.source, ld.variable, ld.on) catch |e| switch (e) {
+                error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{ld.source}),
+                error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ ld.variable, ld.source }),
+                error.LaneNotFound => return errReply(app, .value, "No active lane for '{s}' in '{s}'", .{ ld.variable, ld.source }),
+            };
+            return py.Reply.okNone();
+        },
+        .show_energy => |se| {
+            app.data.show_energy = se.on;
+            return py.Reply.okNone();
+        },
+        .set_time_unit => |su| {
+            const a = app.data.findSource(app.io, app.gpa, su.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{su.source});
+            a.lock();
+            defer a.unlock();
+            a.unit = switch (su.unit) {
+                .fs => .{ .unit = .fs, .origin = .user },
+                .ps => .{ .unit = .ps, .origin = .user },
+                .ns => .{ .unit = .ns, .origin = .user },
+                .us => .{ .unit = .us, .origin = .user },
+                .unknown => .{ .unit = null, .origin = .user },
+            };
+            return py.Reply.okNone();
+        },
+        .confirm_alignment => |ca| {
+            const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
+            const a = app.data.findSource(app.io, app.gpa, ca.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{ca.source});
+            a.lock();
+            defer a.unlock();
+            a.confirm(d.frameCount());
+            return py.Reply.okNone();
+        },
+        .reset_alignment => |ra| {
+            const a = app.data.findSource(app.io, app.gpa, ra.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{ra.source});
+            a.lock();
+            defer a.unlock();
+            a.unset();
+            return py.Reply.okNone();
+        },
+        .set_alignment_rule => |sr| {
+            const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
+            const a = app.data.findSource(app.io, app.gpa, sr.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{sr.source});
+            a.lock();
+            defer a.unlock();
+            if (a.byRule(sr.rule, d.frameCount()) == null) {
+                return errReply(app, .value, "Alignment rule '{s}' is not available for '{s}'", .{ @tagName(sr.rule), sr.source });
+            }
+            a.prefer(sr.rule);
+            return py.Reply.okNone();
+        },
+        .set_alignment => |sa| {
+            const a = app.data.findSource(app.io, app.gpa, sa.source) orelse return errReply(app, .value, "No attached data source at '{s}'", .{sa.source});
+            const manual = cv.alignment.Alignment.byHand(sa.offset, sa.frames_per_sample) orelse {
+                return errReply(app, .value, "set_alignment requires finite offset and positive frames_per_sample", .{});
+            };
+            a.lock();
+            defer a.unlock();
+            a.alignment = manual;
             return py.Reply.okNone();
         },
         .set_axis => |sa| {
@@ -761,6 +912,15 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
                 app.timeline.window = .{ .lo = lo, .hi = hi };
                 app.timeline.initial = .{ lo, hi };
             }
+            return py.Reply.okNone();
+        },
+        .fit_scales => {
+            if (app.doc == null) return errReply(app, .runtime, "No document is open", .{});
+            plot_mod.fitScales(app);
+            return py.Reply.okNone();
+        },
+        .reset_scales => {
+            plot_mod.resetScales(app);
             return py.Reply.okNone();
         },
     }
@@ -1222,7 +1382,8 @@ pub fn draw(app: *App, timeline_h: f32) void {
 
     c.igSeparator();
 
-    // Scrollable log region.
+    // Scrollable, selectable log region (drag-select + Ctrl+C, or right-click menu).
+    syncLogBuf(app);
     const cur_text = std.mem.sliceTo(&s.input_buf, 0);
     var line_count: usize = 1;
     for (cur_text) |ch| if (ch == '\n') {
@@ -1231,32 +1392,30 @@ pub fn draw(app: *App, timeline_h: f32) void {
     const vis_lines: f32 = @floatFromInt(@min(line_count, 5));
     const input_h = c.igGetTextLineHeight() * vis_lines + c.igGetStyle().*.FramePadding.y * 2;
     const footer_h = input_h + c.igGetStyle().*.ItemSpacing.y * 2 + fs * 0.3;
-    if (c.igBeginChild_Str("##console_log", ui.v2(0, -footer_h), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_HorizontalScrollbar)) {
-        const is_dark = app.style.theme == .dark;
-        const err_col = if (is_dark) ui.rgba(1.0, 0.48, 0.45, 1) else ui.rgba(0.70, 0.12, 0.12, 1);
-        const in_col = if (is_dark) ui.rgba(0.55, 0.82, 1.0, 1) else ui.rgba(0.08, 0.34, 0.65, 1);
-        for (s.log.entries.items) |entry| {
-            switch (entry.kind) {
-                .command => c.igTextUnformatted(entry.text.ptr, entry.text.ptr + entry.text.len),
-                .input => {
-                    c.igPushStyleColor_U32(c.ImGuiCol_Text, in_col);
-                    ui.text(">>> {s}", .{entry.text});
-                    c.igPopStyleColor(1);
-                },
-                .output => c.igTextUnformatted(entry.text.ptr, entry.text.ptr + entry.text.len),
-                .err => {
-                    c.igPushStyleColor_U32(c.ImGuiCol_Text, err_col);
-                    c.igTextUnformatted(entry.text.ptr, entry.text.ptr + entry.text.len);
-                    c.igPopStyleColor(1);
-                },
-            }
-        }
-        if (s.last_gen != s.log.generation) {
-            c.igSetScrollHereY(1.0);
-            s.last_gen = s.log.generation;
-        }
+    if (s.last_gen != s.log.generation) {
+        s.last_gen = s.log.generation;
+        s.scroll_to_bottom = 2;
     }
-    c.igEndChild();
+    if (s.scroll_to_bottom > 0) {
+        c.igSetNextWindowScroll(ui.v2(-1, 1e9));
+        s.scroll_to_bottom -= 1;
+    }
+    c.igPushStyleColor_U32(c.ImGuiCol_FrameBg, 0);
+    c.igPushStyleVar_Vec2(c.ImGuiStyleVar_FramePadding, ui.v2(2, 2));
+    var empty_buf = [1]u8{0};
+    const log_ptr: [*c]u8 = if (s.log_buf.items.len > 0) s.log_buf.items.ptr else &empty_buf;
+    const log_cap: usize = if (s.log_buf.items.len > 0) s.log_buf.items.len else empty_buf.len;
+    _ = c.igInputTextMultiline("##console_log", log_ptr, log_cap, ui.v2(-1, -footer_h), c.ImGuiInputTextFlags_ReadOnly, null, null);
+    c.igPopStyleVar(1);
+    c.igPopStyleColor(1);
+    if (c.igBeginPopupContextItem("##console_log_ctx", c.ImGuiPopupFlags_MouseButtonRight)) {
+        const has_entries = s.log.entries.items.len > 0;
+        if (c.igMenuItem_Bool("Copy all log", null, false, has_entries)) copyLogToClipboard(app);
+        if (c.igMenuItem_Bool("Copy commands as script", null, false, has_entries)) copyScriptToClipboard(app);
+        c.igSeparator();
+        if (c.igMenuItem_Bool("Clear", null, false, has_entries)) s.log.clear();
+        c.igEndPopup();
+    }
 
     c.igSeparator();
 
@@ -1306,6 +1465,28 @@ pub fn submitConsoleInput(app: *App, raw: []const u8) void {
         error.Stopping => {},
         error.OutOfMemory => app.console.log.append(.err, "Out of memory", false) catch {},
     };
+}
+
+pub fn syncLogBuf(app: *App) void {
+    const s = &app.console;
+    if (s.log_buf_gen == s.log.generation) return;
+    s.log_buf.clearRetainingCapacity();
+    for (s.log.entries.items, 0..) |entry, i| {
+        if (i > 0) s.log_buf.append(app.gpa, '\n') catch return;
+        if (entry.kind == .input) s.log_buf.appendSlice(app.gpa, ">>> ") catch return;
+        s.log_buf.appendSlice(app.gpa, entry.text) catch return;
+    }
+    s.log_buf.append(app.gpa, 0) catch return;
+    s.log_buf_gen = s.log.generation;
+}
+
+fn copyLogToClipboard(app: *App) void {
+    syncLogBuf(app);
+    const items = app.console.log_buf.items;
+    const text = if (items.len > 1) items[0 .. items.len - 1] else "";
+    if (text.len == 0) return app.inform("Nothing in console log to copy", .{});
+    App.setClipboardText(text) catch |e| return app.fail("Could not copy log: {t}", .{e});
+    app.inform("Copied console log", .{});
 }
 
 fn copyScriptToClipboard(app: *App) void {

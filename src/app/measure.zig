@@ -79,12 +79,15 @@ fn modeSelector(app: *App, last_label: []const u8) void {
     ui.textDisabled("typing a value moves", .{});
     c.igSameLine(0, -1);
     var mode: c_int = @backingInt(app.edit_mode);
+    const mode_before = mode;
     _ = c.igRadioButton_IntPtr("both sides", &mode, @backingInt(geom.Mode.both));
     c.igSameLine(0, -1);
     var buf: [48]u8 = undefined;
     const lbl = ui.printZ(&buf, "{s} side", .{last_label}) catch "last side";
     _ = c.igRadioButton_IntPtr(lbl.ptr, &mode, @backingInt(geom.Mode.last));
-    app.edit_mode = @fromBackingInt(@intCast(mode));
+    if (mode != mode_before) {
+        App.console_mod.runUi(app, .{ .edit_mode = .{ .mode = @fromBackingInt(@intCast(mode)) } });
+    }
     ui.tooltip("Everything bonded to the moved atom, through the bonds that are drawn, moves with it (adjust with \"Hide weaker\" / \"Longest bond\"). Inside rings only the atom itself moves.");
 }
 

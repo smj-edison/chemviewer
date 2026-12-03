@@ -8,6 +8,8 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const geometry = @import("core/geometry.zig");
+const align_data = @import("data/align.zig");
 
 /// 1-based atom index in the public command API (1..=N).
 pub const AtomId = enum(u32) {
@@ -41,6 +43,10 @@ pub const SaveWhat = enum { frame, unsaved, all, range };
 pub const Style = enum { cel, flat, flat_pop, aero, glass, glass_solid };
 pub const Theme = enum { light, dark };
 pub const Backdrop = enum { none, space, cells };
+pub const BondColoring = enum { gradient, element };
+pub const EditMode = geometry.Mode;
+pub const AlignmentRule = align_data.Rule;
+pub const TimeUnit = enum { fs, ps, ns, us, unknown };
 
 pub const Command = union(enum) {
     // File
@@ -70,6 +76,7 @@ pub const Command = union(enum) {
     restore_cuts: struct {},
 
     // Editing
+    edit_mode: struct { mode: EditMode },
     set_distance: struct { i: AtomId, j: AtomId, value: f64 },
     set_angle: struct { i: AtomId, j: AtomId, k: AtomId, value: f64 },
     set_dihedral: struct { i: AtomId, j: AtomId, k: AtomId, l: AtomId, value: f64 },
@@ -87,12 +94,25 @@ pub const Command = union(enum) {
     clear_diff: struct {},
     ref_bonds: struct { on: bool = true },
     overlay: struct { on: bool = true },
+    show_unaligned: struct {},
 
-    // Display & camera
+    // Bonds, display & camera
+    bond_coloring: struct { mode: BondColoring },
+    color_steps: struct { snap: f64 },
+    longest_bond: struct { factor: f64 },
+    hide_weaker: struct { min_character: f64 },
+    reset_bonds: struct {},
     style: struct { name: Style },
     theme: struct { name: Theme },
     backdrop: struct { name: Backdrop },
+    outline: struct { px: f64 },
+    bg_blur: struct { amount: f64 },
+    atom_scale: struct { scale: f64 },
+    bond_radius: struct { radius: f64 },
+    unit_cell: struct { on: bool = true },
     atom_numbers: struct { on: bool = true },
+    element_labels: struct { on: bool = true },
+    reset_display: struct {},
     fit: struct {},
     orbit: struct { dx: f64, dy: f64 },
     pan: struct { dx: f64, dy: f64 },
@@ -100,9 +120,20 @@ pub const Command = union(enum) {
 
     // Data & timeline
     attach_data: struct { path: []const u8 },
+    detach_data: struct { source: []const u8 },
     add_lane: struct { source: []const u8, variable: []const u8 },
+    remove_lane: struct { source: []const u8, variable: []const u8 },
+    lane_dots: struct { source: []const u8, variable: []const u8, on: bool = true },
+    show_energy: struct { on: bool = true },
+    set_time_unit: struct { source: []const u8, unit: TimeUnit },
+    confirm_alignment: struct { source: []const u8 },
+    reset_alignment: struct { source: []const u8 },
+    set_alignment_rule: struct { source: []const u8, rule: AlignmentRule },
+    set_alignment: struct { source: []const u8, offset: f64, frames_per_sample: f64 },
     set_axis: struct { name: []const u8, source: ?[]const u8 = null },
     view_window: struct { start: f64, end: f64 },
+    fit_scales: struct {},
+    reset_scales: struct {},
 
     pub const Tag = std.meta.Tag(Command);
 
@@ -321,6 +352,7 @@ pub fn sampleForTag(tag: Command.Tag) Command {
         .select_all => .{ .select_all = .{} },
         .cut_bond => .{ .cut_bond = .{ .i = AtomId.fromZero(0), .j = AtomId.fromZero(1) } },
         .restore_cuts => .{ .restore_cuts = .{} },
+        .edit_mode => .{ .edit_mode = .{ .mode = .both } },
         .set_distance => .{ .set_distance = .{ .i = AtomId.fromZero(0), .j = AtomId.fromZero(1), .value = 1.85 } },
         .set_angle => .{ .set_angle = .{ .i = AtomId.fromZero(0), .j = AtomId.fromZero(1), .k = AtomId.fromZero(2), .value = 109.5 } },
         .set_dihedral => .{ .set_dihedral = .{ .i = AtomId.fromZero(0), .j = AtomId.fromZero(1), .k = AtomId.fromZero(2), .l = AtomId.fromZero(3), .value = -60.25 } },
@@ -336,18 +368,42 @@ pub fn sampleForTag(tag: Command.Tag) Command {
         .clear_diff => .{ .clear_diff = .{} },
         .ref_bonds => .{ .ref_bonds = .{ .on = false } },
         .overlay => .{ .overlay = .{ .on = true } },
+        .show_unaligned => .{ .show_unaligned = .{} },
+        .bond_coloring => .{ .bond_coloring = .{ .mode = .element } },
+        .color_steps => .{ .color_steps = .{ .snap = 0.5 } },
+        .longest_bond => .{ .longest_bond = .{ .factor = 1.4 } },
+        .hide_weaker => .{ .hide_weaker = .{ .min_character = 0.5 } },
+        .reset_bonds => .{ .reset_bonds = .{} },
         .style => .{ .style = .{ .name = .flat_pop } },
         .theme => .{ .theme = .{ .name = .dark } },
         .backdrop => .{ .backdrop = .{ .name = .cells } },
+        .outline => .{ .outline = .{ .px = 1.5 } },
+        .bg_blur => .{ .bg_blur = .{ .amount = 0.8 } },
+        .atom_scale => .{ .atom_scale = .{ .scale = 1.25 } },
+        .bond_radius => .{ .bond_radius = .{ .radius = 0.12 } },
+        .unit_cell => .{ .unit_cell = .{ .on = false } },
         .atom_numbers => .{ .atom_numbers = .{ .on = false } },
+        .element_labels => .{ .element_labels = .{ .on = false } },
+        .reset_display => .{ .reset_display = .{} },
         .fit => .{ .fit = .{} },
         .orbit => .{ .orbit = .{ .dx = 12.5, .dy = -4.25 } },
         .pan => .{ .pan = .{ .dx = -3.0, .dy = 7.5 } },
         .zoom => .{ .zoom = .{ .steps = 2.0 } },
         .attach_data => .{ .attach_data = .{ .path = "COLVAR" } },
+        .detach_data => .{ .detach_data = .{ .source = "COLVAR" } },
         .add_lane => .{ .add_lane = .{ .source = "COLVAR", .variable = "metad.bias" } },
+        .remove_lane => .{ .remove_lane = .{ .source = "COLVAR", .variable = "metad.bias" } },
+        .lane_dots => .{ .lane_dots = .{ .source = "COLVAR", .variable = "metad.bias", .on = false } },
+        .show_energy => .{ .show_energy = .{ .on = false } },
+        .set_time_unit => .{ .set_time_unit = .{ .source = "COLVAR", .unit = .ps } },
+        .confirm_alignment => .{ .confirm_alignment = .{ .source = "COLVAR" } },
+        .reset_alignment => .{ .reset_alignment = .{ .source = "COLVAR" } },
+        .set_alignment_rule => .{ .set_alignment_rule = .{ .source = "COLVAR", .rule = .energies } },
+        .set_alignment => .{ .set_alignment = .{ .source = "COLVAR", .offset = 0.0, .frames_per_sample = 10.0 } },
         .set_axis => .{ .set_axis = .{ .name = "time", .source = "COLVAR" } },
         .view_window => .{ .view_window = .{ .start = 10.0, .end = 250.5 } },
+        .fit_scales => .{ .fit_scales = .{} },
+        .reset_scales => .{ .reset_scales = .{} },
     };
 }
 
