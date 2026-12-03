@@ -180,7 +180,8 @@ something is picked up.
   Console panel (`` ` ``) echoing UI actions as runnable `cv.*` Python, runtime-loaded
   CPython 3.9+ Stable ABI worker thread (`src/python/`), fast `frame=` queries, and
   CLI `--python`, `--script`, and `--repl` over `stdin`/`stdout` (all 7 tickets under
-  `.scratch/commands-and-console/` resolved). D37 notation lanes and "Find frames" remain.*
+  `.scratch/commands-and-console/` resolved). D37 spec and 6 tickets published under
+  `.scratch/computed-and-find/` (embedded Python DSL for computed variables & Find frames).*
 - [x] Fit to selected.
   *Triage 2026-12-01: small. No new key: F (and Fit to view) fits the selection if
   anything is selected, else the whole structure.*

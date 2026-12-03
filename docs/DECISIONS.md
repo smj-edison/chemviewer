@@ -541,7 +541,7 @@ replace it, and it is remembered.
   go by the bonds drawn, these included, so that what moves together is what looks bonded.
 
 ### D36 — Commands, a console, and Python
-*Decided with the user 2026-12-01, refined 2026-12-02; not yet implemented.* As in FreeCAD,
+*Decided with the user 2026-12-01, refined and implemented 2026-12-02.* As in FreeCAD,
 every user action is a named **command** with arguments, run through one dispatcher, and
 echoed in a **console** (a floating panel like Diff and Data) as a line of Python
 (`cv.select([12, 15])`) with its result or error. Gestures are echoed when they end; camera
@@ -578,15 +578,38 @@ the UI; `cv0 = cv.zero_indexed()` returns a 0-based view without mutating global
 Input recordings (`--record`) stay separate: they reproduce lag, scripts reproduce work.
 LuaJIT was faster to embed but few researchers know it.
 
-### D37 — Measured variables and finding frames
-*Decided with the user 2026-12-01; not yet implemented.* `d(i-j)`, `a(i-j-k)` and
-`t(i-j-k-l)` (Chemcraft's notation; Å and degrees; atoms from 1), and arithmetic between
-them, are variables computed in the background over all frames, from edited atoms where
-there are edits, and stale as D32 says; each can be a lane. They are chemviewer's own, not
-PLUMED's; "Copy as PLUMED" writes the equivalent input. "Find frames" takes conditions in
-the same notation (`d(1-10) < 2.5 and t(1-2-3-4) > 150`); matches are marked on the axis,
-and N / Shift+N go to the next and previous. Centres of mass and coordination numbers
-later.
+### D37 — Computed variables and finding frames (embedded Python DSL)
+*Decided with the user 2026-12-01, refined 2026-12-02; not yet implemented.* Rather than
+inventing a second expression language, computed variables and frame filters use an
+**embedded Python DSL** over the existing CPython runtime (D36), keeping features
+orthogonal. Expressions are valid Python evaluated per frame with lightweight helpers
+in scope: `d(i, j)` (Å), `a(i, j, k)` (degrees), `t(i, j, k, l)` (degrees), `energy`,
+`frame` (1-based; 0-based via `cv.zero_indexed()`), `positions`, `numbers`, `cell`,
+`pbc`, `data(source, variable)`, plus the Console namespace. Callables (`lambda f: ...`)
+receive a `Frame` object exposing the exact same methods/attributes. Scans run directly
+on the Python worker thread against a read-only `Source` + edit snapshot with zero
+per-frame UI round-trips: progressive chunked streaming with progress and Stop from the
+UI, synchronous completion returning values/match indices from scripts.
+
+All data-source paths across the app (`attach_data`, `add_lane`, `data(source, var)`,
+etc.) use strict, unambiguous filesystem semantics: relative paths resolve against the
+directory of the opened file, absolute paths resolve directly, with zero fuzzy basename
+matching. Geometry helpers use raw Cartesian coordinates matching the measurement bar
+and read **edited frames** live (not stale); accessing `energy` or `data(...)` on an
+edited frame dynamically marks that frame's sample **stale** (D32), and editing/undoing
+a frame re-evaluates it immediately. Per-frame `None`/`NaN`/`Inf` is treated as missing
+(gap / `False`); runtime exceptions abort the scan with the exact 1-based frame number
+and Python error.
+
+Computed variables live in a **Computed** section of the Data panel (plus a one-click
+**Plot** button in the measurement bar for 2–4 selected atoms), share the timeline's
+lane stack and monotonic X-axis menu, and string expressions are remembered per
+trajectory (D33; Python callables are session-only). **Find frames** lives in a compact
+`Ctrl+F` panel (Enter to run, history, Whole vs Marked range scope, `"Save matches..."`
+for XYZ/`.traj`), draws coalesced match tick marks on the timeline axis, shows per-lane
+`min`/`max` over matches, and steps with `]` / `[` and `F3` / `Shift+F3` (wrapping around,
+leaving `N` on Atom numbers). General expression-to-PLUMED translation is dropped in
+favour of D38's live PLUMED panel.
 
 ### D38 — Trying out PLUMED input
 *Decided with the user 2026-12-01; not yet implemented.* A PLUMED panel takes input as in

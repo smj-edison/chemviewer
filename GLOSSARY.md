@@ -110,3 +110,9 @@ One named user or script action with its arguments, run through the dispatcher a
 
 **Console**:
 The panel that shows echoed commands, output, and errors, and runs Python on the script thread.
+
+**Computed variable**:
+A per-frame scalar variable evaluated over the trajectory by a Python expression or callable (using the embedded DSL `d`, `a`, `t`, `energy`, `data`, …), plotted in a lane alongside attached sources.
+
+**Match**:
+A frame that satisfies the active Find filter expression, marked on the timeline axis and steppable with `]` / `[` or `F3` / `Shift+F3`.
