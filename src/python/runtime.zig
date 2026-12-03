@@ -27,6 +27,7 @@ pub const Query = union(enum) {
     frame: void,
     frame_count: void,
     selected: void,
+    sources: void,
     positions: struct { frame: ?FrameId = null },
     numbers: struct { frame: ?FrameId = null },
     elements: struct { frame: ?FrameId = null },
