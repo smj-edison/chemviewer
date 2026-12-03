@@ -12,3 +12,8 @@ Read during review. Judgement calls only: formatting and tests are checked by
 - **Logic goes in a headless module**, with its tests, as in `src/edit.zig` and
   `src/playback.zig`. `App.zig` connects modules to SDL and ImGui.
 - **Failure paths have tests**: the state after an error is the state before it.
+- **No Postel's law in our own data layer.** Be tolerant at the boundary with the
+  outside world (magic format detection, consuming messy third-party files), but
+  keep our own data structures, formats, and APIs strict and correct by
+  construction: make invalid states unrepresentable rather than guessing or
+  fuzzy-matching ambiguous identifiers.

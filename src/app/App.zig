@@ -6471,11 +6471,11 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
         \\except TypeError:
         \\    pass
         \\try:
-        \\    cv.add_lane("COLVAR", "nonexistent_col")
+        \\    cv.add_lane("{s}", "nonexistent_col")
         \\    assert False
         \\except ValueError:
         \\    pass
-    , .{ colvar_path, hills_path });
+    , .{ colvar_path, hills_path, colvar_path });
     try runPython(&t, script);
 
     try expect(t.app.diff != null);
@@ -6488,7 +6488,7 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
     try expect(t.app.show_atom_numbers);
     try expectEqual([2]usize{ 0, 2 }, t.app.timeline.range.?);
 
-    // Wait for attached COLVAR + HILLS background readers, then test source-keyed add_lane and set_axis.
+    // Wait for attached COLVAR + HILLS background readers, then test canonical-path add_lane and set_axis.
     for (t.app.data.sources.items) |a| {
         while (true) {
             a.lock();
@@ -6498,10 +6498,17 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
             try TestApp.io.sleep(.fromMilliseconds(1), .awake);
         }
     }
-    try runPython(&t,
-        \\cv.add_lane("COLVAR", "d1")
-        \\cv.add_lane("HILLS", "d1")
-        \\cv.set_axis("time", source="HILLS")
+    var lane_buf: [2048]u8 = undefined;
+    const lane_script = try std.fmt.bufPrint(&lane_buf,
+        \\# Bare basenames are NOT accepted (no fuzzy matching).
+        \\try:
+        \\    cv.add_lane("HILLS", "d1")
+        \\    assert False
+        \\except ValueError:
+        \\    pass
+        \\cv.add_lane("{s}", "d1")
+        \\cv.add_lane("{s}", "d1")
+        \\cv.set_axis("time", source="{s}")
         \\try:
         \\    cv.set_axis("time")  # variable axis requires source=
         \\    assert False
@@ -6509,7 +6516,8 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
         \\    pass
         \\cv.clear_range()
         \\cv.clear_diff()
-    );
+    , .{ colvar_path, hills_path, hills_path });
+    try runPython(&t, lane_script);
     try expectEqual(@as(usize, 2), t.app.data.lanes.items.len);
     try expect(t.app.data.lanes.items[0].source != t.app.data.lanes.items[1].source);
     try expect(t.app.data.axis != null and t.app.data.axis.? == .variable);
@@ -6517,11 +6525,9 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
     try expect(t.app.timeline.range == null);
     try expect(t.app.diff == null);
 
-    // Attaching a second file with the same basename makes "COLVAR" ambiguous until full path is given.
+    // A second COLVAR in another directory has its own distinct canonical path — never ambiguous.
     var amb_buf: [1024]u8 = undefined;
-    const amb_script = try std.fmt.bufPrint(&amb_buf,
-        \\cv.attach_data("{s}")
-    , .{alt_colvar_path});
+    const amb_script = try std.fmt.bufPrint(&amb_buf, "cv.attach_data(\"{s}\")", .{alt_colvar_path});
     try runPython(&t, amb_script);
     for (t.app.data.sources.items) |a| {
         while (true) {
@@ -6532,16 +6538,8 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
             try TestApp.io.sleep(.fromMilliseconds(1), .awake);
         }
     }
-    const alt_full = t.app.data.sources.items[2].path;
-    const amb_check = try std.fmt.bufPrint(&amb_buf,
-        \\try:
-        \\    cv.add_lane("COLVAR", "bias")
-        \\    assert False
-        \\except ValueError:
-        \\    pass
-        \\cv.add_lane("{s}", "bias")
-    , .{alt_full});
-    try runPython(&t, amb_check);
+    const alt_check = try std.fmt.bufPrint(&amb_buf, "cv.add_lane(\"{s}\", \"bias\")", .{alt_colvar_path});
+    try runPython(&t, alt_check);
     try expectEqual(@as(usize, 3), t.app.data.lanes.items.len);
     try expectEqual(t.app.data.sources.items[2], t.app.data.lanes.items[2].source);
 }

@@ -159,46 +159,26 @@ pub const State = struct {
         }
     }
 
-    pub const SourceLookup = union(enum) {
-        found: *Attached,
-        not_found,
-        ambiguous,
-    };
+    pub const ColumnError = error{ SourceNotFound, ColumnNotFound, OutOfMemory };
 
-    pub const ColumnError = error{ SourceNotFound, AmbiguousSource, ColumnNotFound, OutOfMemory };
-
-    /// Shortest unambiguous identifier for `target` among currently attached sources:
-    /// its basename when unique, else its full path.
-    pub fn sourceLabel(s: *const State, target: *const Attached) []const u8 {
-        const base = std.fs.path.basename(target.path);
+    /// Resolve an attached source strictly by canonical path (exact match against
+    /// `a.path`, or canonicalizing `path` the same way `add()` does). No fuzzy
+    /// basename matching.
+    pub fn findSource(s: *const State, io: Io, gpa: std.mem.Allocator, path: []const u8) ?*Attached {
         for (s.sources.items) |a| {
-            if (a != target and std.mem.eql(u8, std.fs.path.basename(a.path), base)) return target.path;
+            if (std.mem.eql(u8, a.path, path)) return a;
         }
-        return base;
+        const full: [:0]u8 = Io.Dir.cwd().realPathFileAlloc(io, path, gpa) catch return null;
+        defer gpa.free(full);
+        for (s.sources.items) |a| {
+            if (std.mem.eql(u8, a.path, full)) return a;
+        }
+        return null;
     }
 
-    /// Resolve an attached source by exact path, or by unique basename.
-    pub fn findSource(s: *const State, query: []const u8) SourceLookup {
-        for (s.sources.items) |a| {
-            if (std.mem.eql(u8, a.path, query)) return .{ .found = a };
-        }
-        var matched: ?*Attached = null;
-        for (s.sources.items) |a| {
-            if (std.mem.eql(u8, std.fs.path.basename(a.path), query)) {
-                if (matched != null) return .ambiguous;
-                matched = a;
-            }
-        }
-        return if (matched) |m| .{ .found = m } else .not_found;
-    }
-
-    /// Add a lane for `variable` in a specific attached `source`.
-    pub fn addLaneFrom(s: *State, gpa: std.mem.Allocator, source_query: []const u8, variable: []const u8) ColumnError!void {
-        const a = switch (s.findSource(source_query)) {
-            .found => |src| src,
-            .not_found => return error.SourceNotFound,
-            .ambiguous => return error.AmbiguousSource,
-        };
+    /// Add a lane for `variable` in a specific attached `source` (identified by path).
+    pub fn addLaneFrom(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8, variable: []const u8) ColumnError!void {
+        const a = s.findSource(io, gpa, source_path) orelse return error.SourceNotFound;
         const col_idx: usize = blk: {
             a.lock();
             defer a.unlock();
@@ -210,13 +190,9 @@ pub const State = struct {
         if (s.laneOf(a, col_idx) == null) try s.toggleLane(gpa, a, col_idx);
     }
 
-    /// Choose `variable` in a specific attached `source` as the timeline axis.
-    pub fn chooseAxisFrom(s: *State, source_query: []const u8, variable: []const u8) error{ SourceNotFound, AmbiguousSource, ColumnNotFound }!void {
-        const a = switch (s.findSource(source_query)) {
-            .found => |src| src,
-            .not_found => return error.SourceNotFound,
-            .ambiguous => return error.AmbiguousSource,
-        };
+    /// Choose `variable` in a specific attached `source` (identified by path) as the axis.
+    pub fn chooseAxisFrom(s: *State, io: Io, gpa: std.mem.Allocator, source_path: []const u8, variable: []const u8) error{ SourceNotFound, ColumnNotFound }!void {
+        const a = s.findSource(io, gpa, source_path) orelse return error.SourceNotFound;
         const col_idx: usize = blk: {
             a.lock();
             defer a.unlock();
@@ -769,7 +745,7 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
             app.fail("Could not show {s}: {t}", .{ name, e });
             return;
         };
-        if (on) console_mod.echoUi(app, .{ .add_lane = .{ .source = s.sourceLabel(a), .variable = a.table.columns[k].name } }, false);
+        if (on) console_mod.echoUi(app, .{ .add_lane = .{ .source = a.path, .variable = a.table.columns[k].name } }, false);
     }
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());

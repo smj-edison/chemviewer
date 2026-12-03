@@ -717,9 +717,8 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             return py.Reply.okNone();
         },
         .add_lane => |al| {
-            app.data.addLaneFrom(app.gpa, al.source, al.variable) catch |e| switch (e) {
-                error.SourceNotFound => return errReply(app, .value, "No attached data source named '{s}'", .{al.source}),
-                error.AmbiguousSource => return errReply(app, .value, "Multiple attached sources match '{s}'; pass the full path", .{al.source}),
+            app.data.addLaneFrom(app.io, app.gpa, al.source, al.variable) catch |e| switch (e) {
+                error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{al.source}),
                 error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ al.variable, al.source }),
                 error.OutOfMemory => return errReply(app, .runtime, "add_lane failed: OutOfMemory", .{}),
             };
@@ -727,9 +726,8 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
         .set_axis => |sa| {
             if (sa.source) |src| {
-                app.data.chooseAxisFrom(src, sa.name) catch |e| switch (e) {
-                    error.SourceNotFound => return errReply(app, .value, "No attached data source named '{s}'", .{src}),
-                    error.AmbiguousSource => return errReply(app, .value, "Multiple attached sources match '{s}'; pass the full path", .{src}),
+                app.data.chooseAxisFrom(app.io, app.gpa, src, sa.name) catch |e| switch (e) {
+                    error.SourceNotFound => return errReply(app, .value, "No attached data source at '{s}'", .{src}),
                     error.ColumnNotFound => return errReply(app, .value, "No variable named '{s}' in '{s}'", .{ sa.name, src }),
                 };
                 return py.Reply.okNone();
