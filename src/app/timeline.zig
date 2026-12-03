@@ -6,6 +6,7 @@ const ui = @import("ui.zig");
 const App = @import("App.zig");
 const measure = @import("measure.zig");
 const plot = @import("plot.zig");
+const data_mod = @import("data.zig");
 
 pub fn height(app: *App) f32 {
     const style = c.igGetStyle();
@@ -147,7 +148,7 @@ pub fn draw(app: *App, h: f32) void {
     }
     c.igEndDisabled();
     c.igSameLine(0, -1);
-    if (c.igButton("+ Data", ui.v2(0, 0))) app.data.show_panel = !app.data.show_panel;
+    if (c.igButton("+ Data", ui.v2(0, 0))) data_mod.togglePanel(app);
     ui.tooltip("Plot data from other files: PLUMED, MD logs, or any file with named variables. Files can be dropped on the window, too.");
 
     plot.draw(app, d);

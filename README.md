@@ -18,8 +18,9 @@ ImGui (via cimgui) doing the heavy lifting.
   and one that only goes one way, such as the time, can be the axis (the button at its left end). Gaussian IRCs
   open at their highest point, with the reaction coordinate as the axis.
   Opening a trajectory again brings back its data, positions, lanes, axis and
-  view (kept in chemviewer's own config, never beside your files); data files
-  beside it are offered once. F5 reloads the file and its data.
+  view (kept in chemviewer's own config, never beside your files); unattached data files
+  beside it are rescanned and offered in the Data panel on open, F5 reload, and when
+  opening `+ Data`. F5 reloads the file and its data.
   Large trajectories are streamed from disk with background prefetch.
   **Lock rotation** (next to Loop) turns the view with each frame so a
   tumbling structure keeps its orientation: every frame is superposed onto

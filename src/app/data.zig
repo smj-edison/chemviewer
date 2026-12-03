@@ -306,9 +306,28 @@ fn offerFolder(app: *App, path: []const u8) bool {
     return true;
 }
 
+/// Toggle the Data panel; when opening it manually, rescan beside the open
+/// trajectory so current unattached companion files appear immediately.
+pub fn togglePanel(app: *App) void {
+    app.data.show_panel = !app.data.show_panel;
+    if (app.data.show_panel) rescanBeside(app);
+}
+
+/// Rescan the open trajectory's folder for currently unattached companion data
+/// files without changing `show_panel`.
+pub fn rescanBeside(app: *App) void {
+    const d = app.doc orelse return;
+    const path = d.remembered_as orelse d.path;
+    lookBesideInner(app, path, false);
+}
+
 /// Offer the data files in the trajectory's folder that aren't attached, in the Data
 /// panel, which opens for them.
 pub fn lookBeside(app: *App, trajectory: []const u8) void {
+    lookBesideInner(app, trajectory, true);
+}
+
+fn lookBesideInner(app: *App, trajectory: []const u8, open_if_found: bool) void {
     const s = &app.data;
     const folder = std.fs.path.dirname(trajectory) orelse ".";
     var dir = Io.Dir.cwd().openDir(app.io, folder, .{ .iterate = true }) catch return;
@@ -320,13 +339,17 @@ pub fn lookBeside(app: *App, trajectory: []const u8) void {
         found.deinit(app.gpa);
         return;
     };
-    if (found.items.len == 0) return found.deinit(app.gpa);
+    if (found.items.len == 0) {
+        found.deinit(app.gpa);
+        if (s.found_beside) s.clearOffered(app.gpa);
+        return;
+    }
     s.clearOffered(app.gpa);
     s.offered.deinit(app.gpa);
     s.offered = found;
     s.offered_beside = true;
     s.found_beside = true;
-    s.show_panel = true;
+    if (open_if_found) s.show_panel = true;
 }
 
 /// Not a whole disk, if someone drops that.

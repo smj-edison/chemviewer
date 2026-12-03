@@ -6652,20 +6652,31 @@ test "cv.open offer_data kwarg controls Data panel auto-open when companion file
     try expectEqual(@as(usize, 1), t.app.data.offered.items.len);
 
     // 3. After closing (saving offered=true in recall), reopening with default offer_data=None
-    //    respects D33 (does not re-offer), while offer_data=True explicitly re-offers and opens it.
+    //    rescans the folder and still offers unattached files (deferring to current disk state).
     t.app.data.show_panel = false;
     t.app.closeDocument();
     var buf2: [512]u8 = undefined;
     const s_default = try std.fmt.bufPrint(&buf2, "cv.open(\"{s}\", discard=True)", .{run_path});
     try runPython(&t, s_default);
-    try expect(!t.app.data.show_panel);
-    try expectEqual(@as(usize, 0), t.app.data.offered.items.len);
-
-    try runPython(&t, s_true);
     try expect(t.app.data.show_panel);
     try expectEqual(@as(usize, 1), t.app.data.offered.items.len);
 
-    // 4. offer_data=True when NO companion data files exist does NOT open the Data panel.
+    // 4. Manually opening the Data panel (`+ Data`) rescans beside the trajectory: picks up
+    //    newly created files and drops files that moved out of the folder.
+    t.app.data.show_panel = false;
+    try f.table("HILLS", "time height");
+    data_mod.togglePanel(&t.app);
+    try expect(t.app.data.show_panel);
+    try expectEqual(@as(usize, 2), t.app.data.offered.items.len);
+
+    t.app.data.show_panel = false;
+    try f.tmp.dir.deleteFile(TestApp.io, "COLVAR");
+    try f.tmp.dir.deleteFile(TestApp.io, "HILLS");
+    data_mod.togglePanel(&t.app);
+    try expect(t.app.data.show_panel);
+    try expectEqual(@as(usize, 0), t.app.data.offered.items.len);
+
+    // 5. offer_data=True when NO companion data files exist does NOT open the Data panel.
     t.app.data.show_panel = false;
     try runPython(&t, "cv.open(\"src/testdata/ethanol.traj\", discard=True, offer_data=True)");
     try expect(!t.app.data.show_panel);

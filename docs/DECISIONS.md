@@ -463,7 +463,14 @@ Opening the trajectory again brings it back. A file that is gone keeps its place
 plots and its axis in the Data panel, with Locate... and Forget. One that changed, or
 one located in its place, is marked and its position is unconfirmed again. Columns
 that no longer exist are named in the bar. Data files beside a trajectory are offered
-once, in the bar while nothing is selected, and never attached by themselves.
+in the Data panel (never attached by themselves).
+
+*Revised 2026-12-02:* Companion data files beside a trajectory are always rescanned on
+every file open, `F5` reload, and when manually opening the Data panel (`+ Data`),
+deferring to the current files on disk rather than offering only once, since research
+folders change frequently. Already-attached files are excluded so the panel stays
+quiet once everything in the folder is attached; scripts can pass `offer_data=False`
+to `cv.open()` to suppress auto-opening.
 
 Reload (F5) reads the trajectory and its data again, through the question about
 unsaved edits, and keeps the frame. Unlike opening again, what was confirmed stays

@@ -143,7 +143,8 @@ pub fn opened(app: *App) void {
 /// Like `opened`, with an explicit override for scanning companion data files
 /// beside the trajectory: `true` always scans and opens the Data panel if any
 /// unattached data files are detected, `false` skips scanning, and `null`
-/// follows the D33 default (scan once per trajectory when recall is enabled).
+/// scans on every interactive open (when recall/keeper is active), deferring to
+/// the current files on disk rather than suppressing future scans.
 pub fn openedWith(app: *App, offer_data: ?bool) void {
     const d = app.doc orelse return;
     const path = d.remembered_as orelse d.path;
@@ -158,7 +159,7 @@ pub fn openedWith(app: *App, offer_data: ?bool) void {
     const should_offer = if (offer_data) |explicit|
         explicit
     else
-        app.keeper != null and !app.data.offered_beside;
+        app.keeper != null;
     if (should_offer) data_mod.lookBeside(app, path);
 }
 
@@ -175,6 +176,7 @@ pub fn reload(app: *App) void {
     // It says why not.
     if (!app.openFileAs(path)) return;
     restore(app, entry, .reload);
+    if (app.keeper != null) data_mod.lookBeside(app, path);
     app.setFrame(@min(frame, app.doc.?.frameCount() - 1));
 }
 
