@@ -7078,3 +7078,247 @@ test "D37 Ticket 01: document-relative paths across all data commands, strict re
     defer TestApp.gpa.free(want_unsaved_echo);
     try std.testing.expectEqualStrings(want_unsaved_echo, t.app.console.log.entries.items[0].text);
 }
+
+test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, zero_indexed, data(), staleness, errors, and cancel" {
+    const scan = @import("../python/scan.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const traj_xyz =
+        \\4
+        \\energy=-10.5
+        \\C 0.0 0.0 0.0
+        \\C 1.5 0.0 0.0
+        \\C 2.5 1.0 0.0
+        \\C 2.5 1.0 1.5
+        \\4
+        \\energy=-9.25
+        \\C 0.0 0.0 0.0
+        \\C 2.0 0.0 0.0
+        \\C 3.0 1.2 0.0
+        \\C 3.0 1.2 1.8
+        \\4
+        \\energy=-8.0
+        \\C 0.0 0.0 0.0
+        \\C 2.5 0.0 0.0
+        \\C 3.2 1.5 0.0
+        \\C 3.2 1.5 -1.4
+        \\4
+        \\energy=-7.5
+        \\C 0.0 0.0 0.0
+        \\C 3.0 0.0 0.0
+        \\C 4.0 1.8 0.0
+        \\C 4.0 1.8 2.0
+        \\
+    ;
+    const colvar =
+        \\#! FIELDS time cv1
+        \\0.0 10.0
+        \\1.0 20.0
+        \\2.0 30.0
+        \\3.0 40.0
+        \\
+    ;
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "traj.xyz", .data = traj_xyz });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "COLVAR", .data = colvar });
+
+    var rel_buf: [256]u8 = undefined;
+    const traj_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, try std.fmt.bufPrint(&rel_buf, ".zig-cache/tmp/{s}/traj.xyz", .{&tmp.sub_path}), TestApp.gpa);
+    defer TestApp.gpa.free(traj_abs);
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+
+    // Open trajectory, attach COLVAR by document-relative path, and capture cv.distance/angle/dihedral reference values in Console globals.
+    var script_buf: [4096]u8 = undefined;
+    const setup_py = try std.fmt.bufPrint(&script_buf,
+        \\cv.open("{s}", discard=True, offer_data=False)
+        \\cv.attach_data("COLVAR")
+        \\cv0 = cv.zero_indexed()
+        \\ref_d = [cv.distance(1, 2, frame=k) for k in range(1, 5)]
+        \\ref_a = [cv.angle(1, 2, 3, frame=k) for k in range(1, 5)]
+        \\ref_t = [cv.dihedral(1, 2, 3, 4, frame=k) for k in range(1, 5)]
+        \\ref_d0 = [cv0.distance(0, 1, frame=k) for k in range(0, 4)]
+        \\bias_k = 2.5
+        \\def custom_fn(f):
+        \\    return f.d(1, 2) * bias_k + f.data("COLVAR", "cv1")
+    , .{traj_abs});
+    try runPython(&t, setup_py);
+    try readAll(&t.app);
+
+    const rt = t.app.console.runtime.?;
+    const doc = &t.app.doc.?;
+
+    // Helper to collect scalar scan chunks into owned slices.
+    const ScalarCollect = struct {
+        gpa: Allocator,
+        vals: std.ArrayList(f64) = .empty,
+        stale: std.ArrayList(bool) = .empty,
+        fn deinit(self: *@This()) void {
+            self.vals.deinit(self.gpa);
+            self.stale.deinit(self.gpa);
+        }
+        fn onChunk(ctx: ?*anyopaque, ch: scan.ScalarChunk) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.vals.appendSlice(self.gpa, ch.values) catch @panic("oom");
+            self.stale.appendSlice(self.gpa, ch.stale) catch @panic("oom");
+        }
+    };
+
+    // 1. Capture snapshot and verify bit-exact parity of d/a/t with cv.distance/angle/dihedral + zero_indexed + Console globals + data().
+    {
+        var snap = try scan.ScanSnapshot.capture(TestApp.gpa, data_mod.docPath(&t.app), doc.source, &t.app.session, t.app.data.sources.items);
+        defer snap.deinit(TestApp.gpa);
+
+        // Compare d(1,2) vs ref_d[frame - 1], a(1,2,3) vs ref_a[frame - 1], t(1,2,3,4) vs ref_t[frame - 1] inside Python!
+        var diff_col: ScalarCollect = .{ .gpa = TestApp.gpa };
+        defer diff_col.deinit();
+        var out = rt.scanScalar(
+            &snap,
+            .{ .expr = "abs(d(1, 2) - ref_d[frame - 1]) + abs(a(1, 2, 3) - ref_a[frame - 1]) + abs(t(1, 2, 3, 4) - ref_t[frame - 1])" },
+            .{ .chunk_size = 2 },
+            .{ .ctx = &diff_col, .on_chunk = ScalarCollect.onChunk },
+        );
+        defer out.deinit(TestApp.gpa);
+        try expectEqual(scan.ScanOutcome.done, out);
+        try expectEqual(@as(usize, 4), diff_col.vals.items.len);
+        for (diff_col.vals.items, diff_col.stale.items) |err_sum, st| {
+            try std.testing.expectApproxEqAbs(@as(f64, 0.0), err_sum, 1e-12);
+            try expect(!st);
+        }
+
+        // Verify zero_indexed parity with cv.zero_indexed().distance(0, 1, frame=k).
+        var z_col: ScalarCollect = .{ .gpa = TestApp.gpa };
+        defer z_col.deinit();
+        var z_out = rt.scanScalar(
+            &snap,
+            .{ .expr = "abs(d(0, 1) - ref_d0[frame])" },
+            .{ .zero_indexed = true },
+            .{ .ctx = &z_col, .on_chunk = ScalarCollect.onChunk },
+        );
+        defer z_out.deinit(TestApp.gpa);
+        try expectEqual(scan.ScanOutcome.done, z_out);
+        for (z_col.vals.items) |e| try std.testing.expectApproxEqAbs(@as(f64, 0.0), e, 1e-12);
+
+        // Verify callable from Console namespace + data("COLVAR", "cv1") + Console global bias_k.
+        const env = rt.scanEnvLocked().?;
+        const gs = env.abi.PyGILState_Ensure();
+        const py_fn = env.abi.PyDict_GetItemString(env.user_ns, "custom_fn").?;
+        env.abi.incRef(py_fn);
+        env.abi.PyGILState_Release(gs);
+        defer {
+            const gs2 = env.abi.PyGILState_Ensure();
+            env.abi.decRef(py_fn);
+            env.abi.PyGILState_Release(gs2);
+        }
+        var fn_col: ScalarCollect = .{ .gpa = TestApp.gpa };
+        defer fn_col.deinit();
+        var fn_out = rt.scanScalar(&snap, .{ .callable = py_fn }, .{}, .{ .ctx = &fn_col, .on_chunk = ScalarCollect.onChunk });
+        defer fn_out.deinit(TestApp.gpa);
+        try expectEqual(scan.ScanOutcome.done, fn_out);
+        // Frame 0: 1.5*2.5 + 10 = 13.75; Frame 1: 2.0*2.5 + 20 = 25.0; Frame 2: 2.5*2.5 + 30 = 36.25; Frame 3: 3.0*2.5 + 40 = 47.5
+        try std.testing.expectApproxEqAbs(@as(f64, 13.75), fn_col.vals.items[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 25.0), fn_col.vals.items[1], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 36.25), fn_col.vals.items[2], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 47.5), fn_col.vals.items[3], 1e-6);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, false, false }, fn_col.stale.items);
+    }
+
+    // 2. Edit frame 2 (0-based 1) via cv.goto(2) + cv.set_distance(1, 2, 4.2) and verify live geometry vs dynamic staleness!
+    try runPython(&t, "cv.goto(2)\ncv.set_distance(1, 2, 4.2)");
+    {
+        var single = try scan.ScanSnapshot.captureSingleFrame(TestApp.gpa, data_mod.docPath(&t.app), doc.source, 1, &t.app.session, t.app.data.sources.items);
+        defer single.deinit(TestApp.gpa);
+
+        var r_dist = rt.evalScalarFrame(&single, .{ .expr = "d(1, 2)" }, 1, false);
+        defer r_dist.deinit(TestApp.gpa);
+        try std.testing.expectApproxEqAbs(@as(f64, 4.2), r_dist.ok.value, 1e-5);
+        try expect(!r_dist.ok.stale);
+
+        var r_energy = rt.evalScalarFrame(&single, .{ .expr = "energy" }, 1, false);
+        defer r_energy.deinit(TestApp.gpa);
+        try std.testing.expectApproxEqAbs(@as(f64, -9.25), r_energy.ok.value, 1e-9);
+        try expect(r_energy.ok.stale);
+
+        var r_data = rt.evalScalarFrame(&single, .{ .expr = "data('COLVAR', 'cv1')" }, 1, false);
+        defer r_data.deinit(TestApp.gpa);
+        try std.testing.expectApproxEqAbs(@as(f64, 20.0), r_data.ok.value, 1e-9);
+        try expect(r_data.ok.stale);
+
+        var r_find = rt.evalBoolFrame(&single, .{ .expr = "d(1, 2) > 4.0" }, 1, false);
+        defer r_find.deinit(TestApp.gpa);
+        try expectEqual(scan.BoolSample{ .matched = true, .stale = false }, r_find.ok);
+    }
+
+    // 3. Undo edit -> single-frame re-eval sees original distance (2.0) and stale == false on energy/data again!
+    try runPython(&t, "cv.undo()");
+    {
+        var single = try scan.ScanSnapshot.captureSingleFrame(TestApp.gpa, data_mod.docPath(&t.app), doc.source, 1, &t.app.session, t.app.data.sources.items);
+        defer single.deinit(TestApp.gpa);
+
+        var r_dist = rt.evalScalarFrame(&single, .{ .expr = "d(1, 2)" }, 1, false);
+        defer r_dist.deinit(TestApp.gpa);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), r_dist.ok.value, 1e-6);
+        try expect(!r_dist.ok.stale);
+
+        var r_energy = rt.evalScalarFrame(&single, .{ .expr = "energy" }, 1, false);
+        defer r_energy.deinit(TestApp.gpa);
+        try std.testing.expectApproxEqAbs(@as(f64, -9.25), r_energy.ok.value, 1e-9);
+        try expect(!r_energy.ok.stale);
+    }
+
+    // 4. Redo + revert_frame -> stale clears cleanly, plus verify missing values, strict error abort, and cancellation.
+    try runPython(&t, "cv.redo()\ncv.revert_frame()");
+    {
+        var snap = try scan.ScanSnapshot.capture(TestApp.gpa, data_mod.docPath(&t.app), doc.source, &t.app.session, t.app.data.sources.items);
+        defer snap.deinit(TestApp.gpa);
+
+        var r_energy = rt.evalScalarFrame(&snap, .{ .expr = "energy" }, 1, false);
+        defer r_energy.deinit(TestApp.gpa);
+        try expect(!r_energy.ok.stale);
+
+        // Missing values (None / NaN / Inf) in bool scan -> false; valid frame 4 -> matched!
+        const BoolCollect = struct {
+            gpa: Allocator,
+            matches: std.ArrayList(usize) = .empty,
+            fn deinit(self: *@This()) void {
+                self.matches.deinit(self.gpa);
+            }
+            fn onChunk(ctx: ?*anyopaque, ch: scan.BoolChunk) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.matches.appendSlice(self.gpa, ch.matches) catch @panic("oom");
+            }
+        };
+        var bcol: BoolCollect = .{ .gpa = TestApp.gpa };
+        defer bcol.deinit();
+        var bout = rt.scanBool(
+            &snap,
+            .{ .expr = "None if frame == 1 else (float('nan') if frame == 2 else (float('inf') if frame == 3 else True))" },
+            .{},
+            .{ .ctx = &bcol, .on_chunk = BoolCollect.onChunk },
+        );
+        defer bout.deinit(TestApp.gpa);
+        try expectEqual(scan.ScanOutcome.done, bout);
+        try std.testing.expectEqualSlices(usize, &.{3}, bcol.matches.items);
+
+        // Strict error abort with exact 1-based frame number.
+        var err_col: ScalarCollect = .{ .gpa = TestApp.gpa };
+        defer err_col.deinit();
+        var err_out = rt.scanScalar(&snap, .{ .expr = "d(1, 99) if frame == 3 else d(1, 2)" }, .{}, .{ .ctx = &err_col, .on_chunk = ScalarCollect.onChunk });
+        defer err_out.deinit(TestApp.gpa);
+        try expect(err_out == .failed);
+        try expectEqual(@as(?usize, 2), err_out.failed.frame_index);
+        const msg = try err_out.failed.formatUser(TestApp.gpa);
+        defer TestApp.gpa.free(msg);
+        try expect(std.mem.startsWith(u8, msg, "Frame 3: IndexError"));
+
+        // Pre-cancelled scan exits immediately without evaluating frames.
+        var cancel = std.atomic.Value(bool).init(true);
+        var cancel_col: ScalarCollect = .{ .gpa = TestApp.gpa };
+        defer cancel_col.deinit();
+        var c_out = rt.scanScalar(&snap, .{ .expr = "1 / 0" }, .{ .cancel = &cancel }, .{ .ctx = &cancel_col, .on_chunk = ScalarCollect.onChunk });
+        defer c_out.deinit(TestApp.gpa);
+        try expectEqual(scan.ScanOutcome.cancelled, c_out);
+        try expectEqual(@as(usize, 0), cancel_col.vals.items.len);
+    }
+}

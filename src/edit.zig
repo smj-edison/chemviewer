@@ -229,6 +229,41 @@ pub const EditSession = struct {
         return if (h.edited) |e| e.frame else h.file;
     }
 
+    /// The file frame's energy for a frame held by the session, or null if not held
+    /// or the file frame had no energy.
+    pub fn fileEnergy(s: *const EditSession, index: usize) ?f64 {
+        const h = s.frames.getPtr(index) orelse return null;
+        return h.file.energy;
+    }
+
+    pub const EditedSnapshot = struct {
+        index: usize,
+        frame: Frame,
+        file_energy: ?f64,
+    };
+
+    /// Clone every currently edited frame along with its original file frame's energy
+    /// for off-thread scanning. Caller owns the returned slice and each `frame`.
+    pub fn cloneEdited(s: *const EditSession, gpa: Allocator) Allocator.Error![]EditedSnapshot {
+        var list: std.ArrayList(EditedSnapshot) = .empty;
+        errdefer {
+            for (list.items) |*e| e.frame.deinit(gpa);
+            list.deinit(gpa);
+        }
+        var it = s.frames.iterator();
+        while (it.next()) |entry| {
+            const ed = entry.value_ptr.edited orelse continue;
+            var cloned = try ed.frame.clone(gpa);
+            errdefer cloned.deinit(gpa);
+            try list.append(gpa, .{
+                .index = entry.key_ptr.*,
+                .frame = cloned,
+                .file_energy = entry.value_ptr.file.energy,
+            });
+        }
+        return list.toOwnedSlice(gpa);
+    }
+
     /// Where each current atom of frame `index` comes from: its number in the
     /// file, or an id of its own if it was pasted. Ascending. Null while atoms
     /// are numbered as in the file. Valid until the session changes.
@@ -940,4 +975,27 @@ test "running out of memory in an edit or revert leaves the frame as it was" {
         }
     }.run;
     try testing.checkAllAllocationFailures(test_gpa, run, .{});
+}
+
+test "cloneEdited and fileEnergy expose edited atoms with original file energy" {
+    var t: TestSession = try .init();
+    defer t.deinit();
+    try t.moveTo(2, 4.5);
+    try t.moveTo(5, 9.0);
+    try t.revert(5);
+
+    // Frame 2 is edited (energy dropped on edited frame, original file energy preserved).
+    try testing.expectEqual(@as(?f64, -7), t.s.fileEnergy(2));
+    try testing.expectEqual(@as(?f64, null), t.s.fileEnergy(99));
+
+    const snap = try t.s.cloneEdited(test_gpa);
+    defer {
+        for (snap) |*e| e.frame.deinit(test_gpa);
+        test_gpa.free(snap);
+    }
+    try testing.expectEqual(@as(usize, 1), snap.len);
+    try testing.expectEqual(@as(usize, 2), snap[0].index);
+    try testing.expectEqual(@as(f32, 4.5), snap[0].frame.positions[0][0]);
+    try testing.expectEqual(@as(?f64, null), snap[0].frame.energy);
+    try testing.expectEqual(@as(?f64, -7), snap[0].file_energy);
 }

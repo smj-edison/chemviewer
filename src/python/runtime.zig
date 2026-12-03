@@ -18,6 +18,7 @@ const Command = commands.Command;
 const AtomId = commands.AtomId;
 const FrameId = commands.FrameId;
 const abi_mod = @import("abi.zig");
+pub const scan = @import("scan.zig");
 const Abi = abi_mod.Abi;
 const PyObject = abi_mod.PyObject;
 const PyMethodDef = abi_mod.PyMethodDef;
@@ -198,12 +199,16 @@ pub const Runtime = struct {
     job_cond: Io.Condition = .init,
     done_cond: Io.Condition = .init,
     reply_cond: Io.Condition = .init,
+    scan_cond: Io.Condition = .init,
 
     worker: ?Io.Future(void) = null,
     ready: bool = false,
     init_ok: bool = false,
     stopping: bool = false,
+    stopping_atomic: std.atomic.Value(bool) = .init(false),
     worker_tid: std.atomic.Value(c_ulong) = .init(0),
+    active_scans: usize = 0,
+    scan_env: ?scan.ScanEnv = null,
 
     /// Pending Python snippet submitted to the worker thread.
     pending_job: ?Job = null,
@@ -258,6 +263,7 @@ pub const Runtime = struct {
     /// Permanently mark this Runtime as shutting down so no new jobs can be
     /// submitted and any threads waiting on `waitIdle` or `roundTripUi` wake up.
     pub fn beginShutdown(rt: *Runtime) void {
+        rt.stopping_atomic.store(true, .release);
         {
             rt.mutex.lockUncancelable(rt.io);
             defer rt.mutex.unlock(rt.io);
@@ -266,6 +272,7 @@ pub const Runtime = struct {
             rt.job_cond.broadcast(rt.io);
             rt.done_cond.broadcast(rt.io);
             rt.reply_cond.broadcast(rt.io);
+            rt.scan_cond.broadcast(rt.io);
         }
         const tid = rt.worker_tid.load(.acquire);
         if (tid != 0) {
@@ -396,6 +403,103 @@ pub const Runtime = struct {
         rt.output_queue.clearRetainingCapacity();
     }
 
+    /// Borrowed `ScanEnv` for callers ALREADY holding the CPython GIL (e.g. worker-thread
+    /// synchronous `cv.add_variable` / `cv.find` wrappers). Returns null if Runtime is stopping.
+    pub fn scanEnvLocked(rt: *Runtime) ?scan.ScanEnv {
+        rt.mutex.lockUncancelable(rt.io);
+        defer rt.mutex.unlock(rt.io);
+        if (rt.stopping or !rt.init_ok) return null;
+        return rt.scan_env;
+    }
+
+    fn beginScan(rt: *Runtime) ?scan.ScanEnv {
+        rt.mutex.lockUncancelable(rt.io);
+        defer rt.mutex.unlock(rt.io);
+        if (rt.stopping or !rt.init_ok) return null;
+        const env = rt.scan_env orelse return null;
+        rt.active_scans += 1;
+        return env;
+    }
+
+    fn endScan(rt: *Runtime) void {
+        rt.mutex.lockUncancelable(rt.io);
+        defer rt.mutex.unlock(rt.io);
+        rt.active_scans -= 1;
+        if (rt.active_scans == 0) rt.scan_cond.broadcast(rt.io);
+    }
+
+    /// Run a chunked scalar scan on the calling thread (acquiring/releasing the GIL safely)
+    /// against this Runtime's Console namespace. Automatically cancelled on Runtime shutdown.
+    pub fn scanScalar(
+        rt: *Runtime,
+        snapshot: *const scan.ScanSnapshot,
+        target: scan.Target,
+        opts: scan.ScanOptions,
+        sink: scan.ScalarSink,
+    ) scan.ScanOutcome {
+        const env = rt.beginScan() orelse return .cancelled;
+        defer rt.endScan();
+        const gstate = rt.abi.PyGILState_Ensure();
+        defer rt.abi.PyGILState_Release(gstate);
+        var o = opts;
+        o.secondary_cancel = &rt.stopping_atomic;
+        return scan.scanScalar(env, rt.io, rt.gpa, snapshot, target, o, sink);
+    }
+
+    /// Run a chunked boolean scan on the calling thread (acquiring/releasing the GIL safely)
+    /// against this Runtime's Console namespace. Automatically cancelled on Runtime shutdown.
+    pub fn scanBool(
+        rt: *Runtime,
+        snapshot: *const scan.ScanSnapshot,
+        target: scan.Target,
+        opts: scan.ScanOptions,
+        sink: scan.BoolSink,
+    ) scan.ScanOutcome {
+        const env = rt.beginScan() orelse return .cancelled;
+        defer rt.endScan();
+        const gstate = rt.abi.PyGILState_Ensure();
+        defer rt.abi.PyGILState_Release(gstate);
+        var o = opts;
+        o.secondary_cancel = &rt.stopping_atomic;
+        return scan.scanBool(env, rt.io, rt.gpa, snapshot, target, o, sink);
+    }
+
+    /// Evaluate a scalar expression/callable on a single 0-based frame (thread-safe).
+    pub fn evalScalarFrame(
+        rt: *Runtime,
+        snapshot: *const scan.ScanSnapshot,
+        target: scan.Target,
+        frame_index: usize,
+        zero_indexed: bool,
+    ) scan.ScalarEvalResult {
+        const env = rt.beginScan() orelse return .{ .failed = .{
+            .frame_index = null,
+            .message = rt.gpa.dupe(u8, "Python runtime is shutting down") catch unreachable,
+        } };
+        defer rt.endScan();
+        const gstate = rt.abi.PyGILState_Ensure();
+        defer rt.abi.PyGILState_Release(gstate);
+        return scan.evalScalarFrame(env, rt.io, rt.gpa, snapshot, target, frame_index, zero_indexed);
+    }
+
+    /// Evaluate a boolean filter expression/callable on a single 0-based frame (thread-safe).
+    pub fn evalBoolFrame(
+        rt: *Runtime,
+        snapshot: *const scan.ScanSnapshot,
+        target: scan.Target,
+        frame_index: usize,
+        zero_indexed: bool,
+    ) scan.BoolEvalResult {
+        const env = rt.beginScan() orelse return .{ .failed = .{
+            .frame_index = null,
+            .message = rt.gpa.dupe(u8, "Python runtime is shutting down") catch unreachable,
+        } };
+        defer rt.endScan();
+        const gstate = rt.abi.PyGILState_Ensure();
+        defer rt.abi.PyGILState_Release(gstate);
+        return scan.evalBoolFrame(env, rt.io, rt.gpa, snapshot, target, frame_index, zero_indexed);
+    }
+
     fn wake(rt: *Runtime) void {
         if (rt.wake_fn) |f| f(rt.wake_ctx);
     }
@@ -459,6 +563,12 @@ pub const Runtime = struct {
         }
         const g = globals orelse return;
         defer {
+            {
+                rt.mutex.lockUncancelable(rt.io);
+                defer rt.mutex.unlock(rt.io);
+                while (rt.active_scans > 0) rt.scan_cond.waitUncancelable(rt.io, &rt.mutex);
+                rt.scan_env = null;
+            }
             const gstate = rt.abi.PyGILState_Ensure();
             defer rt.abi.PyGILState_Release(gstate);
             // Restore process sys.stdout/sys.stderr and unregister `chemviewer` from
@@ -544,6 +654,15 @@ pub const Runtime = struct {
 
         const r = abi.PyRun_StringFlags(bootstrap_py, abi_mod.Py_file_input, globals, globals, null) orelse return null;
         abi.decRef(r);
+        const user_ns = abi.PyDict_GetItemString(globals, "_cv_user_ns") orelse return null;
+        const frame_cls = abi.PyDict_GetItemString(globals, "_CvFrame") orelse return null;
+        const globals_cls = abi.PyDict_GetItemString(globals, "_CvFrameGlobals") orelse return null;
+        rt.scan_env = .{
+            .abi = abi,
+            .user_ns = user_ns,
+            .frame_cls = frame_cls,
+            .globals_cls = globals_cls,
+        };
         ok = true;
         return globals;
     }
@@ -677,6 +796,66 @@ const bootstrap_py: [:0]const u8 =
     \\_cv_repl_buf = []
     \\_cv_mod_ref = cv
     \\_cv_user_ns = {"__builtins__": __builtins__, "__name__": "__main__", "cv": cv}
+    \\
+    \\class _CvFrame:
+    \\    __slots__ = ("_cap", "d", "a", "t", "data", "_energy", "_frame", "_positions", "_numbers", "_cell", "_pbc")
+    \\    def __init__(self, cap, d, a, t, data, energy, frame, positions, numbers, cell, pbc):
+    \\        self._cap = cap
+    \\        self.d = d
+    \\        self.a = a
+    \\        self.t = t
+    \\        self.data = data
+    \\        self._energy = energy
+    \\        self._frame = frame
+    \\        self._positions = positions
+    \\        self._numbers = numbers
+    \\        self._cell = cell
+    \\        self._pbc = pbc
+    \\    @property
+    \\    def energy(self):
+    \\        return self._energy()
+    \\    @property
+    \\    def frame(self):
+    \\        return self._frame()
+    \\    @property
+    \\    def positions(self):
+    \\        return self._positions()
+    \\    @property
+    \\    def numbers(self):
+    \\        return self._numbers()
+    \\    @property
+    \\    def cell(self):
+    \\        return self._cell()
+    \\    @property
+    \\    def pbc(self):
+    \\        return self._pbc()
+    \\
+    \\class _CvFrameGlobals(dict):
+    \\    __slots__ = ("_frame",)
+    \\    def __init__(self, base, frame_obj):
+    \\        super().__init__(base)
+    \\        self._frame = frame_obj
+    \\        for k in ("energy", "frame", "positions", "numbers", "cell", "pbc"):
+    \\            self.pop(k, None)
+    \\        self["d"] = frame_obj.d
+    \\        self["a"] = frame_obj.a
+    \\        self["t"] = frame_obj.t
+    \\        self["data"] = frame_obj.data
+    \\    def __missing__(self, key):
+    \\        f = self._frame
+    \\        if key == "energy":
+    \\            return f._energy()
+    \\        if key == "frame":
+    \\            return f._frame()
+    \\        if key == "positions":
+    \\            return f._positions()
+    \\        if key == "numbers":
+    \\            return f._numbers()
+    \\        if key == "cell":
+    \\            return f._cell()
+    \\        if key == "pbc":
+    \\            return f._pbc()
+    \\        raise KeyError(key)
     \\
     \\def _cv_activate_streams():
     \\    sys.stdout = _cv_stdout

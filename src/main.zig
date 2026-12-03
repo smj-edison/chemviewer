@@ -1198,6 +1198,7 @@ test {
     _ = @import("app/occlusion.zig");
     _ = @import("python/abi.zig");
     _ = @import("python/runtime.zig");
+    _ = @import("python/scan.zig");
 }
 
 /// WCAG contrast of `text` on `under`, each over what is below it.

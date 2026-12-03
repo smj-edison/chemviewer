@@ -258,6 +258,7 @@ pub const Abi = struct {
     PyCFunction_NewEx: *const fn (*PyMethodDef, ?*PyObject, ?*PyObject) callconv(.c) ?*PyObject,
     PyCapsule_New: *const fn (?*anyopaque, ?[*:0]const u8, ?PyCapsule_Destructor) callconv(.c) ?*PyObject,
     PyCapsule_GetPointer: *const fn (?*PyObject, ?[*:0]const u8) callconv(.c) ?*anyopaque,
+    PyCapsule_SetPointer: *const fn (?*PyObject, ?*anyopaque) callconv(.c) c_int,
     PyImport_ImportModule: *const fn ([*:0]const u8) callconv(.c) ?*PyObject,
     PyImport_GetModuleDict: *const fn () callconv(.c) ?*PyObject,
 
@@ -273,6 +274,7 @@ pub const Abi = struct {
     PyObject_Str: *const fn (?*PyObject) callconv(.c) ?*PyObject,
     PyObject_Repr: *const fn (?*PyObject) callconv(.c) ?*PyObject,
     PyObject_CallObject: *const fn (?*PyObject, ?*PyObject) callconv(.c) ?*PyObject,
+    PyCallable_Check: *const fn (?*PyObject) callconv(.c) c_int,
 
     // Primitives & sequences
     PyLong_FromLongLong: *const fn (c_longlong) callconv(.c) ?*PyObject,
@@ -294,6 +296,8 @@ pub const Abi = struct {
 
     // Execution, sys & errors
     PyRun_StringFlags: *const fn ([*:0]const u8, c_int, ?*PyObject, ?*PyObject, ?*anyopaque) callconv(.c) ?*PyObject,
+    Py_CompileString: *const fn ([*:0]const u8, [*:0]const u8, c_int) callconv(.c) ?*PyObject,
+    PyEval_EvalCode: *const fn (?*PyObject, ?*PyObject, ?*PyObject) callconv(.c) ?*PyObject,
     PySys_GetObject: *const fn ([*:0]const u8) callconv(.c) ?*PyObject,
     PySys_SetObject: *const fn ([*:0]const u8, ?*PyObject) callconv(.c) c_int,
     PyErr_Occurred: *const fn () callconv(.c) ?*PyObject,
@@ -301,6 +305,8 @@ pub const Abi = struct {
     PyErr_SetString: *const fn (?*PyObject, [*:0]const u8) callconv(.c) void,
     PyErr_Print: *const fn () callconv(.c) void,
     PyErr_ExceptionMatches: *const fn (?*PyObject) callconv(.c) c_int,
+    PyErr_Fetch: *const fn (*?*PyObject, *?*PyObject, *?*PyObject) callconv(.c) void,
+    PyErr_NormalizeException: *const fn (*?*PyObject, *?*PyObject, *?*PyObject) callconv(.c) void,
 
     // Cached builtins populated after `Py_InitializeEx` (owned refs).
     none: ?*PyObject = null,
@@ -456,6 +462,37 @@ pub const Abi = struct {
         w.print(fmt, args) catch {};
         buf[w.end] = 0;
         abi.PyErr_SetString(exc, @ptrCast(&buf));
+    }
+
+    /// Fetch and clear the current Python exception, formatting it as a single
+    /// owned string (`"ExcType: message"` or `"ExcType"`).
+    pub fn fetchErrorString(abi: *const Abi, gpa: Allocator) Allocator.Error![]u8 {
+        var ptype: ?*PyObject = null;
+        var pvalue: ?*PyObject = null;
+        var ptb: ?*PyObject = null;
+        abi.PyErr_Fetch(&ptype, &pvalue, &ptb);
+        if (ptype == null) return gpa.dupe(u8, "Python error");
+        abi.PyErr_NormalizeException(&ptype, &pvalue, &ptb);
+        defer {
+            abi.decRef(ptype);
+            abi.decRef(pvalue);
+            abi.decRef(ptb);
+        }
+
+        var type_name: []const u8 = "Exception";
+        const name_obj = abi.PyObject_GetAttrString(ptype, "__name__");
+        defer abi.decRef(name_obj);
+        if (abi.strSlice(name_obj)) |s| type_name = s;
+
+        const msg_obj = if (pvalue != null) abi.PyObject_Str(pvalue) else null;
+        defer abi.decRef(msg_obj);
+        const msg = abi.strSlice(msg_obj) orelse "";
+        if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
+
+        if (msg.len > 0) {
+            return std.fmt.allocPrint(gpa, "{s}: {s}", .{ type_name, msg });
+        }
+        return gpa.dupe(u8, type_name);
     }
 };
 
