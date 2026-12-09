@@ -16,6 +16,7 @@ const App = @import("App.zig");
 const ui = @import("ui.zig");
 const plot_mod = @import("plot.zig");
 const data_mod = @import("data.zig");
+const find_mod = @import("find.zig");
 const recall_mod = @import("recall.zig");
 const drag_mod = @import("drag.zig");
 
@@ -50,6 +51,7 @@ pub const State = struct {
         diff_ref: struct { index: usize },
         save: void,
         leave: struct { document: u64, kind: LeaveKind },
+        find: void,
     };
 
     pub const LeaveKind = enum { open, reload, close, paste };
@@ -119,6 +121,7 @@ pub fn stop(app: *App) void {
         switch (p) {
             .leave => app.clearLeaving(),
             .save => app.stopSavingCancelled(),
+            .find => find_mod.stop(app),
             .goto, .diff_ref => {},
         }
         s.parked = null;
@@ -200,10 +203,10 @@ pub fn update(app: *App) void {
 
     // 3. Service queued script requests within a short time budget so rendering stays smooth.
     const start = Io.Timestamp.now(app.io, .awake);
-    while (rt.takeRequest()) |req| {
-        var r = req;
+    while (rt.takeRequestWithMode()) |item| {
+        var r = item.request;
         defer r.deinit(app.gpa);
-        const outcome = handleScriptRequest(app, r);
+        const outcome = handleScriptRequest(app, r, item.zero_indexed);
         switch (outcome) {
             .reply => |rep| rt.deliverReply(rep),
             .park => |p| {
@@ -300,7 +303,47 @@ fn checkParked(app: *App, parked: State.Parked) ParkProgress {
             }
             return .{ .done = py.Reply.okNone() };
         },
+        .find => {
+            find_mod.update(app);
+            if (app.find.isScanning()) return .still_waiting;
+            return .{ .done = switch (app.find.status) {
+                .done => matchesReply(app),
+                .cancelled => errReply(app, .keyboard_interrupt, "Find cancelled", .{}),
+                .failed => errReply(
+                    app,
+                    if (app.find.error_frame == null) .value else .runtime,
+                    "{s}",
+                    .{app.find.error_msg orelse "Find failed"},
+                ),
+                .idle, .scanning => errReply(app, .runtime, "Find aborted", .{}),
+            } };
+        },
     }
+}
+
+fn matchesReply(app: *App) py.Reply {
+    const items = app.find.matches.items();
+    const list = app.gpa.alloc(i64, items.len) catch return errReply(app, .runtime, "out of memory", .{});
+    for (items, list) |f, *dst| dst.* = @intCast(f + 1);
+    return .{ .ok = .{ .index_list = list } };
+}
+
+fn findStartErrReply(app: *App, e: find_mod.StartError) py.Reply {
+    return switch (e) {
+        error.NoDocument => errReply(app, .runtime, "No document is open", .{}),
+        error.FrameOutOfRange => errReply(app, .index, "Frame index out of range", .{}),
+        error.InvalidRange => errReply(app, .value, "Find start frame must be <= end frame", .{}),
+        error.NoPython => errReply(app, .runtime, "{s}", .{app.console.init_error orelse "Python 3.9+ unavailable"}),
+        error.OutOfMemory => errReply(app, .runtime, "Find failed: OutOfMemory", .{}),
+        error.ConcurrencyUnavailable => errReply(app, .runtime, "Find failed: ConcurrencyUnavailable", .{}),
+    };
+}
+
+fn findStepErrReply(app: *App, e: find_mod.StepError) py.Reply {
+    return switch (e) {
+        error.NoDocument => errReply(app, .runtime, "No document is open", .{}),
+        error.NoMatches => errReply(app, .runtime, "No matching frames", .{}),
+    };
 }
 
 fn saveWhatErrReply(app: *App, e: anyerror) py.Reply {
@@ -313,12 +356,37 @@ fn saveWhatErrReply(app: *App, e: anyerror) py.Reply {
     };
 }
 
-fn handleScriptRequest(app: *App, req: py.Request) DispatchOutcome {
+fn handleScriptRequest(app: *App, req: py.Request, zero_indexed: bool) DispatchOutcome {
     switch (req) {
         .query => |q| return .{ .reply = executeQuery(app, q) },
+        .find_callable => |fc| {
+            find_mod.startScan(
+                app,
+                .{ .callable = .{ .abi = fc.abi, .obj = fc.callable, .label = fc.label } },
+                fc.start,
+                fc.end,
+                fc.zero_indexed,
+            ) catch |e| return .{ .reply = findStartErrReply(app, e) };
+            return .{ .park = .find };
+        },
         .command => |cmd| {
             // Commands that may complete asynchronously when invoked from Python.
             switch (cmd) {
+                .find => |f| {
+                    find_mod.startScan(app, .{ .expr = f.expr }, f.start, f.end, zero_indexed) catch |e| {
+                        return .{ .reply = findStartErrReply(app, e) };
+                    };
+                    return .{ .park = .find };
+                },
+                .next_match, .prev_match => {
+                    const idx = find_mod.stepMatch(app, cmd == .next_match) catch |e| {
+                        return .{ .reply = findStepErrReply(app, e) };
+                    };
+                    const d = &app.doc.?;
+                    app.pullFrame();
+                    if (d.display.real.frame != null and d.display.real.index == idx) return .{ .reply = py.Reply.okNone() };
+                    return .{ .park = .{ .goto = .{ .index = idx } } };
+                },
                 .goto => |g| {
                     const d = &(app.doc orelse return .{ .reply = errReply(app, .runtime, "No document is open", .{}) });
                     const idx = g.frame.toZero() orelse return .{ .reply = errReply(app, .index, "Frame index must be >= 1", .{}) };
@@ -929,6 +997,22 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             plot_mod.resetScales(app);
             return py.Reply.okNone();
         },
+        .find => |f| {
+            find_mod.startScan(app, .{ .expr = f.expr }, f.start, f.end, false) catch |e| return findStartErrReply(app, e);
+            return py.Reply.okNone();
+        },
+        .clear_find => {
+            find_mod.clear(app);
+            return py.Reply.okNone();
+        },
+        .next_match => {
+            _ = find_mod.stepMatch(app, true) catch |e| return findStepErrReply(app, e);
+            return py.Reply.okNone();
+        },
+        .prev_match => {
+            _ = find_mod.stepMatch(app, false) catch |e| return findStepErrReply(app, e);
+            return py.Reply.okNone();
+        },
     }
 }
 
@@ -1210,6 +1294,7 @@ fn executeQuery(app: *App, q: py.Query) py.Reply {
             }
             return .{ .ok = .{ .str_list = list } };
         },
+        .matches => return matchesReply(app),
         .positions => |p| {
             var qf = switch (loadFrameForQuery(app, p.frame)) {
                 .ok => |f| f,

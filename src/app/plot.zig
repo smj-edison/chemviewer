@@ -8,6 +8,7 @@ const ui = @import("ui.zig");
 const App = @import("App.zig");
 const lanes = @import("lanes.zig");
 const data_mod = @import("data.zig");
+const find_mod = @import("find.zig");
 const console_mod = @import("console.zig");
 const Window = cv.window.Window;
 pub const Axis = cv.axis.Axis;
@@ -821,12 +822,19 @@ fn plot(app: *App, d: *App.Document) void {
         ui.valueBox("##energy", p1.x - 4, p0.y + 2, d.stream.energy(d.current));
         if (app.session.isEdited(d.current)) lanes.staleNote(dl, p1.x - 4, p0.y + 2, d.stream.energy(d.current));
         ui.plotLabel(dl, p0.x + 6, p0.y + 3, label_col, energyLabel(app, d, &buf));
-        // Once its energies have been read.
-        if (markedRange(app)) |r| if (h > fs * 3 and (s.energies.items.len > r[1] or s.energies.items.len == n)) {
-            const end = @min(r[1] + 1, s.energies.items.len);
-            const in_range: cv.pyramid.Range = if (r[0] < end) s.energy_pyramid.range(s.energies.items, r[0], end) else .{};
-            lanes.rangeNote(dl, p0.x + 6, p0.y + fs * 1.3, label_col, r, in_range);
-        };
+        // Once its energies have been read (or while Find matches are active).
+        const marked = markedRange(app);
+        const find_active = app.find.isActive();
+        if ((marked != null or find_active) and h > fs * 3) {
+            if (find_active) {
+                const stats_range = find_mod.rangeOverMatchesPerFrame(app.find.matches.items(), marked, s.energies.items);
+                find_mod.drawLaneStatsNote(dl, p0.x + 6, p0.y + fs * 1.3, label_col, marked, true, stats_range);
+            } else if (marked) |r| if (s.energies.items.len > r[1] or s.energies.items.len == n) {
+                const end = @min(r[1] + 1, s.energies.items.len);
+                const in_range: cv.pyramid.Range = if (r[0] < end) s.energy_pyramid.range(s.energies.items, r[0], end) else .{};
+                find_mod.drawLaneStatsNote(dl, p0.x + 6, p0.y + fs * 1.3, label_col, r, false, in_range);
+            };
+        }
     } else {
         const msg: [:0]const u8 = if (scanned < n) "scanning energies..." else "no energies in this file";
         c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, msg.ptr, null);
@@ -869,6 +877,7 @@ fn plot(app: *App, d: *App.Document) void {
         buf[notes.end] = 0;
         c.ImDrawList_AddText_Vec2(outer_dl, ui.v2(p1.x - c.igCalcTextSize(&buf, null, false, -1).x, axis_top), label_col, &buf, null);
     }
+    find_mod.drawMatchTicks(app, outer_dl, axis, n, axis_top + 1, axis_top + 2.3 * mark_size);
     const mark_col = c.igGetColorU32_Col(c.ImGuiCol_Text, 1);
     for (marks) |m| {
         const x = axis.xOf(m.index) orelse continue;
@@ -910,6 +919,7 @@ fn plot(app: *App, d: *App.Document) void {
             }
             if (d.reaction_path) |p| if (p.highest == i) ui.text("highest point of the path", .{});
             for (marks) |m| if (m.index == i) markText(m);
+            if (app.find.isActive() and app.find.matches.contains(i)) ui.textDisabled("Matches active Find filter", .{});
             if (markedRange(app)) |r| ui.textDisabled("Marked: frames {d} to {d}. Right-click it to save.", .{ r[0] + 1, r[1] + 1 });
             c.igPopTextWrapPos();
             c.igEndTooltip();
@@ -1130,6 +1140,7 @@ fn strip(app: *App, d: *App.Document) void {
     if (asScale(s.energy_pyramid.range(s.energies.items, 0, s.energies.items.len))) |scale| {
         lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, whole, n, outer0.y, h, 3, lineColor(app), .{ .app = app });
     }
+    find_mod.drawMatchTicks(app, dl, whole, n, outer1.y - 4, outer1.y - 1);
     const cover = c.igGetColorU32_Col(c.ImGuiCol_WindowBg, 0.65);
     c.ImDrawList_AddRectFilled(dl, outer0, ui.v2(x_lo, outer1.y), cover, 0, 0);
     c.ImDrawList_AddRectFilled(dl, ui.v2(x_hi, outer0.y), outer1, cover, 0, 0);

@@ -135,6 +135,12 @@ pub const Command = union(enum) {
     fit_scales: struct {},
     reset_scales: struct {},
 
+    // Find frames
+    find: struct { expr: []const u8, start: ?FrameId = null, end: ?FrameId = null },
+    clear_find: struct {},
+    next_match: struct {},
+    prev_match: struct {},
+
     pub const Tag = std.meta.Tag(Command);
 
     /// True for camera moves that only echo when the Console's Verbose mode is on.
@@ -404,6 +410,10 @@ pub fn sampleForTag(tag: Command.Tag) Command {
         .view_window => .{ .view_window = .{ .start = 10.0, .end = 250.5 } },
         .fit_scales => .{ .fit_scales = .{} },
         .reset_scales => .{ .reset_scales = .{} },
+        .find => .{ .find = .{ .expr = "d(1, 2) < 2.5 and energy < -10", .start = FrameId.fromZero(1), .end = FrameId.fromZero(9) } },
+        .clear_find => .{ .clear_find = .{} },
+        .next_match => .{ .next_match = .{} },
+        .prev_match => .{ .prev_match = .{} },
     };
 }
 

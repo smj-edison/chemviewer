@@ -867,6 +867,16 @@ fn handleEvent(app: *App, ev: *const c.SDL_Event) void {
     // Ctrl+C there, and handling it here too would overwrite its copy.
     const widget_active = typing or c.igIsAnyItemActive();
     if (ev.type == c.SDL_EVENT_KEY_DOWN and ev.key.key == c.SDLK_F1 and !ev.key.repeat) app.show_help = !app.show_help;
+    if (ev.type == c.SDL_EVENT_KEY_DOWN and app.leaving == null) {
+        if ((ev.key.mod & c.SDL_KMOD_CTRL) != 0 and ev.key.key == c.SDLK_F and !ev.key.repeat) {
+            app.find.open();
+            return;
+        }
+        if (ev.key.key == c.SDLK_F3) {
+            App.find_mod.stepShortcut(app, (ev.key.mod & c.SDL_KMOD_SHIFT) == 0);
+            return;
+        }
+    }
     if (ev.type == c.SDL_EVENT_KEY_DOWN and (ev.key.mod & c.SDL_KMOD_CTRL) != 0 and !typing and app.leaving == null) {
         switch (ev.key.key) {
             c.SDLK_C => if (!widget_active) return app.copyXyz(),
@@ -1195,6 +1205,7 @@ test {
     _ = @import("app/drag.zig");
     _ = @import("app/messages.zig");
     _ = @import("app/plot.zig");
+    _ = @import("app/find.zig");
     _ = @import("app/occlusion.zig");
     _ = @import("python/abi.zig");
     _ = @import("python/runtime.zig");

@@ -17,6 +17,7 @@ const lasso = @import("lasso.zig");
 const drag_mod = @import("drag.zig");
 const messages_mod = @import("messages.zig");
 pub const console_mod = @import("console.zig");
+pub const find_mod = @import("find.zig");
 const Frame = cv.Frame;
 const Vec3 = cv.math.Vec3;
 
@@ -159,6 +160,8 @@ edit_mode: cv.geometry.Mode = .last,
 session: cv.edit.EditSession,
 /// Console panel, command log, and Python script worker (D36).
 console: console_mod.State,
+/// Find frames filter, background boolean scanner, match set, and panel (D37).
+find: find_mod.State = .{},
 /// Left-button press in the viewport, to tell clicks from drags.
 press: ?struct { moved: f32 } = null,
 /// Active lasso (Ctrl+left drag): outline in window points.
@@ -188,6 +191,8 @@ pub fn deinit(app: *App) void {
 
 /// Everything but the renderer.
 fn deinitState(app: *App) void {
+    // Cancel & join any active Find scan and release Python callables BEFORE tearing down Console/Document.
+    app.find.resetForDocument(app.io, app.gpa);
     app.console.deinit(app.gpa);
     if (app.settings_changed or app.settings_unsaved) app.saveSettings();
     if (app.settings_path) |p| app.gpa.free(p);
@@ -196,6 +201,7 @@ fn deinitState(app: *App) void {
     app.closeDocument();
     recall_mod.flush(app);
     if (app.keeper) |*k| k.deinit();
+    app.find.deinit(app.io, app.gpa);
     app.data.deinit(app.gpa);
     app.session.deinit();
     app.clearLeaving();
@@ -235,6 +241,7 @@ pub fn seconds(app: *const App) f64 {
 /// Also resets everything about the open file: edits, history, selection,
 /// cuts, gestures in progress, playback and diff.
 pub fn closeDocument(app: *App) void {
+    app.find.resetForDocument(app.io, app.gpa);
     recall_mod.save(app);
     app.stopSaving();
     app.data.clear(app.gpa);
@@ -611,6 +618,7 @@ pub fn update(app: *App) void {
     app.saveSome(0.01);
     data_mod.update(app);
     console_mod.update(app);
+    find_mod.update(app);
 
     const d = &(app.doc orelse return);
     app.advancePlayback();
@@ -1164,7 +1172,10 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 c.SDLK_PAGEUP => app.keyFrame(d.current -| @max(1, n / 20), held),
                 c.SDLK_HOME => app.keyFrame(0, held),
                 c.SDLK_END => app.keyFrame(n - 1, held),
-                c.SDLK_F => app.requestFit(),
+                c.SDLK_RIGHTBRACKET => find_mod.stepShortcut(app, true),
+                c.SDLK_LEFTBRACKET => find_mod.stepShortcut(app, false),
+                c.SDLK_F3 => find_mod.stepShortcut(app, (ev.key.mod & c.SDL_KMOD_SHIFT) == 0),
+                c.SDLK_F => if ((ev.key.mod & c.SDL_KMOD_CTRL) == 0) app.requestFit(),
                 c.SDLK_F12 => app.show_frame_times = !app.show_frame_times,
                 c.SDLK_F5 => if (!held and d.remembered_as != null) app.leave(.reload),
                 c.SDLK_EQUALS, c.SDLK_PLUS, c.SDLK_KP_PLUS => plot_mod.zoomKey(app, 1.5),
@@ -1895,6 +1906,7 @@ fn commitKeeping(app: *App, edit: *cv.edit.Transaction, kept: ?cv.picks.Kept) !b
     }
     app.unlockRotation();
     app.showChanged(edit.index, show);
+    find_mod.onFrameEdited(app, edit.index);
     return true;
 }
 
@@ -1966,6 +1978,7 @@ pub fn undoCore(app: *App) void {
         .selection => app.inform("Undid a change of selection or cuts", .{}),
         .geometry => |g| {
             app.jumpToChange(g.index, g.kept, g.side);
+            find_mod.onFrameEdited(app, g.index);
             app.inform("Undid the last change to frame {d}", .{g.index + 1});
         },
     }
@@ -1982,6 +1995,7 @@ pub fn redoCore(app: *App) void {
         .selection => app.inform("Redid a change of selection or cuts", .{}),
         .geometry => |g| {
             app.jumpToChange(g.index, g.kept, g.side);
+            find_mod.onFrameEdited(app, g.index);
             app.inform("Redid the change to frame {d}", .{g.index + 1});
         },
     }
@@ -2041,6 +2055,7 @@ pub fn revertFrameCore(app: *App) void {
     app.followRotationLock();
     app.unlockRotation();
     app.showSessionChange(d.display.real.index);
+    find_mod.onFrameEdited(app, d.display.real.index);
     // The frame asked for may be another one that can't be read.
     app.moveTo(d.display.real.index);
     app.inform("Reverted frame {d} to the file (Ctrl+Z undoes)", .{d.display.real.index + 1});
@@ -2364,6 +2379,7 @@ pub fn drawUi(app: *App) void {
     if (app.show_inspector) app.inspector(timeline_h);
     if (app.show_diff) app.diffPanel();
     if (app.data.show_panel) data_mod.panel(app, timeline_h);
+    find_mod.draw(app, timeline_h);
     console_mod.draw(app, timeline_h);
     if (app.show_help) app.helpWindow();
     if (app.show_frame_times) app.frameTimes();
@@ -2428,6 +2444,7 @@ fn menuBar(app: *App) void {
     if (c.igBeginMenu("View", true)) {
         _ = c.igMenuItem_BoolPtr("Inspector", null, &app.show_inspector, true);
         _ = c.igMenuItem_BoolPtr("Diff", null, &app.show_diff, true);
+        if (c.igMenuItem_Bool("Find", "Ctrl+F", app.find.show, true)) find_mod.togglePanel(app);
         _ = c.igMenuItem_BoolPtr("Console", "`", &app.console.show, true);
         const has_cell = if (app.doc) |d| (if (d.display.real.frame) |f| f.cell != null else false) else false;
         var show_cell = app.style.show_cell;
@@ -2700,6 +2717,9 @@ const help = .{
         .{ "Shift + wheel, or middle drag, on the timeline", "pan" },
         .{ "Z", "show every frame on the timeline" },
         .{ "+ / -", "zoom the timeline in / out at the playhead" },
+        .{ "Ctrl+F", "open / focus the Find frames panel" },
+        .{ "] / F3", "jump to the next matching frame (wraps)" },
+        .{ "[ / Shift+F3", "jump to the previous matching frame (wraps)" },
     } },
     .{ "Files", .{
         .{ "Ctrl+C", "copy selection (or whole frame) as XYZ" },
@@ -7321,4 +7341,252 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         try expectEqual(scan.ScanOutcome.cancelled, c_out);
         try expectEqual(@as(usize, 0), cancel_col.vals.items.len);
     }
+}
+
+test "D37 Ticket 04: Find frames end-to-end (expr, callable, zero_indexed, range, stepping/wrap, live edit re-eval, stats, errors, UI scan & echo)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const traj_xyz =
+        \\4
+        \\energy=-10.5
+        \\C 0.0 0.0 0.0
+        \\C 1.5 0.0 0.0
+        \\C 2.5 1.0 0.0
+        \\C 2.5 1.0 1.5
+        \\4
+        \\energy=-9.25
+        \\C 0.0 0.0 0.0
+        \\C 2.0 0.0 0.0
+        \\C 3.0 1.2 0.0
+        \\C 3.0 1.2 1.8
+        \\4
+        \\energy=-8.0
+        \\C 0.0 0.0 0.0
+        \\C 2.5 0.0 0.0
+        \\C 3.2 1.5 0.0
+        \\C 3.2 1.5 -1.4
+        \\4
+        \\energy=-7.5
+        \\C 0.0 0.0 0.0
+        \\C 3.0 0.0 0.0
+        \\C 4.0 1.8 0.0
+        \\C 4.0 1.8 2.0
+        \\
+    ;
+    const colvar =
+        \\#! FIELDS time cv1
+        \\0.0 10.0
+        \\1.0 20.0
+        \\2.0 30.0
+        \\3.0 40.0
+        \\
+    ;
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "traj.xyz", .data = traj_xyz });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "COLVAR", .data = colvar });
+
+    var rel_buf: [256]u8 = undefined;
+    const traj_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, try std.fmt.bufPrint(&rel_buf, ".zig-cache/tmp/{s}/traj.xyz", .{&tmp.sub_path}), TestApp.gpa);
+    defer TestApp.gpa.free(traj_abs);
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+
+    var script_buf: [4096]u8 = undefined;
+    const setup_py = try std.fmt.bufPrint(&script_buf,
+        \\cv.open("{s}", discard=True, offer_data=False)
+        \\cv.attach_data("COLVAR")
+        \\cv.add_lane("COLVAR", "cv1")
+    , .{traj_abs});
+    try runPython(&t, setup_py);
+    try readAll(&t.app);
+
+    // 1. String expr, range scoping, zero_indexed, cv.matches(), and playhead does NOT auto-move.
+    try runPython(&t,
+        \\assert cv.frame() == 1
+        \\m1 = cv.find("d(1, 2) >= 2.0 and energy < -7.8")
+        \\assert m1 == [2, 3], f"got {m1}"
+        \\assert cv.matches() == [2, 3]
+        \\assert cv.zero_indexed().matches() == [1, 2]
+        \\assert cv.frame() == 1
+        \\m0 = cv.zero_indexed().find("d(0, 1) >= 2.5", start=1, end=3)
+        \\assert m0 == [2, 3], f"got {m0}"
+        \\assert cv.matches() == [3, 4]
+        \\assert cv.zero_indexed().matches() == [2, 3]
+    );
+    try expectEqual(@as(usize, 0), t.app.doc.?.current);
+
+    // 2. Python callable overload + Console globals + data("COLVAR", "cv1").
+    try runPython(&t,
+        \\thresh = 25.0
+        \\def pred(f):
+        \\    return f.data("COLVAR", "cv1") >= thresh
+        \\assert cv.find(pred) == [3, 4]
+        \\assert cv.find(pred, start=1, end=3) == [3]
+        \\assert cv.zero_indexed().find(lambda f: f.d(0, 1) <= 2.0, start=0, end=2) == [0, 1]
+    );
+    try expect(t.app.find.target == .callable);
+
+    // 3. Stepping & wrap-around via Python commands AND keyboard shortcuts (], [, F3, Shift+F3) while N stays atom_numbers!
+    try runPython(&t,
+        \\assert cv.find("frame in (2, 4)") == [2, 4]
+        \\cv.goto(1)
+        \\cv.next_match()
+        \\assert cv.frame() == 2
+        \\assert abs(cv.distance(1, 2) - 2.0) < 1e-5
+        \\cv.next_match()
+        \\assert cv.frame() == 4
+        \\assert abs(cv.distance(1, 2) - 3.0) < 1e-5
+        \\cv.next_match()
+        \\assert cv.frame() == 2
+    );
+    try std.testing.expectEqualStrings("Wrapped to first match", t.app.find.currentNote(t.app.seconds()).?);
+
+    try runPython(&t,
+        \\cv.prev_match()
+        \\assert cv.frame() == 4
+    );
+    try std.testing.expectEqualStrings("Wrapped to last match", t.app.find.currentNote(t.app.seconds()).?);
+
+    try runPython(&t,
+        \\cv.prev_match()
+        \\assert cv.frame() == 2
+    );
+    try expectEqual(@as(?[]const u8, null), t.app.find.currentNote(t.app.seconds()));
+
+    // Keyboard shortcuts: ], [, F3, Shift+F3, and N still toggles atom_numbers.
+    const sendKey = struct {
+        fn f(app: *App, key: c.SDL_Keycode, mod: c.SDL_Keymod) void {
+            var ev: c.SDL_Event = .{ .type = c.SDL_EVENT_KEY_DOWN };
+            ev.key = .{ .type = c.SDL_EVENT_KEY_DOWN, .key = key, .mod = mod, .down = true, .repeat = false };
+            app.handleEvent(&ev, false, false);
+        }
+    }.f;
+    sendKey(&t.app, c.SDLK_RIGHTBRACKET, 0);
+    try expectEqual(@as(usize, 3), t.app.doc.?.current);
+    sendKey(&t.app, c.SDLK_LEFTBRACKET, 0);
+    try expectEqual(@as(usize, 1), t.app.doc.?.current);
+    sendKey(&t.app, c.SDLK_F3, 0);
+    try expectEqual(@as(usize, 3), t.app.doc.?.current);
+    sendKey(&t.app, c.SDLK_F3, c.SDL_KMOD_SHIFT);
+    try expectEqual(@as(usize, 1), t.app.doc.?.current);
+    const nums_before = t.app.show_atom_numbers;
+    sendKey(&t.app, c.SDLK_N, 0);
+    try expectEqual(!nums_before, t.app.show_atom_numbers);
+    try expectEqual(@as(usize, 1), t.app.doc.?.current);
+
+    // 4. Live single-frame re-evaluation on edit, undo, redo, revert (string expr + callable + scoped).
+    try runPython(&t,
+        \\assert cv.find("d(1, 2) > 2.2") == [3, 4]
+        \\cv.goto(2)
+        \\cv.set_distance(1, 2, 4.0)
+        \\assert cv.matches() == [2, 3, 4]
+        \\cv.undo()
+        \\assert cv.matches() == [3, 4]
+        \\cv.redo()
+        \\assert cv.matches() == [2, 3, 4]
+        \\cv.revert_frame()
+        \\assert cv.matches() == [3, 4]
+        \\assert cv.find(lambda f: f.d(1, 2) > 2.2) == [3, 4]
+        \\cv.set_distance(1, 2, 4.0)
+        \\assert cv.matches() == [2, 3, 4]
+        \\cv.undo()
+        \\assert cv.matches() == [3, 4]
+        \\assert cv.find("d(1, 2) > 2.2", start=3, end=4) == [3, 4]
+        \\cv.set_distance(1, 2, 4.0)
+        \\assert cv.matches() == [3, 4]
+        \\cv.undo()
+    );
+
+    // 5. Filtered lane min/max stats over matches and marked range intersection (energy + attached lane).
+    try runPython(&t,
+        \\assert cv.find("frame in (1, 3, 4)") == [1, 3, 4]
+        \\cv.mark_range(2, 3)
+    );
+    const energies = [_]f64{ -10.5, -9.25, -8.0, -7.5 };
+    const e_matches = find_mod.rangeOverMatchesPerFrame(t.app.find.matches.items(), null, &energies);
+    try std.testing.expectApproxEqAbs(@as(f64, -10.5), e_matches.lo, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, -7.5), e_matches.hi, 1e-9);
+    const e_inter = find_mod.rangeOverMatchesPerFrame(t.app.find.matches.items(), plot_mod.markedRange(&t.app), &energies);
+    try std.testing.expectApproxEqAbs(@as(f64, -8.0), e_inter.lo, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, -8.0), e_inter.hi, 1e-9);
+
+    const lane = t.app.data.lanes.items[0];
+    lane.source.lock();
+    const al = lane.source.aligned(t.app.doc.?.frameCount());
+    const col_vals = lane.source.table.columns[lane.column].values.items;
+    const l_matches = find_mod.rangeOverMatchesAligned(t.app.find.matches.items(), null, col_vals, al);
+    const l_inter = find_mod.rangeOverMatchesAligned(t.app.find.matches.items(), plot_mod.markedRange(&t.app), col_vals, al);
+    lane.source.unlock();
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0), l_matches.lo, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 40.0), l_matches.hi, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 30.0), l_inter.lo, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 30.0), l_inter.hi, 1e-9);
+
+    // 6. Failure paths preserve prior matches, and syntax/runtime errors report exact frame.
+    try runPython(&t,
+        \\try:
+        \\    cv.find("True", start=4, end=2)
+        \\    assert False
+        \\except ValueError:
+        \\    pass
+        \\assert cv.matches() == [1, 3, 4]
+        \\try:
+        \\    cv.find("True", start=99)
+        \\    assert False
+        \\except IndexError:
+        \\    pass
+        \\assert cv.matches() == [1, 3, 4]
+        \\try:
+        \\    cv.find("d(1, ")
+        \\    assert False
+        \\except ValueError as e:
+        \\    assert "SyntaxError" in str(e), str(e)
+        \\try:
+        \\    cv.find("d(1, 99) < 2.0 if frame == 3 else False")
+        \\    assert False
+        \\except RuntimeError as e:
+        \\    assert str(e).startswith("Frame 3: IndexError"), str(e)
+        \\cv.clear_find()
+        \\assert cv.matches() == []
+        \\try:
+        \\    cv.next_match()
+        \\    assert False
+        \\except RuntimeError:
+        \\    pass
+    );
+
+    // 7. UI-initiated async background scan, replacement cancellation, clear_find, and Console echoing.
+    t.app.console.log.clear();
+    console_mod.runUi(&t.app, .{ .find = .{ .expr = "d(1, 2) > 2.2" } });
+    // Immediately start a replacement Find to verify cancel & join safety.
+    console_mod.runUi(&t.app, .{ .find = .{ .expr = "d(1, 2) < 2.2", .start = .fromZero(0), .end = .fromZero(2) } });
+    while (t.app.find.isScanning()) {
+        find_mod.update(&t.app);
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try expectEqual(find_mod.Status.done, t.app.find.status);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, t.app.find.matches.items());
+
+    console_mod.runUi(&t.app, .{ .clear_find = .{} });
+    try expectEqual(@as(usize, 0), t.app.find.matchCount());
+    try expect(!t.app.find.isActive());
+
+    // Check Console echoed UI commands cleanly.
+    var saw_find_echo = false;
+    var saw_clear_echo = false;
+    for (t.app.console.log.entries.items) |entry| {
+        if (entry.kind == .command) {
+            if (std.mem.eql(u8, entry.text, "cv.find(\"d(1, 2) < 2.2\", start=1, end=3)")) saw_find_echo = true;
+            if (std.mem.eql(u8, entry.text, "cv.clear_find()")) saw_clear_echo = true;
+        }
+    }
+    try expect(saw_find_echo);
+    try expect(saw_clear_echo);
+
+    // Closing document while a scan is in flight cancels/joins cleanly with zero leaks.
+    console_mod.runUi(&t.app, .{ .find = .{ .expr = "True" } });
+    t.app.closeDocument();
+    try expect(!t.app.find.isScanning());
+    try expect(!t.app.find.isActive());
 }

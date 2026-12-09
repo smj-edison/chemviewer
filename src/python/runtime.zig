@@ -29,6 +29,7 @@ pub const Query = union(enum) {
     frame_count: void,
     selected: void,
     sources: void,
+    matches: void,
     positions: struct { frame: ?FrameId = null },
     numbers: struct { frame: ?FrameId = null },
     elements: struct { frame: ?FrameId = null },
@@ -40,17 +41,42 @@ pub const Query = union(enum) {
     dihedral: struct { i: AtomId, j: AtomId, k: AtomId, l: AtomId, frame: ?FrameId = null },
 };
 
+pub const FindCallable = struct {
+    abi: *const Abi,
+    callable: *PyObject,
+    label: []u8,
+    start: ?FrameId = null,
+    end: ?FrameId = null,
+    zero_indexed: bool = false,
+
+    pub fn deinit(fc: *FindCallable, gpa: Allocator) void {
+        const abi = fc.abi;
+        const gs = abi.PyGILState_Ensure();
+        defer abi.PyGILState_Release(gs);
+        abi.decRef(fc.callable);
+        gpa.free(fc.label);
+        fc.* = undefined;
+    }
+};
+
 pub const Request = union(enum) {
     command: Command,
     query: Query,
+    find_callable: FindCallable,
 
     pub fn deinit(r: *Request, gpa: Allocator) void {
         switch (r.*) {
             .command => |*c| c.deinit(gpa),
             .query => {},
+            .find_callable => |*fc| fc.deinit(gpa),
         }
         r.* = undefined;
     }
+};
+
+pub const RequestWithMode = struct {
+    request: Request,
+    zero_indexed: bool,
 };
 
 pub const PyValue = union(enum) {
@@ -219,6 +245,7 @@ pub const Runtime = struct {
 
     /// Pending `cv.*` request waiting for the UI thread to execute and reply.
     pending_req: ?Request = null,
+    pending_req_zero_indexed: bool = false,
     pending_reply: ?Reply = null,
 
     /// Captured stdout/stderr chunks waiting for the UI thread to drain into Console.
@@ -378,11 +405,19 @@ pub const Runtime = struct {
 
     /// Take a pending `cv.*` request for the UI thread to execute, if any.
     pub fn takeRequest(rt: *Runtime) ?Request {
+        const res = rt.takeRequestWithMode() orelse return null;
+        return res.request;
+    }
+
+    /// Take a pending `cv.*` request together with whether it was invoked through `cv.zero_indexed()`.
+    pub fn takeRequestWithMode(rt: *Runtime) ?RequestWithMode {
         rt.mutex.lockUncancelable(rt.io);
         defer rt.mutex.unlock(rt.io);
         const req = rt.pending_req orelse return null;
+        const zi = rt.pending_req_zero_indexed;
         rt.pending_req = null;
-        return req;
+        rt.pending_req_zero_indexed = false;
+        return .{ .request = req, .zero_indexed = zi };
     }
 
     /// Deliver the reply for the request previously taken via `takeRequest`.
@@ -520,6 +555,10 @@ pub const Runtime = struct {
     /// Releases the GIL, submits `req` to the UI thread, waits for reply or
     /// cancellation, and reacquires the GIL before returning.
     fn roundTripUi(rt: *Runtime, req: Request) Reply {
+        return rt.roundTripUiMode(req, false);
+    }
+
+    fn roundTripUiMode(rt: *Runtime, req: Request, zero_indexed: bool) Reply {
         const tstate = rt.abi.PyEval_SaveThread();
         defer rt.abi.PyEval_RestoreThread(tstate);
 
@@ -533,6 +572,7 @@ pub const Runtime = struct {
         }
 
         rt.pending_req = req;
+        rt.pending_req_zero_indexed = zero_indexed;
         rt.wake();
 
         while (rt.pending_reply == null and !rt.cancel_requested and !rt.stopping) {
@@ -547,6 +587,7 @@ pub const Runtime = struct {
             leftover.deinit(rt.gpa);
             rt.pending_req = null;
         }
+        rt.pending_req_zero_indexed = false;
         return Reply.makeErr(rt.gpa, .keyboard_interrupt, "Interrupted", .{}) catch .{ .ok = .none };
     }
 
@@ -1012,6 +1053,7 @@ fn makeCommandWrapper(comptime tag: Command.Tag) type {
     return struct {
         fn call(self_cap: ?*PyObject, args: ?*PyObject, kwargs: ?*PyObject) callconv(.c) ?*PyObject {
             const ctx = getCapsuleCtx(self_cap) orelse return null;
+            if (tag == .find) return callFind(ctx, args, kwargs);
             const rt = ctx.rt;
             var payload = parseStructPayload(rt.abi, rt.gpa, Payload, @tagName(tag), args, kwargs, ctx.zero_indexed) catch return null;
             if (tag == .view_window and ctx.zero_indexed) {
@@ -1019,11 +1061,106 @@ fn makeCommandWrapper(comptime tag: Command.Tag) type {
                 payload.end += 1;
             }
             const cmd = @unionInit(Command, @tagName(tag), payload);
-            var reply = rt.roundTripUi(.{ .command = cmd });
+            var reply = rt.roundTripUiMode(.{ .command = cmd }, ctx.zero_indexed);
             defer reply.deinit(rt.gpa);
             return replyToPy(rt.abi, &reply, ctx.zero_indexed);
         }
     };
+}
+
+fn callFind(ctx: *CapsuleCtx, args: ?*PyObject, kwargs: ?*PyObject) ?*PyObject {
+    const rt = ctx.rt;
+    const abi = rt.abi;
+    const nargs: usize = if (args != null) @intCast(@max(0, abi.PyTuple_Size(args))) else 0;
+    const pos0: ?*PyObject = if (nargs >= 1) abi.PyTuple_GetItem(args, 0) else null;
+    const kw0: ?*PyObject = if (kwargs != null) abi.PyDict_GetItemString(kwargs, "expr") else null;
+    if (pos0 != null and kw0 != null) {
+        abi.PyErr_SetString(abi.type_error, "find() got multiple values for argument 'expr'");
+        return null;
+    }
+    if (pos0 orelse kw0) |expr_obj| {
+        if (!abi.isStr(expr_obj)) {
+            if (abi.PyCallable_Check(expr_obj) != 0) {
+                return callFindCallable(ctx, expr_obj, args, kwargs, nargs);
+            }
+            abi.PyErr_SetString(abi.type_error, "'expr' must be a str or callable");
+            return null;
+        }
+    }
+    const payload = parseStructPayload(abi, rt.gpa, @FieldType(Command, "find"), "find", args, kwargs, ctx.zero_indexed) catch return null;
+    var reply = rt.roundTripUiMode(.{ .command = .{ .find = payload } }, ctx.zero_indexed);
+    defer reply.deinit(rt.gpa);
+    return replyToPy(abi, &reply, ctx.zero_indexed);
+}
+
+fn callFindCallable(ctx: *CapsuleCtx, fn_obj: *PyObject, args: ?*PyObject, kwargs: ?*PyObject, nargs: usize) ?*PyObject {
+    const rt = ctx.rt;
+    const abi = rt.abi;
+    if (nargs > 3) {
+        abi.setErrorFmt(abi.type_error, "find() takes at most 3 positional argument(s) ({d} given)", .{nargs});
+        return null;
+    }
+    if (kwargs != null) {
+        var pos: Py_ssize_t = 0;
+        var k: ?*PyObject = null;
+        var v: ?*PyObject = null;
+        while (abi.PyDict_Next(kwargs, &pos, &k, &v) != 0) {
+            const kstr = abi.strSlice(k) orelse {
+                abi.PyErr_SetString(abi.type_error, "find() keywords must be strings");
+                return null;
+            };
+            if (!std.mem.eql(u8, kstr, "expr") and !std.mem.eql(u8, kstr, "start") and !std.mem.eql(u8, kstr, "end")) {
+                abi.setErrorFmt(abi.type_error, "find() got an unexpected keyword argument '{s}'", .{kstr});
+                return null;
+            }
+        }
+    }
+
+    const start: ?FrameId = blk: {
+        const pos1: ?*PyObject = if (nargs >= 2) abi.PyTuple_GetItem(args, 1) else null;
+        const kw1: ?*PyObject = if (kwargs != null) abi.PyDict_GetItemString(kwargs, "start") else null;
+        if (pos1 != null and kw1 != null) {
+            abi.PyErr_SetString(abi.type_error, "find() got multiple values for argument 'start'");
+            return null;
+        }
+        const obj = pos1 orelse kw1 orelse break :blk null;
+        break :blk parsePyValue(abi, rt.gpa, ?FrameId, "start", obj, ctx.zero_indexed) catch return null;
+    };
+
+    const end: ?FrameId = blk: {
+        const pos2: ?*PyObject = if (nargs >= 3) abi.PyTuple_GetItem(args, 2) else null;
+        const kw2: ?*PyObject = if (kwargs != null) abi.PyDict_GetItemString(kwargs, "end") else null;
+        if (pos2 != null and kw2 != null) {
+            abi.PyErr_SetString(abi.type_error, "find() got multiple values for argument 'end'");
+            return null;
+        }
+        const obj = pos2 orelse kw2 orelse break :blk null;
+        break :blk parsePyValue(abi, rt.gpa, ?FrameId, "end", obj, ctx.zero_indexed) catch return null;
+    };
+
+    const raw_label: []const u8 = blk: {
+        const name_obj = abi.PyObject_GetAttrString(fn_obj, "__name__") orelse {
+            if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
+            break :blk "<callable>";
+        };
+        defer abi.decRef(name_obj);
+        break :blk abi.strSlice(name_obj) orelse "<callable>";
+    };
+    const label = rt.gpa.dupe(u8, raw_label) catch {
+        abi.PyErr_SetString(abi.runtime_error, "out of memory");
+        return null;
+    };
+    abi.incRef(fn_obj);
+    var reply = rt.roundTripUiMode(.{ .find_callable = .{
+        .abi = abi,
+        .callable = fn_obj,
+        .label = label,
+        .start = start,
+        .end = end,
+        .zero_indexed = ctx.zero_indexed,
+    } }, ctx.zero_indexed);
+    defer reply.deinit(rt.gpa);
+    return replyToPy(abi, &reply, ctx.zero_indexed);
 }
 
 // -------------------------------------------------- comptime query wrappers
@@ -1435,6 +1572,7 @@ test "exhaustive CPython round-trip: every Command.formatPython decodes identica
                     return Reply.okNone();
                 },
                 .query => return Reply.okNone(),
+                .find_callable => return Reply.okNone(),
             }
         }
     };
@@ -1489,6 +1627,7 @@ test "cv.zero_indexed() converts 0-based indices without mutating cv" {
                     },
                     else => return Reply.okNone(),
                 },
+                .find_callable => return Reply.okNone(),
             }
         }
     };
@@ -1678,4 +1817,64 @@ test "optional None, invalid optional arg, maxInt overflow, line-buffered print,
     try rt.drainOutput(&out);
     try testing.expectEqual(@as(usize, 1), out.items.len);
     try testing.expectEqualStrings("a = 1 2\n", out.items[0].text);
+}
+
+test "cv.find callable overload, zero_indexed, and cv.matches query round-trip cleanly" {
+    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    defer rt.deinit();
+
+    const Handler = struct {
+        gpa: Allocator,
+        saw_callable: bool = false,
+        saw_label_ok: bool = false,
+        saw_zero_callable: bool = false,
+        saw_matches_query: usize = 0,
+        fn handle(self: *@This(), req: Request) Reply {
+            switch (req) {
+                .find_callable => |fc| {
+                    self.saw_callable = true;
+                    if (std.mem.eql(u8, fc.label, "my_pred")) self.saw_label_ok = true;
+                    if (fc.zero_indexed) {
+                        self.saw_zero_callable = true;
+                        // Expect start=0 -> FrameId(1), end=2 -> FrameId(3)
+                        if (fc.start == null or fc.start.?.toZero().? != 0) return Reply.makeErr(self.gpa, .value, "bad start", .{}) catch Reply.okNone();
+                        if (fc.end == null or fc.end.?.toZero().? != 2) return Reply.makeErr(self.gpa, .value, "bad end", .{}) catch Reply.okNone();
+                    }
+                    const list = self.gpa.dupe(i64, &.{ 1, 3 }) catch return Reply.okNone();
+                    return .{ .ok = .{ .index_list = list } };
+                },
+                .query => |q| switch (q) {
+                    .matches => {
+                        self.saw_matches_query += 1;
+                        const list = self.gpa.dupe(i64, &.{ 2, 4 }) catch return Reply.okNone();
+                        return .{ .ok = .{ .index_list = list } };
+                    },
+                    else => return Reply.okNone(),
+                },
+                .command => return Reply.okNone(),
+            }
+        }
+    };
+
+    var h: Handler = .{ .gpa = testing.allocator };
+    const script =
+        \\def my_pred(f):
+        \\    return True
+        \\assert cv.find(my_pred) == [1, 3]
+        \\assert cv.zero_indexed().find(lambda f: True, start=0, end=2) == [0, 2]
+        \\assert cv.matches() == [2, 4]
+        \\assert cv.zero_indexed().matches() == [1, 3]
+        \\try:
+        \\    cv.find(123)
+        \\    assert False, "expected TypeError"
+        \\except TypeError:
+        \\    pass
+    ;
+    try rt.submit(script, .file, "<find_callable>");
+    try pumpUntilDone(rt, &h, Handler.handle);
+    try testing.expect(!rt.lastJobFailed());
+    try testing.expect(h.saw_callable);
+    try testing.expect(h.saw_label_ok);
+    try testing.expect(h.saw_zero_callable);
+    try testing.expectEqual(@as(usize, 2), h.saw_matches_query);
 }

@@ -5,6 +5,7 @@ const cv = @import("chemviewer");
 const ui = @import("ui.zig");
 const App = @import("App.zig");
 const plot = @import("plot.zig");
+const find_mod = @import("find.zig");
 const data_mod = @import("data.zig");
 const Lane = data_mod.Lane;
 const Scale = cv.scale.Scale;
@@ -142,9 +143,15 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
             if (al.confirmed) "" else ": ",
         }) catch "";
         laneLabel(app, a, axis, top, label, doubt, label_col, n, al.confirmed);
-        if (plot.markedRange(app)) |r| if (h > c.igGetFontSize() * 3) {
-            rangeNote(dl, axis.x0 + 6, top + c.igGetFontSize() * 1.3, label_col, r, rangeLocked(a, lane.column, al, r));
-        };
+        const marked = plot.markedRange(app);
+        const find_active = app.find.isActive();
+        if ((marked != null or find_active) and h > c.igGetFontSize() * 3) {
+            const over = if (find_active)
+                find_mod.rangeOverMatchesAligned(app.find.matches.items(), marked, values, al)
+            else
+                rangeLocked(a, lane.column, al, marked.?);
+            find_mod.drawLaneStatsNote(dl, axis.x0 + 6, top + c.igGetFontSize() * 1.3, label_col, marked, find_active, over);
+        }
     }
 
     // At the playhead, at the right end.

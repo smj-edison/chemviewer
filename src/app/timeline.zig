@@ -150,6 +150,9 @@ pub fn draw(app: *App, h: f32) void {
     c.igSameLine(0, -1);
     if (c.igButton("+ Data", ui.v2(0, 0))) data_mod.togglePanel(app);
     ui.tooltip("Plot data from other files: PLUMED, MD logs, or any file with named variables. Files can be dropped on the window, too.");
+    c.igSameLine(0, -1);
+    if (c.igButton("Find", ui.v2(0, 0))) App.find_mod.togglePanel(app);
+    ui.tooltip("Find frames matching a Python expression (Ctrl+F). Step with ] / F3 and [ / Shift+F3.");
 
     plot.draw(app, d);
 }
