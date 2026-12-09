@@ -17,6 +17,7 @@ const ui = @import("ui.zig");
 const plot_mod = @import("plot.zig");
 const data_mod = @import("data.zig");
 const find_mod = @import("find.zig");
+const computed_mod = @import("computed.zig");
 const recall_mod = @import("recall.zig");
 const drag_mod = @import("drag.zig");
 
@@ -52,6 +53,7 @@ pub const State = struct {
         save: void,
         leave: struct { document: u64, kind: LeaveKind },
         find: void,
+        computed_scan: struct { var_id: u64 },
     };
 
     pub const LeaveKind = enum { open, reload, close, paste };
@@ -122,6 +124,7 @@ pub fn stop(app: *App) void {
             .leave => app.clearLeaving(),
             .save => app.stopSavingCancelled(),
             .find => find_mod.stop(app),
+            .computed_scan => |cs| computed_mod.removeById(app, cs.var_id),
             .goto, .diff_ref => {},
         }
         s.parked = null;
@@ -187,6 +190,7 @@ pub fn update(app: *App) void {
     // 2. Check if a parked async operation has finished (or was cancelled by Stop).
     if (s.parked) |parked| {
         if (rt.isCancelRequested() or !rt.isRunning()) {
+            if (parked == .computed_scan) computed_mod.removeById(app, parked.computed_scan.var_id);
             s.parked = null;
         } else switch (checkParked(app, parked)) {
             .still_waiting => return,
@@ -206,7 +210,7 @@ pub fn update(app: *App) void {
     while (rt.takeRequestWithMode()) |item| {
         var r = item.request;
         defer r.deinit(app.gpa);
-        const outcome = handleScriptRequest(app, r, item.zero_indexed);
+        const outcome = handleScriptRequest(app, &r, item.zero_indexed);
         switch (outcome) {
             .reply => |rep| rt.deliverReply(rep),
             .park => |p| {
@@ -318,6 +322,62 @@ fn checkParked(app: *App, parked: State.Parked) ParkProgress {
                 .idle, .scanning => errReply(app, .runtime, "Find aborted", .{}),
             } };
         },
+        .computed_scan => |cs| {
+            const v = app.computed.findById(cs.var_id) orelse
+                return .{ .done = errReply(app, .runtime, "Computed variable was removed", .{}) };
+            v.mutex.lockUncancelable(app.io);
+            const st = v.state;
+            v.mutex.unlock(app.io);
+            switch (st) {
+                .scanning => return .still_waiting,
+                .done => {
+                    v.joinTask(app.io, app.gpa);
+                    return .{ .done = py.Reply.okNone() };
+                },
+                .cancelled => {
+                    computed_mod.removeById(app, cs.var_id);
+                    return .{ .done = errReply(app, .keyboard_interrupt, "Interrupted", .{}) };
+                },
+                .failed => |msg| {
+                    const rep = errReply(app, .runtime, "{s}", .{msg});
+                    computed_mod.removeById(app, cs.var_id);
+                    return .{ .done = rep };
+                },
+            }
+        },
+    }
+}
+
+fn addVariableErrReply(app: *App, e: computed_mod.AddError, name: []const u8) py.Reply {
+    return switch (e) {
+        error.NoDocument => errReply(app, .runtime, "No document is open", .{}),
+        error.PythonUnavailable => errReply(app, .runtime, "Python 3.9+ is not available", .{}),
+        error.EmptyExpression => errReply(app, .value, "Expression must not be empty", .{}),
+        error.EmptyName => errReply(app, .value, "Variable name must not be empty", .{}),
+        error.DuplicateName => errReply(app, .value, "Computed variable '{s}' already exists", .{name}),
+        error.OutOfMemory => errReply(app, .runtime, "out of memory", .{}),
+    };
+}
+
+fn finishOrParkComputedScan(app: *App, v: *computed_mod.ComputedVariable) DispatchOutcome {
+    v.mutex.lockUncancelable(app.io);
+    const st = v.state;
+    v.mutex.unlock(app.io);
+    switch (st) {
+        .scanning => return .{ .park = .{ .computed_scan = .{ .var_id = v.id } } },
+        .done => {
+            v.joinTask(app.io, app.gpa);
+            return .{ .reply = py.Reply.okNone() };
+        },
+        .cancelled => {
+            computed_mod.removeById(app, v.id);
+            return .{ .reply = errReply(app, .keyboard_interrupt, "Interrupted", .{}) };
+        },
+        .failed => |msg| {
+            const rep = errReply(app, .runtime, "{s}", .{msg});
+            computed_mod.removeById(app, v.id);
+            return .{ .reply = rep };
+        },
     }
 }
 
@@ -356,8 +416,8 @@ fn saveWhatErrReply(app: *App, e: anyerror) py.Reply {
     };
 }
 
-fn handleScriptRequest(app: *App, req: py.Request, zero_indexed: bool) DispatchOutcome {
-    switch (req) {
+fn handleScriptRequest(app: *App, req: *py.Request, zero_indexed: bool) DispatchOutcome {
+    switch (req.*) {
         .query => |q| return .{ .reply = executeQuery(app, q) },
         .find_callable => |fc| {
             find_mod.startScan(
@@ -368,6 +428,12 @@ fn handleScriptRequest(app: *App, req: py.Request, zero_indexed: bool) DispatchO
                 fc.zero_indexed,
             ) catch |e| return .{ .reply = findStartErrReply(app, e) };
             return .{ .park = .find };
+        },
+        .add_variable_callable => |*cb| {
+            const v = computed_mod.addCallable(app, cb.callable, cb.abi, cb.name, cb.unit, cb.plot, cb.zero_indexed) catch |e|
+                return .{ .reply = addVariableErrReply(app, e, cb.name) };
+            cb.transferred = true;
+            return finishOrParkComputedScan(app, v);
         },
         .command => |cmd| {
             // Commands that may complete asynchronously when invoked from Python.
@@ -386,6 +452,11 @@ fn handleScriptRequest(app: *App, req: py.Request, zero_indexed: bool) DispatchO
                     app.pullFrame();
                     if (d.display.real.frame != null and d.display.real.index == idx) return .{ .reply = py.Reply.okNone() };
                     return .{ .park = .{ .goto = .{ .index = idx } } };
+                },
+                .add_variable => |av| {
+                    const v = computed_mod.addExpr(app, av.expr, av.name, av.unit, av.plot, zero_indexed) catch |e|
+                        return .{ .reply = addVariableErrReply(app, e, av.name orelse av.expr) };
+                    return finishOrParkComputedScan(app, v);
                 },
                 .goto => |g| {
                     const d = &(app.doc orelse return .{ .reply = errReply(app, .runtime, "No document is open", .{}) });
@@ -968,7 +1039,18 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
                 }
                 return errReply(app, .value, "Current document has no reaction path axis", .{});
             }
-            return errReply(app, .value, "Variable axis '{s}' requires source=... (only 'frame' and 'path' have no source)", .{sa.name});
+            if (app.computed.findByName(sa.name)) |v| {
+                const n = if (app.doc) |d| d.frameCount() else 0;
+                if (computed_mod.axisRefusal(app, v, n)) |r| {
+                    if (r != .reading) {
+                        var buf: [64]u8 = undefined;
+                        return errReply(app, .value, "Computed variable '{s}' can't be the axis: {s}", .{ sa.name, r.write(&buf) });
+                    }
+                }
+                app.data.axis = .{ .computed = v.id };
+                return py.Reply.okNone();
+            }
+            return errReply(app, .value, "Variable axis '{s}' requires source=... (only 'frame', 'path', and computed variables have no source)", .{sa.name});
         },
         .view_window => |vw| {
             if (!std.math.isFinite(vw.start) or !std.math.isFinite(vw.end) or vw.start >= vw.end) {
@@ -997,6 +1079,7 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
             plot_mod.resetScales(app);
             return py.Reply.okNone();
         },
+        // ---- Find frames (D37 Ticket 04)
         .find => |f| {
             find_mod.startScan(app, .{ .expr = f.expr }, f.start, f.end, false) catch |e| return findStartErrReply(app, e);
             return py.Reply.okNone();
@@ -1011,6 +1094,30 @@ pub fn executeCommand(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
         .prev_match => {
             _ = find_mod.stepMatch(app, false) catch |e| return findStepErrReply(app, e);
+            return py.Reply.okNone();
+        },
+
+        // ---- Computed variables (D37 Ticket 03)
+        .add_variable => |av| {
+            _ = computed_mod.addExpr(app, av.expr, av.name, av.unit, av.plot, false) catch |e|
+                return addVariableErrReply(app, e, av.name orelse av.expr);
+            return py.Reply.okNone();
+        },
+        .remove_variable => |rv| {
+            computed_mod.removeByName(app, rv.name) catch
+                return errReply(app, .value, "No computed variable named '{s}'", .{rv.name});
+            return py.Reply.okNone();
+        },
+        .variable_lane => |vl| {
+            const v = app.computed.findByName(vl.name) orelse
+                return errReply(app, .value, "No computed variable named '{s}'", .{vl.name});
+            v.has_lane = vl.on;
+            return py.Reply.okNone();
+        },
+        .variable_dots => |vd| {
+            const v = app.computed.findByName(vd.name) orelse
+                return errReply(app, .value, "No computed variable named '{s}'", .{vd.name});
+            v.points = vd.on;
             return py.Reply.okNone();
         },
     }
@@ -1295,6 +1402,25 @@ fn executeQuery(app: *App, q: py.Query) py.Reply {
             return .{ .ok = .{ .str_list = list } };
         },
         .matches => return matchesReply(app),
+        .variables => {
+            const items = app.computed.vars.items;
+            const list = app.gpa.alloc([]u8, items.len) catch return errReply(app, .runtime, "out of memory", .{});
+            for (items, list, 0..) |v, *dst, filled| {
+                dst.* = app.gpa.dupe(u8, v.name) catch {
+                    for (list[0..filled]) |s| app.gpa.free(s);
+                    app.gpa.free(list);
+                    return errReply(app, .runtime, "out of memory", .{});
+                };
+            }
+            return .{ .ok = .{ .str_list = list } };
+        },
+        .variable_values => |vv| {
+            const v = app.computed.findByName(vv.name) orelse
+                return errReply(app, .value, "No computed variable named '{s}'", .{vv.name});
+            const vals = computed_mod.copyValues(app, app.gpa, v) catch
+                return errReply(app, .runtime, "out of memory", .{});
+            return .{ .ok = .{ .opt_float_list = vals } };
+        },
         .positions => |p| {
             var qf = switch (loadFrameForQuery(app, p.frame)) {
                 .ok => |f| f,

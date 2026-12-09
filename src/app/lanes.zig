@@ -11,7 +11,7 @@ const Lane = data_mod.Lane;
 const Scale = cv.scale.Scale;
 
 /// Told apart with any colour vision (after Okabe and Ito), on light and dark.
-fn color(app: *const App, i: usize) u32 {
+pub fn color(app: *const App, i: usize) u32 {
     const light = [_][3]f32{ .{ 0.75, 0.30, 0.0 }, .{ 0.0, 0.50, 0.36 }, .{ 0.65, 0.30, 0.52 }, .{ 0.0, 0.36, 0.60 }, .{ 0.50, 0.42, 0.0 } };
     const dark = [_][3]f32{ .{ 0.95, 0.60, 0.25 }, .{ 0.15, 0.78, 0.60 }, .{ 0.88, 0.60, 0.76 }, .{ 0.40, 0.72, 0.95 }, .{ 0.92, 0.86, 0.35 } };
     const rgb = (if (app.style.theme == .light) light else dark)[i % light.len];
@@ -222,7 +222,7 @@ fn outside(dl: *c.ImDrawList, al: cv.alignment.Alignment, rows: usize, n: usize,
 /// the lowest and highest per column.
 /// `complete`: there are no more values, and the last holds to the trajectory's end.
 /// Stale samples are dashed, with hollow dots: not told by colour alone.
-pub fn curve(dl: *c.ImDrawList, points: bool, complete: bool, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, pad: f32, col: u32, edited: Edited) void {
+pub fn curve(dl: *c.ImDrawList, points: bool, complete: bool, values: []const f64, pyramid: *const cv.pyramid.Pyramid, al: cv.alignment.Alignment, scale: Scale, axis: plot.Axis, n: usize, top: f32, h: f32, pad: f32, col: u32, edited: anytype) void {
     const rows = values.len;
     const in_view = axis.rows(al, rows);
     // The line that comes into view from the left, too.

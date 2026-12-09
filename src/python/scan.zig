@@ -379,6 +379,9 @@ var inactive_frame_state: ActiveFrameState = .{};
 var inactive_abi: std.atomic.Value(?*const Abi) = .init(null);
 var test_positions_built: std.atomic.Value(usize) = .init(0);
 
+/// True on threads currently executing a worker-side scan, preventing re-entrant `cv.*` UI round-trips.
+pub threadlocal var in_scan: bool = false;
+
 fn getActiveState(self_cap: ?*PyObject) ?struct { abi: *const Abi, state: *ActiveFrameState, eval: *FrameEval } {
     const fallback_abi = inactive_abi.load(.acquire) orelse return null;
     const raw = fallback_abi.PyCapsule_GetPointer(self_cap, frame_capsule_name.ptr) orelse return null;
@@ -939,6 +942,8 @@ pub fn scanScalar(
     sink: ScalarSink,
 ) ScanOutcome {
     if (isCancelled(opts)) return .cancelled;
+    in_scan = true;
+    defer in_scan = false;
 
     var state: ActiveFrameState = .{
         .abi = env.abi,
@@ -1037,6 +1042,8 @@ pub fn scanBool(
     sink: BoolSink,
 ) ScanOutcome {
     if (isCancelled(opts)) return .cancelled;
+    in_scan = true;
+    defer in_scan = false;
 
     var state: ActiveFrameState = .{
         .abi = env.abi,
@@ -1134,6 +1141,8 @@ pub fn evalScalarFrame(
     frame_index: usize,
     zero_indexed: bool,
 ) ScalarEvalResult {
+    in_scan = true;
+    defer in_scan = false;
     var state: ActiveFrameState = .{
         .abi = env.abi,
         .snapshot = snapshot,
@@ -1185,6 +1194,8 @@ pub fn evalBoolFrame(
     frame_index: usize,
     zero_indexed: bool,
 ) BoolEvalResult {
+    in_scan = true;
+    defer in_scan = false;
     var state: ActiveFrameState = .{
         .abi = env.abi,
         .snapshot = snapshot,

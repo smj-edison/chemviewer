@@ -493,7 +493,7 @@ pub fn main(init: std.process.Init) !u8 {
             reported = true;
             if (args.screenshot == null) break;
         };
-        const idle = !app.playing and app.saving == null and !app.data.reading() and !app.consoleBusy() and app.isSettled() and startup.phase == .done;
+        const idle = !app.playing and app.saving == null and !app.data.reading() and !app.computed.anyScanning(io) and !app.consoleBusy() and app.isSettled() and startup.phase == .done;
         var wait_ms: i32 = if (app.messages.fading(app.seconds())) 16 else 100;
         // Not past the next event of a replay, as the user's wasn't.
         if (player) |*p| if (replay_from) |from| {
@@ -1000,7 +1000,7 @@ const Startup = struct {
                     s.phase = .done;
                     return .none;
                 }
-                if (app.data.reading()) return .none;
+                if (app.data.reading() or app.computed.anyScanning(io)) return .none;
                 // A few frames for ImGui windows to size themselves and the scene to rebuild.
                 s.settle_frames += 1;
                 if (s.settle_frames >= 4) return .screenshot;
@@ -1206,6 +1206,7 @@ test {
     _ = @import("app/messages.zig");
     _ = @import("app/plot.zig");
     _ = @import("app/find.zig");
+    _ = @import("app/computed.zig");
     _ = @import("app/occlusion.zig");
     _ = @import("python/abi.zig");
     _ = @import("python/runtime.zig");

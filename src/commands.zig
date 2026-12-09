@@ -141,6 +141,12 @@ pub const Command = union(enum) {
     next_match: struct {},
     prev_match: struct {},
 
+    // Computed variables (D37)
+    add_variable: struct { expr: []const u8, name: ?[]const u8 = null, unit: ?[]const u8 = null, plot: bool = true },
+    remove_variable: struct { name: []const u8 },
+    variable_lane: struct { name: []const u8, on: bool = true },
+    variable_dots: struct { name: []const u8, on: bool = true },
+
     pub const Tag = std.meta.Tag(Command);
 
     /// True for camera moves that only echo when the Console's Verbose mode is on.
@@ -414,6 +420,10 @@ pub fn sampleForTag(tag: Command.Tag) Command {
         .clear_find => .{ .clear_find = .{} },
         .next_match => .{ .next_match = .{} },
         .prev_match => .{ .prev_match = .{} },
+        .add_variable => .{ .add_variable = .{ .expr = "d(1, 2)", .name = "bond", .unit = "Å", .plot = false } },
+        .remove_variable => .{ .remove_variable = .{ .name = "bond" } },
+        .variable_lane => .{ .variable_lane = .{ .name = "bond", .on = false } },
+        .variable_dots => .{ .variable_dots = .{ .name = "bond", .on = false } },
     };
 }
 
@@ -469,6 +479,26 @@ test "formatPython emits crisp Python for required, defaulted, and escaped args"
     try testing.expectEqualStrings(
         "cv.save(\"out.traj\", what=\"range\", range=[2, 10])",
         try fmtBuf(&buf, .{ .save = .{ .path = "out.traj", .what = .range, .range = .{ FrameId.fromZero(1), FrameId.fromZero(9) } } }),
+    );
+    try testing.expectEqualStrings(
+        "cv.add_variable(\"d(1, 2)\")",
+        try fmtBuf(&buf, .{ .add_variable = .{ .expr = "d(1, 2)" } }),
+    );
+    try testing.expectEqualStrings(
+        "cv.add_variable(\"d(1, 2)\", name=\"bond\", unit=\"Å\", plot=False)",
+        try fmtBuf(&buf, .{ .add_variable = .{ .expr = "d(1, 2)", .name = "bond", .unit = "Å", .plot = false } }),
+    );
+    try testing.expectEqualStrings(
+        "cv.remove_variable(\"bond\")",
+        try fmtBuf(&buf, .{ .remove_variable = .{ .name = "bond" } }),
+    );
+    try testing.expectEqualStrings(
+        "cv.variable_lane(\"bond\", on=False)",
+        try fmtBuf(&buf, .{ .variable_lane = .{ .name = "bond", .on = false } }),
+    );
+    try testing.expectEqualStrings(
+        "cv.variable_dots(\"bond\")",
+        try fmtBuf(&buf, .{ .variable_dots = .{ .name = "bond", .on = true } }),
     );
 }
 
