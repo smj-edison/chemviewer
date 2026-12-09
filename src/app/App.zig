@@ -7864,3 +7864,271 @@ test "D37 Ticket 03: computed variables API, callables, zero_indexed, live edit 
     t.app.closeDocument();
     try expectEqual(@as(usize, 0), t.app.computed.vars.items.len);
 }
+
+test "D37 Ticket 06: close and reopen restores expression computed variables, layout, fitted scale, X-axis, and omits callables" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    {
+        var xyz: Io.Writer.Allocating = .init(TestApp.gpa);
+        defer xyz.deinit();
+        for (0..5) |i| {
+            const x = 1.0 + @as(f64, @floatFromInt(i)) * 0.5;
+            try xyz.writer.print("2\nenergy={d}\nH 0 0 0\nH {d} 0 0\n", .{ -10.0 + @as(f64, @floatFromInt(i)), x });
+        }
+        try f.tmp.dir.writeFile(TestApp.io, .{ .sub_path = "run.xyz", .data = xyz.written() });
+        try f.tmp.dir.writeFile(TestApp.io, .{
+            .sub_path = "colvar",
+            .data = "time cv1\n0 0\n1 10\n2 20\n3 30\n4 40\n",
+        });
+    }
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    t.app.keeper = try f.keeper();
+
+    t.app.openFile(try f.path("run.xyz"));
+    data_mod.attach(&t.app, try f.path("colvar"));
+    try readAll(&t.app);
+    t.app.data.sources.items[0].confirm(5);
+
+    try runPython(&t,
+        \\cv.add_variable("d(1, 2)")
+        \\cv.add_variable('data("colvar", "cv1") + 1', name="shifted", unit="kJ/mol", plot=False)
+        \\cv0 = cv.zero_indexed()
+        \\cv0.add_variable("d(0, 1)", name="zero_d", unit="")
+        \\cv.add_variable(lambda f: f.d(1, 2) * 100.0, name="session_cb")
+        \\cv.set_axis("d(1, 2)")
+    );
+    try expectEqual(@as(usize, 4), t.app.computed.vars.items.len);
+
+    // Customize lane layout, dots, collapsed state, and fitted scale before closing.
+    const orig_d = t.app.computed.findByName("d(1, 2)").?;
+    orig_d.slot.resize(7.5);
+    orig_d.points = true;
+    orig_d.fitted = .{ .lo = 0.5, .hi = 4.0 };
+    const orig_shifted = t.app.computed.findByName("shifted").?;
+    orig_shifted.slot.collapsed = true;
+
+    t.app.closeDocument();
+    try expectEqual(@as(usize, 0), t.app.computed.vars.items.len);
+
+    // Reopen: string expressions, layout, and computed X-axis come back and re-evaluate; callable is omitted.
+    t.app.openFile(try f.path("run.xyz"));
+    try readAll(&t.app);
+    computed_mod.update(&t.app);
+    try waitComputedDone(&t.app);
+
+    try expectEqual(@as(usize, 3), t.app.computed.vars.items.len);
+    try expect(t.app.computed.findByName("session_cb") == null);
+
+    const v_d = t.app.computed.findByName("d(1, 2)").?;
+    try expect(v_d.has_lane);
+    try expect(v_d.points);
+    try expectEqual(@as(f32, 7.5), v_d.slot.height);
+    try expect(!v_d.slot.collapsed);
+    try expectEqual(@as(?cv.scale.Scale, .{ .lo = 0.5, .hi = 4.0 }), v_d.fitted);
+    try std.testing.expectEqualStrings("Å", v_d.unit.?);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), computed_mod.sampleAt(&t.app, v_d, 0).value.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), computed_mod.sampleAt(&t.app, v_d, 4).value.?, 1e-6);
+
+    const v_shifted = t.app.computed.findByName("shifted").?;
+    try expect(!v_shifted.has_lane);
+    try expect(v_shifted.slot.collapsed);
+    try std.testing.expectEqualStrings("kJ/mol", v_shifted.unit.?);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), computed_mod.sampleAt(&t.app, v_shifted, 0).value.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 41.0), computed_mod.sampleAt(&t.app, v_shifted, 4).value.?, 1e-6);
+
+    const v_zero = t.app.computed.findByName("zero_d").?;
+    try expect(v_zero.zero_indexed);
+    try expect(v_zero.unit == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), computed_mod.sampleAt(&t.app, v_zero, 2).value.?, 1e-6);
+
+    // Computed X-axis was restored and resolves to a working coordinate.
+    try expect(t.app.data.axis != null and t.app.data.axis.? == .computed);
+    try expectEqual(v_d.id, t.app.data.axis.?.computed);
+    t.app.timeline.updateCoord(&t.app, &t.app.doc.?);
+    try expect(t.app.timeline.coord != null);
+    try std.testing.expectEqualStrings("Å", plot_mod.coordUnit(&t.app).?);
+
+    // If the active X-axis was a session-only callable, reopening falls back cleanly to frames.
+    try runPython(&t,
+        \\cv.add_variable(lambda f: float(f.frame), name="cb_axis")
+        \\cv.set_axis("cb_axis")
+    );
+    t.app.closeDocument();
+    t.app.openFile(try f.path("run.xyz"));
+    try readAll(&t.app);
+    computed_mod.update(&t.app);
+    try waitComputedDone(&t.app);
+
+    try expect(t.app.computed.findByName("cb_axis") == null);
+    try expectEqual(@as(usize, 3), t.app.computed.vars.items.len);
+    try expect(t.app.data.axis == null);
+}
+
+test "D37 Ticket 06: reopening without Python keeps computed variables pending and evaluates once Python connects" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    {
+        var xyz: Io.Writer.Allocating = .init(TestApp.gpa);
+        defer xyz.deinit();
+        for (0..4) |i| {
+            const x = 1.0 + @as(f64, @floatFromInt(i));
+            try xyz.writer.print("2\nenergy=0\nH 0 0 0\nH {d} 0 0\n", .{x});
+        }
+        try f.tmp.dir.writeFile(TestApp.io, .{ .sub_path = "run.xyz", .data = xyz.written() });
+    }
+
+    // First session: create and remember a computed variable + computed X-axis.
+    {
+        var t1: TestApp = try .init(1);
+        defer t1.deinit();
+        t1.app.keeper = try f.keeper();
+        t1.app.openFile(try f.path("run.xyz"));
+        try runPython(&t1,
+            \\cv.add_variable("d(1, 2)")
+            \\cv.set_axis("d(1, 2)")
+        );
+        t1.app.closeDocument();
+    }
+
+    // Second session: Python is initially unavailable -> restored cleanly as .pending without crashing.
+    var t2: TestApp = try .init(1);
+    defer t2.deinit();
+    t2.app.keeper = try f.keeper();
+    t2.app.console.init_error = try TestApp.gpa.dupe(u8, "Python 3.9+ unavailable");
+    t2.app.openFile(try f.path("run.xyz"));
+
+    try expectEqual(@as(usize, 1), t2.app.computed.vars.items.len);
+    const v_pending = t2.app.computed.findByName("d(1, 2)").?;
+    try expect(t2.app.console.init_error != null);
+    try expect(t2.app.console.runtime == null);
+    try expect(!t2.app.computed.anyScanning(t2.app.io));
+    try expect(t2.app.data.axis != null and t2.app.data.axis.? == .computed);
+    try expectEqual(v_pending.id, t2.app.data.axis.?.computed);
+    // Updating coord while pending does not wipe the restored computed X-axis.
+    t2.app.timeline.updateCoord(&t2.app, &t2.app.doc.?);
+    try expect(t2.app.data.axis != null and t2.app.data.axis.? == .computed);
+    try expect(t2.app.timeline.coord == null);
+
+    // Closing without ever connecting Python still preserves the remembered variable and axis.
+    t2.app.closeDocument();
+    t2.app.openFile(try f.path("run.xyz"));
+    try expectEqual(@as(usize, 1), t2.app.computed.vars.items.len);
+    try expect(t2.app.data.axis != null and t2.app.data.axis.? == .computed);
+
+    // Once Python connects, pending computed variables automatically start and finish evaluating.
+    try expect(console_mod.startRuntime(&t2.app));
+    try expect(t2.app.computed.anyScanning(t2.app.io) or t2.app.computed.findByName("d(1, 2)").?.state == .done);
+    try waitComputedDone(&t2.app);
+
+    const v_done = t2.app.computed.findByName("d(1, 2)").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), computed_mod.sampleAt(&t2.app, v_done, 0).value.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0), computed_mod.sampleAt(&t2.app, v_done, 3).value.?, 1e-6);
+    t2.app.timeline.updateCoord(&t2.app, &t2.app.doc.?);
+    try expect(t2.app.timeline.coord != null);
+    try std.testing.expectEqualStrings("Å", plot_mod.coordUnit(&t2.app).?);
+}
+
+test "D37 Ticket 06: F5 reload preserves active computed variables (expr and callable), layout, and X-axis and re-evaluates on reloaded trajectory" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    {
+        var xyz: Io.Writer.Allocating = .init(TestApp.gpa);
+        defer xyz.deinit();
+        for (0..4) |i| {
+            const x = 1.0 + @as(f64, @floatFromInt(i));
+            try xyz.writer.print("2\nenergy=0\nH 0 0 0\nH {d} 0 0\n", .{x});
+        }
+        try f.tmp.dir.writeFile(TestApp.io, .{ .sub_path = "run.xyz", .data = xyz.written() });
+        try f.tmp.dir.writeFile(TestApp.io, .{
+            .sub_path = "colvar",
+            .data = "time cv1\n0 0\n1 10\n2 20\n3 30\n",
+        });
+    }
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    t.app.openFile(try f.path("run.xyz"));
+    data_mod.attach(&t.app, try f.path("colvar"));
+    try readAll(&t.app);
+    t.app.data.sources.items[0].confirm(4);
+
+    try runPython(&t,
+        \\cv.add_variable("d(1, 2)")
+        \\cv.add_variable(lambda f: f.d(1, 2) * 10.0, name="cb10", unit="pm")
+        \\cv.add_variable('data("colvar", "cv1") + 5', name="col_plus")
+        \\cv.set_axis("cb10")
+    );
+    const d_before = t.app.computed.findByName("d(1, 2)").?;
+    d_before.slot.resize(6.0);
+    d_before.points = true;
+    d_before.fitted = .{ .lo = 0.5, .hi = 9.0 };
+    t.app.computed.findByName("cb10").?.slot.collapsed = true;
+
+    // Update trajectory & colvar on disk: 6 frames with shifted coordinates.
+    {
+        var xyz: Io.Writer.Allocating = .init(TestApp.gpa);
+        defer xyz.deinit();
+        for (0..6) |i| {
+            const x = 1.5 + @as(f64, @floatFromInt(i));
+            try xyz.writer.print("2\nenergy=0\nH 0 0 0\nH {d} 0 0\n", .{x});
+        }
+        try f.tmp.dir.writeFile(TestApp.io, .{ .sub_path = "run.xyz", .data = xyz.written() });
+        try f.tmp.dir.writeFile(TestApp.io, .{
+            .sub_path = "colvar",
+            .data = "time cv1\n0 0\n1 10\n2 20\n3 30\n4 40\n5 50\n",
+        });
+    }
+
+    // F5 reload preserves all three variables in order and re-evaluates against the 6 reloaded frames.
+    t.app.leave(.reload);
+    try readAll(&t.app);
+    computed_mod.update(&t.app);
+    try waitComputedDone(&t.app);
+
+    try expectEqual(@as(usize, 6), t.app.doc.?.frameCount());
+    try expectEqual(@as(usize, 3), t.app.computed.vars.items.len);
+    try std.testing.expectEqualStrings("d(1, 2)", t.app.computed.vars.items[0].name);
+    try std.testing.expectEqualStrings("cb10", t.app.computed.vars.items[1].name);
+    try std.testing.expectEqualStrings("col_plus", t.app.computed.vars.items[2].name);
+
+    const v_d = t.app.computed.vars.items[0];
+    try expectEqual(@as(f32, 6.0), v_d.slot.height);
+    try expect(v_d.points);
+    try expectEqual(@as(?cv.scale.Scale, .{ .lo = 0.5, .hi = 9.0 }), v_d.fitted);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), computed_mod.sampleAt(&t.app, v_d, 0).value.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 6.5), computed_mod.sampleAt(&t.app, v_d, 5).value.?, 1e-6);
+
+    const v_cb = t.app.computed.vars.items[1];
+    try expect(v_cb.slot.collapsed);
+    try std.testing.expectEqualStrings("pm", v_cb.unit.?);
+    try std.testing.expectApproxEqAbs(@as(f64, 15.0), computed_mod.sampleAt(&t.app, v_cb, 0).value.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 65.0), computed_mod.sampleAt(&t.app, v_cb, 5).value.?, 1e-6);
+
+    const v_col = t.app.computed.vars.items[2];
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), computed_mod.sampleAt(&t.app, v_col, 0).value.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 55.0), computed_mod.sampleAt(&t.app, v_col, 5).value.?, 1e-6);
+
+    // Callable X-axis stayed active across reload and resolves cleanly.
+    try expect(t.app.data.axis != null and t.app.data.axis.? == .computed);
+    try expectEqual(v_cb.id, t.app.data.axis.?.computed);
+    t.app.timeline.updateCoord(&t.app, &t.app.doc.?);
+    try expect(t.app.timeline.coord != null);
+
+    // Expression X-axis also survives reload cleanly.
+    try runPython(&t, "cv.set_axis('d(1, 2)')");
+    t.app.leave(.reload);
+    try readAll(&t.app);
+    computed_mod.update(&t.app);
+    try waitComputedDone(&t.app);
+    const v_d2 = t.app.computed.findByName("d(1, 2)").?;
+    try expect(t.app.data.axis != null and t.app.data.axis.? == .computed);
+    try expectEqual(v_d2.id, t.app.data.axis.?.computed);
+
+    // Failed reload (missing file on disk) leaves existing state intact with zero leaks.
+    try f.tmp.dir.deleteFile(TestApp.io, "run.xyz");
+    t.app.leave(.reload);
+    try expectEqual(@as(usize, 3), t.app.computed.vars.items.len);
+    try expect(t.app.computed.findByName("cb10") != null);
+}
