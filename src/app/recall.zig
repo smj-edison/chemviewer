@@ -66,6 +66,7 @@ pub fn capture(app: *App, arena: std.mem.Allocator) !?recall.Entry {
     var axis: recall.Axis = .frames;
     if (s.axis) |x| axis = switch (x) {
         .path => .path,
+        .computed => .frames,
         .variable => |v| .{ .column = .{ .source = indexOf(which.items, v.source), .name = v.source.table.columns[v.column].name } },
     };
     // The missing ones' lanes and axis.

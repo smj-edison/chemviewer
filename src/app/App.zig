@@ -17,6 +17,7 @@ const lasso = @import("lasso.zig");
 const drag_mod = @import("drag.zig");
 const messages_mod = @import("messages.zig");
 pub const console_mod = @import("console.zig");
+pub const computed_mod = @import("computed.zig");
 const Frame = cv.Frame;
 const Vec3 = cv.math.Vec3;
 
@@ -75,6 +76,7 @@ rest: ?struct { frame: usize, part: f64 } = null,
 plot_drag: ?usize = null,
 timeline: plot_mod.State = .{},
 data: data_mod.State = .{},
+computed: computed_mod.State = .{},
 /// Keep the structure's orientation steady across frames (see `cv.lock`).
 lock_rotation: bool = false,
 rotation_lock: ?cv.lock.RotationLock = null,
@@ -188,6 +190,9 @@ pub fn deinit(app: *App) void {
 
 /// Everything but the renderer.
 fn deinitState(app: *App) void {
+    // Cancel and join all background computed-variable scans while both `console.runtime`
+    // and `doc.source` are still alive, and release any callable PyObjects cleanly.
+    app.computed.clear(app.io, app.gpa);
     app.console.deinit(app.gpa);
     if (app.settings_changed or app.settings_unsaved) app.saveSettings();
     if (app.settings_path) |p| app.gpa.free(p);
@@ -196,6 +201,7 @@ fn deinitState(app: *App) void {
     app.closeDocument();
     recall_mod.flush(app);
     if (app.keeper) |*k| k.deinit();
+    app.computed.deinit(app.io, app.gpa);
     app.data.deinit(app.gpa);
     app.session.deinit();
     app.clearLeaving();
@@ -237,6 +243,8 @@ pub fn seconds(app: *const App) f64 {
 pub fn closeDocument(app: *App) void {
     recall_mod.save(app);
     app.stopSaving();
+    // Cancel & join any background computed scans before destroying `doc.source`!
+    app.computed.clear(app.io, app.gpa);
     app.data.clear(app.gpa);
     app.endDrag(false);
     app.session.clear();
@@ -610,6 +618,7 @@ pub fn update(app: *App) void {
     app.finishSaveDialog();
     app.saveSome(0.01);
     data_mod.update(app);
+    computed_mod.update(app);
     console_mod.update(app);
 
     const d = &(app.doc orelse return);
@@ -1895,6 +1904,7 @@ fn commitKeeping(app: *App, edit: *cv.edit.Transaction, kept: ?cv.picks.Kept) !b
     }
     app.unlockRotation();
     app.showChanged(edit.index, show);
+    computed_mod.reevaluateFrame(app, edit.index);
     return true;
 }
 
@@ -1925,6 +1935,7 @@ fn showSessionChange(app: *App, index: usize) void {
         // Out of memory: `update` tries again.
         d.display.real.hide(app.gpa);
     }
+    computed_mod.reevaluateFrame(app, index);
 }
 
 /// Delete the selected atoms from the current frame (undoable).
@@ -6282,12 +6293,14 @@ test "a drag grabs the atom that was drawn under the cursor" {
 
 fn pumpPython(t: *TestApp) !void {
     while (t.app.console.busy()) {
+        computed_mod.update(&t.app);
         console_mod.update(&t.app);
         t.app.pullFrame();
         if (t.app.saving != null) t.app.saveSome(0.05);
         try TestApp.io.sleep(.fromMilliseconds(1), .awake);
     }
     // Drain any final output emitted right before the worker became idle.
+    computed_mod.update(&t.app);
     console_mod.update(&t.app);
 }
 
@@ -7321,4 +7334,266 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         try expectEqual(scan.ScanOutcome.cancelled, c_out);
         try expectEqual(@as(usize, 0), cancel_col.vals.items.len);
     }
+}
+
+fn waitComputedDone(app: *App) !void {
+    for (0..500) |_| {
+        computed_mod.update(app);
+        if (!app.computed.anyScanning(app.io)) return;
+        try app.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    return error.TimedOut;
+}
+
+test "D37 Ticket 03: computed variables API, callables, zero_indexed, live edit re-eval, X-axis, one-click Plot, and errors" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const traj_xyz =
+        \\4
+        \\energy=-10.5
+        \\C 0.0 0.0 0.0
+        \\C 1.5 0.0 0.0
+        \\C 2.5 1.0 0.0
+        \\C 2.5 1.0 1.5
+        \\4
+        \\energy=-9.25
+        \\C 0.0 0.0 0.0
+        \\C 2.0 0.0 0.0
+        \\C 3.0 1.2 0.0
+        \\C 3.0 1.2 1.8
+        \\4
+        \\energy=-8.0
+        \\C 0.0 0.0 0.0
+        \\C 2.5 0.0 0.0
+        \\C 3.2 1.5 0.0
+        \\C 3.2 1.5 -1.4
+        \\4
+        \\energy=-7.5
+        \\C 0.0 0.0 0.0
+        \\C 3.0 0.0 0.0
+        \\C 4.0 1.8 0.0
+        \\C 4.0 1.8 2.0
+        \\
+    ;
+    const colvar =
+        \\#! FIELDS time cv1
+        \\0.0 10.0
+        \\1.0 20.0
+        \\2.0 30.0
+        \\3.0 40.0
+        \\
+    ;
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "traj.xyz", .data = traj_xyz });
+    try tmp.dir.writeFile(TestApp.io, .{ .sub_path = "COLVAR", .data = colvar });
+
+    var rel_buf: [256]u8 = undefined;
+    const traj_abs = try Io.Dir.cwd().realPathFileAlloc(TestApp.io, try std.fmt.bufPrint(&rel_buf, ".zig-cache/tmp/{s}/traj.xyz", .{&tmp.sub_path}), TestApp.gpa);
+    defer TestApp.gpa.free(traj_abs);
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+
+    // 1. Open trajectory, attach COLVAR, and verify synchronous Python API:
+    //    expressions, callables, auto-units, unit overrides, missing values, zero_indexed, strict errors.
+    var script_buf: [8192]u8 = undefined;
+    const s1 = try std.fmt.bufPrint(&script_buf,
+        \\cv.open("{s}", discard=True, offer_data=False)
+        \\cv.attach_data("COLVAR")
+    , .{traj_abs});
+    try runPython(&t, s1);
+    try readAll(&t.app);
+
+    const s2 =
+        \\assert cv.variables() == []
+        \\cv.add_variable("d(1, 2)")
+        \\cv.add_variable("a(1, 2, 3)", name="ang", plot=False)
+        \\cv.add_variable("t(1, 2, 3, 4)", name="dih", unit="deg")
+        \\cv.add_variable("energy", name="e")
+        \\cv.add_variable("data('COLVAR', 'cv1')", name="cv1")
+        \\cv.add_variable("None if frame == 2 else (float('nan') if frame == 3 else d(1, 2))", name="sparse")
+        \\cv.add_variable(lambda f: f.d(1, 2) * 10.0, name="cb10", unit="pm")
+        \\def named_fn(f):
+        \\    return f.d(1, 2) + 1.0
+        \\cv.add_variable(named_fn)
+        \\cv0 = cv.zero_indexed()
+        \\cv0.add_variable("d(0, 1) + frame", name="z_expr")
+        \\cv0.add_variable(lambda f: f.d(0, 1) + f.frame, name="z_fn")
+        \\assert cv.variables() == ["d(1, 2)", "ang", "dih", "e", "cv1", "sparse", "cb10", "named_fn", "z_expr", "z_fn"]
+        \\vals_d = cv.variable_values("d(1, 2)")
+        \\assert len(vals_d) == 4
+        \\assert all(abs(a - b) < 1e-6 for a, b in zip(vals_d, [1.5, 2.0, 2.5, 3.0]))
+        \\vals_sp = cv.variable_values("sparse")
+        \\assert vals_sp[0] is not None and abs(vals_sp[0] - 1.5) < 1e-6
+        \\assert vals_sp[1] is None and vals_sp[2] is None
+        \\assert vals_sp[3] is not None and abs(vals_sp[3] - 3.0) < 1e-6
+        \\vals_cb = cv.variable_values("cb10")
+        \\assert all(abs(a - b) < 1e-5 for a, b in zip(vals_cb, [15.0, 20.0, 25.0, 30.0]))
+        \\vals_nf = cv.variable_values("named_fn")
+        \\assert all(abs(a - b) < 1e-6 for a, b in zip(vals_nf, [2.5, 3.0, 3.5, 4.0]))
+        \\assert all(abs(a - b) < 1e-6 for a, b in zip(cv.variable_values("z_expr"), [1.5, 3.0, 4.5, 6.0]))
+        \\assert all(abs(a - b) < 1e-6 for a, b in zip(cv.variable_values("z_fn"), [1.5, 3.0, 4.5, 6.0]))
+        \\
+        \\# Strict error paths must leave cv.variables() unchanged!
+        \\before = list(cv.variables())
+        \\for bad_fn, exc in (
+        \\    (lambda: cv.add_variable("d(1, 2)"), ValueError),  # duplicate name
+        \\    (lambda: cv.add_variable(lambda f: 1.0), ValueError),  # anonymous lambda without name=
+        \\    (lambda: cv.add_variable("d(1,"), RuntimeError),  # syntax error
+        \\    (lambda: cv.add_variable("d(1, 99) if frame == 3 else d(1, 2)", name="oom_idx"), RuntimeError),  # frame 3 error
+        \\    (lambda: cv.add_variable("cv.frame()", name="reentrant"), RuntimeError),  # cv.* inside scan
+        \\    (lambda: cv.variable_values("nope"), ValueError),
+        \\    (lambda: cv.variable_lane("nope", True), ValueError),
+        \\    (lambda: cv.variable_dots("nope", True), ValueError),
+        \\    (lambda: cv.remove_variable("nope"), ValueError),
+        \\):
+        \\    try:
+        \\        bad_fn()
+        \\        assert False, "expected exception"
+        \\    except exc as ex:
+        \\        if "oom_idx" in repr(bad_fn):
+        \\            assert "Frame 3:" in str(ex)
+        \\assert cv.variables() == before
+        \\
+        \\# Verify Frame 3 error message explicitly
+        \\try:
+        \\    cv.add_variable("d(1, 99) if frame == 3 else d(1, 2)", name="bad_f3")
+        \\    assert False
+        \\except RuntimeError as ex:
+        \\    assert "Frame 3:" in str(ex) and "IndexError" in str(ex)
+        \\assert "bad_f3" not in cv.variables()
+    ;
+    try runPython(&t, s2);
+
+    // Check auto-inferred & explicit units and plot flags on Zig state.
+    const v_d = t.app.computed.findByName("d(1, 2)").?;
+    try std.testing.expectEqualStrings("Å", v_d.unit.?);
+    try expect(v_d.has_lane);
+    const v_ang = t.app.computed.findByName("ang").?;
+    try std.testing.expectEqualStrings("°", v_ang.unit.?);
+    try expect(!v_ang.has_lane);
+    const v_dih = t.app.computed.findByName("dih").?;
+    try std.testing.expectEqualStrings("deg", v_dih.unit.?);
+    const v_e = t.app.computed.findByName("e").?;
+    const v_cv1 = t.app.computed.findByName("cv1").?;
+    const v_cb = t.app.computed.findByName("cb10").?;
+
+    // 2. Toggle lanes, dots, and fit/reset scales.
+    try runPython(&t, "cv.variable_lane('ang', True)\ncv.variable_dots('d(1, 2)', True)");
+    try expect(v_ang.has_lane);
+    try expect(v_d.points);
+    plot_mod.fitScales(&t.app);
+    try expect(v_d.fitted != null);
+    plot_mod.resetScales(&t.app);
+    try expect(v_d.fitted == null);
+
+    // 3. Live edit re-evaluation (edit, undo, redo, revert) + dynamic D32 staleness + pyramid update!
+    try runPython(&t, "cv.goto(2)\ncv.set_distance(1, 2, 4.5)");
+    {
+        const s_d = computed_mod.sampleAt(&t.app, v_d, 1);
+        try std.testing.expectApproxEqAbs(@as(f64, 4.5), s_d.value.?, 1e-4);
+        try expect(!s_d.stale);
+        const sc_d = computed_mod.scaleOf(&t.app, v_d).?;
+        try std.testing.expectApproxEqAbs(@as(f64, 4.5), sc_d.hi, 1e-4);
+
+        const s_cb = computed_mod.sampleAt(&t.app, v_cb, 1);
+        try std.testing.expectApproxEqAbs(@as(f64, 45.0), s_cb.value.?, 1e-3);
+        try expect(!s_cb.stale);
+
+        const s_e = computed_mod.sampleAt(&t.app, v_e, 1);
+        try std.testing.expectApproxEqAbs(@as(f64, -9.25), s_e.value.?, 1e-9);
+        try expect(s_e.stale);
+
+        const s_cv1 = computed_mod.sampleAt(&t.app, v_cv1, 1);
+        try std.testing.expectApproxEqAbs(@as(f64, 20.0), s_cv1.value.?, 1e-9);
+        try expect(s_cv1.stale);
+    }
+
+    // Undo restores distance 2.0, clears staleness, and updates pyramid hi back to 3.0.
+    try runPython(&t, "cv.undo()");
+    {
+        const s_d = computed_mod.sampleAt(&t.app, v_d, 1);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), s_d.value.?, 1e-5);
+        try expect(!s_d.stale);
+        const sc_d = computed_mod.scaleOf(&t.app, v_d).?;
+        try std.testing.expectApproxEqAbs(@as(f64, 3.0), sc_d.hi, 1e-5);
+        try expect(!computed_mod.sampleAt(&t.app, v_e, 1).stale);
+        try expect(!computed_mod.sampleAt(&t.app, v_cv1, 1).stale);
+    }
+
+    // Redo re-applies edit and staleness; revert_frame restores file frame and clears staleness.
+    try runPython(&t, "cv.redo()");
+    try std.testing.expectApproxEqAbs(@as(f64, 4.5), computed_mod.sampleAt(&t.app, v_d, 1).value.?, 1e-4);
+    try expect(computed_mod.sampleAt(&t.app, v_e, 1).stale);
+    try runPython(&t, "cv.revert_frame()");
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), computed_mod.sampleAt(&t.app, v_d, 1).value.?, 1e-5);
+    try expect(!computed_mod.sampleAt(&t.app, v_e, 1).stale);
+    try expect(!computed_mod.sampleAt(&t.app, v_cv1, 1).stale);
+
+    // 4. Monotonic computed variable as X-axis; non-monotonic refused cleanly; removal resets axis.
+    try runPython(&t,
+        \\cv.add_variable("abs(frame - 2.5)", name="vshape")
+        \\try:
+        \\    cv.set_axis("vshape")
+        \\    assert False
+        \\except ValueError:
+        \\    pass
+        \\cv.set_axis("d(1, 2)")
+    );
+    try expect(t.app.data.axis != null and t.app.data.axis.? == .computed);
+    try expectEqual(v_d.id, t.app.data.axis.?.computed);
+    t.app.timeline.updateCoord(&t.app, &t.app.doc.?);
+    try expect(t.app.timeline.coord != null);
+    try std.testing.expectEqualStrings("Å", plot_mod.coordUnit(&t.app).?);
+
+    // Removing the variable resets X-axis back to frames cleanly.
+    try runPython(&t, "cv.remove_variable('d(1, 2)')");
+    try expect(t.app.data.axis == null);
+    t.app.timeline.updateCoord(&t.app, &t.app.doc.?);
+    try expect(t.app.timeline.coord == null);
+
+    // 5. One-click measurement bar Plot: creates d/a/t, turns lane back on without duplicating/erroring.
+    t.app.console.log.clear();
+    t.app.selectAtomsExact(&.{ .fromZero(0), .fromZero(1) });
+    computed_mod.plotSelection(&t.app);
+    try waitComputedDone(&t.app);
+    const plotted_d = t.app.computed.findByName("d(1, 2)").?;
+    try expect(plotted_d.has_lane);
+    try std.testing.expectEqualStrings("Å", plotted_d.unit.?);
+    try std.testing.expectEqualStrings("cv.add_variable(\"d(1, 2)\")", t.app.console.log.entries.items[0].text);
+
+    // Turn lane off, click Plot again -> turns lane back on without creating duplicate!
+    const count_before = t.app.computed.vars.items.len;
+    plotted_d.has_lane = false;
+    computed_mod.plotSelection(&t.app);
+    try expectEqual(count_before, t.app.computed.vars.items.len);
+    try expect(plotted_d.has_lane);
+
+    // Click Plot again while already on -> idempotent, no duplicate, no error.
+    computed_mod.plotSelection(&t.app);
+    try expectEqual(count_before, t.app.computed.vars.items.len);
+
+    // Select 3 atoms whose expression "a(1, 2, 3)" already exists under name "ang": turns its lane on without duplicating!
+    v_ang.has_lane = false;
+    t.app.selectAtomsExact(&.{ .fromZero(0), .fromZero(1), .fromZero(2) });
+    computed_mod.plotSelection(&t.app);
+    try expectEqual(count_before, t.app.computed.vars.items.len);
+    try expect(v_ang.has_lane);
+
+    // Select 3 and 4 atoms with fresh expressions -> creates a(1, 3, 4) and t(4, 3, 2, 1) with ° units.
+    t.app.selectAtomsExact(&.{ .fromZero(0), .fromZero(2), .fromZero(3) });
+    computed_mod.plotSelection(&t.app);
+    try waitComputedDone(&t.app);
+    try std.testing.expectEqualStrings("°", t.app.computed.findByName("a(1, 3, 4)").?.unit.?);
+
+    t.app.selectAtomsExact(&.{ .fromZero(3), .fromZero(2), .fromZero(1), .fromZero(0) });
+    computed_mod.plotSelection(&t.app);
+    try waitComputedDone(&t.app);
+    try std.testing.expectEqualStrings("°", t.app.computed.findByName("t(4, 3, 2, 1)").?.unit.?);
+
+    // 6. Clean cancellation & closeDocument with active background scan (zero leaks).
+    const v_cancel = try computed_mod.addExpr(&t.app, "d(1, 2) + d(2, 3)", "to_cancel", null, true, false);
+    v_cancel.requestCancel();
+    t.app.closeDocument();
+    try expectEqual(@as(usize, 0), t.app.computed.vars.items.len);
 }

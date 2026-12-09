@@ -29,6 +29,8 @@ pub const Query = union(enum) {
     frame_count: void,
     selected: void,
     sources: void,
+    variables: void,
+    variable_values: struct { name: []const u8 },
     positions: struct { frame: ?FrameId = null },
     numbers: struct { frame: ?FrameId = null },
     elements: struct { frame: ?FrameId = null },
@@ -38,16 +40,48 @@ pub const Query = union(enum) {
     distance: struct { i: AtomId, j: AtomId, frame: ?FrameId = null },
     angle: struct { i: AtomId, j: AtomId, k: AtomId, frame: ?FrameId = null },
     dihedral: struct { i: AtomId, j: AtomId, k: AtomId, l: AtomId, frame: ?FrameId = null },
+
+    pub fn deinit(q: *Query, gpa: Allocator) void {
+        switch (q.*) {
+            .variable_values => |v| if (v.name.len > 0) gpa.free(v.name),
+            else => {},
+        }
+        q.* = undefined;
+    }
+};
+
+pub const AddVariableCallable = struct {
+    /// Owned Python callable reference (released with GIL on deinit unless `transferred`).
+    callable: *PyObject,
+    abi: *const Abi,
+    name: []u8,
+    unit: ?[]u8 = null,
+    plot: bool = true,
+    zero_indexed: bool = false,
+    transferred: bool = false,
+
+    pub fn deinit(c: *AddVariableCallable, gpa: Allocator) void {
+        if (!c.transferred) {
+            const gs = c.abi.PyGILState_Ensure();
+            defer c.abi.PyGILState_Release(gs);
+            c.abi.decRef(c.callable);
+        }
+        gpa.free(c.name);
+        if (c.unit) |u| gpa.free(u);
+        c.* = undefined;
+    }
 };
 
 pub const Request = union(enum) {
     command: Command,
     query: Query,
+    add_variable_callable: AddVariableCallable,
 
     pub fn deinit(r: *Request, gpa: Allocator) void {
         switch (r.*) {
             .command => |*c| c.deinit(gpa),
-            .query => {},
+            .query => |*q| q.deinit(gpa),
+            .add_variable_callable => |*c| c.deinit(gpa),
         }
         r.* = undefined;
     }
@@ -62,6 +96,8 @@ pub const PyValue = union(enum) {
     int_list: []i64,
     str_list: [][]u8,
     vec3_list: [][3]f64,
+    /// Per-frame floats where non-finite (`NaN`) encodes Python `None`.
+    opt_float_list: []f64,
     cell: [3][3]f64,
     pbc: [3]bool,
     /// 1-based index returned to Python (adjusted by -1 when `zero_indexed`).
@@ -80,6 +116,7 @@ pub const PyValue = union(enum) {
                 gpa.free(l);
             },
             .vec3_list => |l| gpa.free(l),
+            .opt_float_list => |l| gpa.free(l),
         }
         v.* = .none;
     }
@@ -219,6 +256,8 @@ pub const Runtime = struct {
 
     /// Pending `cv.*` request waiting for the UI thread to execute and reply.
     pending_req: ?Request = null,
+    pending_req_zero_indexed: bool = false,
+    taken_req_zero_indexed: bool = false,
     pending_reply: ?Reply = null,
 
     /// Captured stdout/stderr chunks waiting for the UI thread to drain into Console.
@@ -382,7 +421,14 @@ pub const Runtime = struct {
         defer rt.mutex.unlock(rt.io);
         const req = rt.pending_req orelse return null;
         rt.pending_req = null;
+        rt.taken_req_zero_indexed = rt.pending_req_zero_indexed;
+        rt.pending_req_zero_indexed = false;
         return req;
+    }
+
+    /// True if the most recently taken request came from `cv.zero_indexed()`.
+    pub fn lastRequestZeroIndexed(rt: *const Runtime) bool {
+        return rt.taken_req_zero_indexed;
     }
 
     /// Deliver the reply for the request previously taken via `takeRequest`.
@@ -519,7 +565,17 @@ pub const Runtime = struct {
     /// Called on the Python worker thread while holding the GIL.
     /// Releases the GIL, submits `req` to the UI thread, waits for reply or
     /// cancellation, and reacquires the GIL before returning.
-    fn roundTripUi(rt: *Runtime, req: Request) Reply {
+    fn roundTripUi(rt: *Runtime, req: Request, zero_indexed: bool) Reply {
+        if (scan.in_scan) {
+            var r = req;
+            r.deinit(rt.gpa);
+            return Reply.makeErr(
+                rt.gpa,
+                .runtime,
+                "cv.* commands cannot be called inside a scan; use Frame helpers (d, a, t, energy, data, ...)",
+                .{},
+            ) catch .{ .ok = .none };
+        }
         const tstate = rt.abi.PyEval_SaveThread();
         defer rt.abi.PyEval_RestoreThread(tstate);
 
@@ -533,6 +589,7 @@ pub const Runtime = struct {
         }
 
         rt.pending_req = req;
+        rt.pending_req_zero_indexed = zero_indexed;
         rt.wake();
 
         while (rt.pending_reply == null and !rt.cancel_requested and !rt.stopping) {
@@ -1013,17 +1070,155 @@ fn makeCommandWrapper(comptime tag: Command.Tag) type {
         fn call(self_cap: ?*PyObject, args: ?*PyObject, kwargs: ?*PyObject) callconv(.c) ?*PyObject {
             const ctx = getCapsuleCtx(self_cap) orelse return null;
             const rt = ctx.rt;
+            if (comptime tag == .add_variable) {
+                if (tryCallAddVariableCallable(ctx, args, kwargs)) |res| return res;
+                if (rt.abi.PyErr_Occurred() != null) return null;
+            }
             var payload = parseStructPayload(rt.abi, rt.gpa, Payload, @tagName(tag), args, kwargs, ctx.zero_indexed) catch return null;
             if (tag == .view_window and ctx.zero_indexed) {
                 payload.start += 1;
                 payload.end += 1;
             }
             const cmd = @unionInit(Command, @tagName(tag), payload);
-            var reply = rt.roundTripUi(.{ .command = cmd });
+            var reply = rt.roundTripUi(.{ .command = cmd }, ctx.zero_indexed);
             defer reply.deinit(rt.gpa);
             return replyToPy(rt.abi, &reply, ctx.zero_indexed);
         }
     };
+}
+
+/// Handle the Python callable overload `cv.add_variable(fn, name=None, unit=None, plot=True)`.
+/// Returns `null` with no Python error set if the first argument is a `str` (so the
+/// standard `Command.add_variable` parser handles it).
+fn tryCallAddVariableCallable(ctx: *CapsuleCtx, args: ?*PyObject, kwargs: ?*PyObject) ?*PyObject {
+    const rt = ctx.rt;
+    const a = rt.abi;
+    const nargs: usize = if (args != null) @intCast(@max(0, a.PyTuple_Size(args))) else 0;
+    const pos_expr: ?*PyObject = if (nargs > 0) a.PyTuple_GetItem(args, 0) else null;
+    const kw_expr: ?*PyObject = if (kwargs != null) a.PyDict_GetItemString(kwargs, "expr") else null;
+    if (pos_expr != null and kw_expr != null) return null; // let standard parser raise duplicate error
+    const expr_obj = pos_expr orelse kw_expr orelse return null; // let standard parser raise missing error
+    if (a.isStr(expr_obj)) return null;
+    if (a.PyCallable_Check(expr_obj) == 0) {
+        a.PyErr_SetString(a.type_error, "'expr' must be a str or callable");
+        return null;
+    }
+
+    if (nargs > 4) {
+        a.setErrorFmt(a.type_error, "add_variable() takes at most 4 positional argument(s) ({d} given)", .{nargs});
+        return null;
+    }
+    if (kwargs != null) {
+        var pos: Py_ssize_t = 0;
+        var k: ?*PyObject = null;
+        var v: ?*PyObject = null;
+        while (a.PyDict_Next(kwargs, &pos, &k, &v) != 0) {
+            const kstr = a.strSlice(k) orelse {
+                a.PyErr_SetString(a.type_error, "add_variable() keywords must be strings");
+                return null;
+            };
+            if (!std.mem.eql(u8, kstr, "expr") and
+                !std.mem.eql(u8, kstr, "name") and
+                !std.mem.eql(u8, kstr, "unit") and
+                !std.mem.eql(u8, kstr, "plot"))
+            {
+                a.setErrorFmt(a.type_error, "add_variable() got an unexpected keyword argument '{s}'", .{kstr});
+                return null;
+            }
+        }
+    }
+
+    const optArg = struct {
+        fn get(ab: *const Abi, ar: ?*PyObject, kw: ?*PyObject, n: usize, idx: usize, kw_name: [:0]const u8) ParseError!?*PyObject {
+            const p: ?*PyObject = if (idx < n) ab.PyTuple_GetItem(ar, @intCast(idx)) else null;
+            const q: ?*PyObject = if (kw != null) ab.PyDict_GetItemString(kw, kw_name.ptr) else null;
+            if (p != null and q != null) {
+                ab.setErrorFmt(ab.type_error, "add_variable() got multiple values for argument '{s}'", .{kw_name});
+                return error.PyError;
+            }
+            return p orelse q;
+        }
+    }.get;
+
+    const name_obj = optArg(a, args, kwargs, nargs, 1, "name") catch return null;
+    const unit_obj = optArg(a, args, kwargs, nargs, 2, "unit") catch return null;
+    const plot_obj = optArg(a, args, kwargs, nargs, 3, "plot") catch return null;
+
+    var owned_name: ?[]u8 = null;
+    errdefer if (owned_name) |s| rt.gpa.free(s);
+    if (name_obj) |obj| {
+        if (!a.isNone(obj)) {
+            const s = a.strSlice(obj) orelse {
+                a.PyErr_SetString(a.type_error, "'name' must be a str or None");
+                return null;
+            };
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) {
+                a.PyErr_SetString(a.value_error, "variable name must not be empty");
+                return null;
+            }
+            owned_name = rt.gpa.dupe(u8, trimmed) catch {
+                a.PyErr_SetString(a.runtime_error, "out of memory");
+                return null;
+            };
+        }
+    }
+    if (owned_name == null) {
+        const attr = a.PyObject_GetAttrString(expr_obj, "__name__");
+        defer a.decRef(attr);
+        if (a.PyErr_Occurred() != null) a.PyErr_Clear();
+        const inferred = if (attr != null) a.strSlice(attr) else null;
+        if (inferred) |s| {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, "<lambda>")) {
+                owned_name = rt.gpa.dupe(u8, trimmed) catch {
+                    a.PyErr_SetString(a.runtime_error, "out of memory");
+                    return null;
+                };
+            }
+        }
+        if (owned_name == null) {
+            a.PyErr_SetString(a.value_error, "add_variable() requires name=... for anonymous/lambda callables");
+            return null;
+        }
+    }
+
+    var owned_unit: ?[]u8 = null;
+    errdefer if (owned_unit) |u| rt.gpa.free(u);
+    if (unit_obj) |obj| {
+        if (!a.isNone(obj)) {
+            const s = a.strSlice(obj) orelse {
+                a.PyErr_SetString(a.type_error, "'unit' must be a str or None");
+                return null;
+            };
+            if (s.len > 0) {
+                owned_unit = rt.gpa.dupe(u8, s) catch {
+                    a.PyErr_SetString(a.runtime_error, "out of memory");
+                    return null;
+                };
+            }
+        }
+    }
+
+    var plot_flag: bool = true;
+    if (plot_obj) |obj| {
+        plot_flag = parsePyValue(a, rt.gpa, bool, "plot", obj, ctx.zero_indexed) catch return null;
+    }
+
+    a.incRef(expr_obj);
+    const req: Request = .{ .add_variable_callable = .{
+        .callable = expr_obj,
+        .abi = a,
+        .name = owned_name.?,
+        .unit = owned_unit,
+        .plot = plot_flag,
+        .zero_indexed = ctx.zero_indexed,
+    } };
+    owned_name = null;
+    owned_unit = null;
+    var reply = rt.roundTripUi(req, ctx.zero_indexed);
+    defer reply.deinit(rt.gpa);
+    return replyToPy(a, &reply, ctx.zero_indexed);
 }
 
 // -------------------------------------------------- comptime query wrappers
@@ -1060,7 +1255,7 @@ fn makeQueryWrapper(comptime tag: std.meta.Tag(Query)) type {
                 const payload = parseStructPayload(rt.abi, rt.gpa, Payload, @tagName(tag), args, kwargs, ctx.zero_indexed) catch return null;
                 break :blk @unionInit(Query, @tagName(tag), payload);
             };
-            var reply = rt.roundTripUi(.{ .query = q });
+            var reply = rt.roundTripUi(.{ .query = q }, ctx.zero_indexed);
             defer reply.deinit(rt.gpa);
             return replyToPy(rt.abi, &reply, ctx.zero_indexed);
         }
@@ -1365,6 +1560,17 @@ fn pyValueToPy(abi: *const Abi, val: PyValue, zero_indexed: bool) ?*PyObject {
             }
             return out;
         },
+        .opt_float_list => |list| {
+            const out = abi.PyList_New(@intCast(list.len)) orelse return null;
+            for (list, 0..) |v, i| {
+                const item = (if (std.math.isFinite(v)) abi.PyFloat_FromDouble(v) else abi.newNone()) orelse {
+                    abi.decRef(out);
+                    return null;
+                };
+                _ = abi.PyList_SetItem(out, @intCast(i), item);
+            }
+            return out;
+        },
         .cell => |c| {
             const out = abi.PyList_New(3) orelse return null;
             for (0..3) |r| {
@@ -1434,7 +1640,7 @@ test "exhaustive CPython round-trip: every Command.formatPython decodes identica
                     self.got = c.clone(self.gpa) catch return .{ .ok = .none };
                     return Reply.okNone();
                 },
-                .query => return Reply.okNone(),
+                .query, .add_variable_callable => return Reply.okNone(),
             }
         }
     };
@@ -1489,6 +1695,7 @@ test "cv.zero_indexed() converts 0-based indices without mutating cv" {
                     },
                     else => return Reply.okNone(),
                 },
+                .add_variable_callable => return Reply.okNone(),
             }
         }
     };

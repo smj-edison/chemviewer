@@ -8,6 +8,7 @@ const ui = @import("ui.zig");
 const App = @import("App.zig");
 const recall_mod = @import("recall.zig");
 const console_mod = @import("console.zig");
+const computed_mod = @import("computed.zig");
 const Attached = cv.attached.Attached;
 const Scale = cv.scale.Scale;
 
@@ -30,6 +31,8 @@ pub const AxisChoice = union(enum) {
     /// The reaction coordinate of the document's path.
     path,
     variable: Column,
+    /// A monotonic computed variable, identified by `ComputedVariable.id`.
+    computed: u64,
 };
 
 /// A remembered file that isn't where it was. It keeps its place until it is found
@@ -594,6 +597,7 @@ pub fn panel(app: *App, timeline_h: f32) void {
     if (c.igCheckbox("Energy (trajectory)", &show_e)) {
         console_mod.runUi(app, .{ .show_energy = .{ .on = show_e } });
     }
+    computed_mod.dataPanelSection(app);
 
     var remove: ?usize = null;
     var forget: ?usize = null;
@@ -850,4 +854,16 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
             } }, false);
         }
     }
+    c.igSameLine(0, c.igGetFontSize() * 0.6);
+    if (c.igSmallButton("Copy expr")) {
+        var expr_buf: [1024]u8 = undefined;
+        if (computed_mod.formatDataExpr(&expr_buf, docPath(app), a.path, a.table.columns[k].name)) |expr| {
+            App.setClipboardText(expr) catch |e| {
+                app.fail("Could not copy expression: {t}", .{e});
+                return;
+            };
+            app.inform("Copied {s}", .{expr});
+        } else |_| {}
+    }
+    ui.tooltip("Copy data(\"source\", \"variable\") expression for Computed variables or Find.");
 }

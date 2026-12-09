@@ -8,6 +8,7 @@ const ui = @import("ui.zig");
 const App = @import("App.zig");
 const lanes = @import("lanes.zig");
 const data_mod = @import("data.zig");
+const computed_mod = @import("computed.zig");
 const console_mod = @import("console.zig");
 const Window = cv.window.Window;
 pub const Axis = cv.axis.Axis;
@@ -130,6 +131,7 @@ pub const State = struct {
         const choice = app.data.axis orelse return if (s.coord != null) s.dropCoord(app.gpa);
         const want = switch (choice) {
             .path => return s.remakePath(app, n),
+            .computed => |id| return s.remakeComputed(app, id, n),
             .variable => |v| v,
         };
         const a = want.source;
@@ -164,6 +166,36 @@ pub const State = struct {
         }
         const made = Coordinate.init(app.gpa, p.coordinates, at, n) catch |e| return s.notMade(app, .path, name, e);
         s.take(app, made, key, name);
+    }
+
+    /// A monotonic computed variable as the X-axis.
+    fn remakeComputed(s: *State, app: *App, id: u64, n: usize) void {
+        const v = app.computed.findById(id) orelse {
+            app.data.axis = null;
+            return s.dropCoord(app.gpa);
+        };
+        v.mutex.lockUncancelable(app.io);
+        defer v.mutex.unlock(app.io);
+        const key: CoordKey = .{
+            .choice = .{ .computed = id },
+            .rows = v.scanned,
+            .rewinds = @intCast(v.version),
+            .offset = 0,
+            .per = 1,
+            .document = app.documents_opened,
+        };
+        if (s.coord_key) |k| if (std.meta.eql(k, key)) return;
+        if (v.state == .scanning) {
+            s.take(app, .{ .refused = .reading }, key, v.name);
+            return;
+        }
+        if (v.state != .done) {
+            s.take(app, .{ .refused = .few }, key, v.name);
+            return;
+        }
+        const made = Coordinate.init(app.gpa, v.values[0..v.scanned], each_frame, n) catch |e|
+            return s.notMade(app, .{ .computed = id }, v.name, e);
+        s.take(app, made, key, v.name);
     }
 
     fn take(s: *State, app: *App, made: Coordinate.Result, key: CoordKey, name: []const u8) void {
@@ -291,16 +323,21 @@ pub fn zoomKey(app: *App, factor: f64) void {
 pub fn fitScales(app: *App) void {
     app.timeline.fitted = app.timeline.scaleInView();
     for (app.data.lanes.items) |*l| l.fitted = lanes.scaleInView(app, l.*);
+    for (app.computed.vars.items) |v| if (v.has_lane) {
+        v.fitted = computed_mod.scaleInView(app, v);
+    };
 }
 
 pub fn resetScales(app: *App) void {
     app.timeline.fitted = null;
     for (app.data.lanes.items) |*l| l.fitted = null;
+    for (app.computed.vars.items) |v| v.fitted = null;
 }
 
 fn isFitted(app: *const App) bool {
     if (app.timeline.fitted != null) return true;
     for (app.data.lanes.items) |l| if (l.fitted != null) return true;
+    for (app.computed.vars.items) |v| if (v.has_lane and v.fitted != null) return true;
     return false;
 }
 
@@ -336,6 +373,12 @@ const max_slots = 256;
 fn slotsOf(app: *App, buf: *[max_slots]*cv.layout.Slot) []const *cv.layout.Slot {
     var n: usize = 0;
     while (n < buf.len) : (n += 1) buf[n] = app.data.slot(n) orelse break;
+    for (app.computed.vars.items) |v| {
+        if (!v.has_lane) continue;
+        if (n >= buf.len) break;
+        buf[n] = &v.slot;
+        n += 1;
+    }
     return buf[0..n];
 }
 
@@ -398,6 +441,9 @@ fn gutter(app: *App) f32 {
     for (app.data.lanes.items) |l| if (!l.slot.collapsed) if (lanes.scaleOf(l)) |s| {
         widest = @max(widest, ticksWidth(s, tickCount(hs.slot(l.slot))));
     };
+    for (app.computed.vars.items) |v| if (v.has_lane and !v.slot.collapsed) if (computed_mod.scaleOf(app, v)) |s| {
+        widest = @max(widest, ticksWidth(s, tickCount(hs.slot(v.slot))));
+    };
     // In steps, so that it seldom moves.
     const fs = c.igGetFontSize();
     var buf: [64]u8 = undefined;
@@ -416,18 +462,31 @@ fn asScale(r: cv.pyramid.Range) ?Scale {
 /// For the menu's button; short.
 fn axisName(app: *const App, buf: []u8) [:0]const u8 {
     const k = app.timeline.coord_key orelse return "frame";
-    if (k.choice == .path) return "rxn coord";
-    const v = k.choice.variable;
-    const a = v.source;
-    const name = lanes.cut(a.table.columns[v.column].name, 10);
-    return (if (a.unitOf(v.column)) |u| ui.printZ(buf, "{s} ({s})", .{ name, lanes.cut(u, 8) }) else ui.printZ(buf, "{s}", .{name})) catch "axis";
+    return switch (k.choice) {
+        .path => "rxn coord",
+        .computed => |id| blk: {
+            const v = app.computed.findById(id) orelse break :blk "axis";
+            const name = lanes.cut(v.name, 10);
+            break :blk (if (v.unit) |u| ui.printZ(buf, "{s} ({s})", .{ name, lanes.cut(u, 8) }) else ui.printZ(buf, "{s}", .{name})) catch "axis";
+        },
+        .variable => |v| blk: {
+            const a = v.source;
+            const name = lanes.cut(a.table.columns[v.column].name, 10);
+            break :blk (if (a.unitOf(v.column)) |u| ui.printZ(buf, "{s} ({s})", .{ name, lanes.cut(u, 8) }) else ui.printZ(buf, "{s}", .{name})) catch "axis";
+        },
+    };
 }
 
 pub fn coordUnit(app: *const App) ?[]const u8 {
     const choice = (app.timeline.coord_key orelse return null).choice;
-    if (choice == .path) return app.doc.?.reaction_path.?.unit;
-    const k = choice.variable;
-    return lanes.cut(k.source.unitOf(k.column) orelse return null, 20);
+    return switch (choice) {
+        .path => app.doc.?.reaction_path.?.unit,
+        .computed => |id| blk: {
+            const v = app.computed.findById(id) orelse break :blk null;
+            break :blk lanes.cut(v.unit orelse break :blk null, 20);
+        },
+        .variable => |k| lanes.cut(k.source.unitOf(k.column) orelse return null, 20),
+    };
 }
 
 /// What the axis can be, and what it can't and why.
@@ -438,13 +497,18 @@ fn axisMenu(app: *App, n: usize) void {
     defer c.igPopID();
     if (c.igSmallButton(label.ptr)) _ = c.igOpenPopup_Str("choose", 0);
     const chosen_now: ?data_mod.AxisChoice = if (app.timeline.coord_key) |k| k.choice else null;
-    if (chosen_now != null and chosen_now.? == .path) {
-        ui.tooltip("The reaction coordinate: the distance along the path, as in the file. 0 where the paths start, negative on the reverse one. Click for another axis.");
-    } else if (chosen_now) |choice| {
-        var tip: [400]u8 = undefined;
-        const v = choice.variable;
-        const col = v.source.table.columns[v.column].name;
-        ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames between two of its samples are spread evenly; that is only where they are, values are never estimated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(v.source.path), 80) }) catch "");
+    if (chosen_now) |choice| switch (choice) {
+        .path => ui.tooltip("The reaction coordinate: the distance along the path, as in the file. 0 where the paths start, negative on the reverse one. Click for another axis."),
+        .computed => |id| {
+            var tip: [256]u8 = undefined;
+            const cname = if (app.computed.findById(id)) |v| lanes.cut(v.name, 80) else "computed";
+            ui.tooltip(ui.printZ(&tip, "{s} (computed variable). Click for another axis.", .{cname}) catch "");
+        },
+        .variable => |v| {
+            var tip: [400]u8 = undefined;
+            const col = v.source.table.columns[v.column].name;
+            ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames between two of its samples are spread evenly; that is only where they are, values are never estimated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(v.source.path), 80) }) catch "");
+        },
     } else ui.tooltip("The axis is the frame number. Click for another.");
     if (!c.igBeginPopup("choose", 0)) return;
     defer c.igEndPopup();
@@ -466,6 +530,28 @@ fn axisMenu(app: *App, n: usize) void {
         if (c.igSelectable_Bool(words.ptr, chosen, if (refused != null) c.ImGuiSelectableFlags_Disabled else 0, ui.v2(0, 0))) {
             s.axis = .path;
             console_mod.echoUi(app, .{ .set_axis = .{ .name = "path" } }, false);
+        }
+    }
+    if (app.computed.vars.items.len > 0) {
+        c.igSeparator();
+        ui.textDisabled("Computed", .{});
+        for (app.computed.vars.items, 0..) |v, idx| {
+            c.igPushID_Int(@intCast(100000 + idx));
+            defer c.igPopID();
+            const refused = computed_mod.axisRefusal(app, v, n);
+            var why: [64]u8 = undefined;
+            var line: [256]u8 = undefined;
+            const words = ui.printZ(&line, "{s}{s}{s}{s}{s}{s}", .{
+                lanes.cut(v.name, 80),             if (v.unit != null) " (" else "",
+                lanes.cut(v.unit orelse "", 20),   if (v.unit != null) ")" else "",
+                if (refused != null) ": " else "", if (refused) |r| r.write(&why) else "",
+            }) catch continue;
+            const chosen = if (s.axis) |x| x == .computed and x.computed == v.id else false;
+            const flags: c_int = if (refused != null) c.ImGuiSelectableFlags_Disabled else 0;
+            if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) {
+                s.axis = .{ .computed = v.id };
+                console_mod.echoUi(app, .{ .set_axis = .{ .name = v.name } }, false);
+            }
         }
     }
     for (s.sources.items, 0..) |a, i| {
@@ -797,9 +883,17 @@ fn plot(app: *App, d: *App.Document) void {
         lanes.draw(app, dl, i, axis, lane_top, lane_h, head);
         lane_top += lane_h;
     }
+    var comp_lane_idx: usize = 0;
+    for (app.computed.vars.items) |v| {
+        if (!v.has_lane) continue;
+        const lane_h = hs.slot(v.slot);
+        computed_mod.drawLane(app, dl, v, app.data.lanes.items.len + comp_lane_idx, axis, lane_top, lane_h, head);
+        lane_top += lane_h;
+        comp_lane_idx += 1;
+    }
     arrange(app, dl, hs, ui.v2(outer0.x, p0.y), outer_w - bar_w);
     if (!app.data.show_energy) {
-        if (app.data.lanes.items.len == 0) c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, "nothing shown (see Data)", null);
+        if (app.data.lanes.items.len == 0 and app.computed.laneCount() == 0) c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, "nothing shown (see Data)", null);
     } else if (app.data.energy_slot.collapsed) {
         ui.valueBox("##energy", p1.x - 4, p0.y + 2, d.stream.energy(d.current));
         var buf: [64]u8 = undefined;
@@ -807,7 +901,7 @@ fn plot(app: *App, d: *App.Document) void {
     } else if (s.scale()) |scale| {
         valueAxis(dl, scale, axis, p0.y, h);
         c.ImDrawList_PushClipRect(dl, ui.v2(p0.x - inset, p0.y), ui.v2(p1.x + inset, p0.y + h), true);
-        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, axis, n, p0.y, h, 4, accent, .{ .app = app });
+        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, axis, n, p0.y, h, 4, accent, lanes.Edited{ .app = app });
         // The top of a path, pointed at from below.
         if (d.reaction_path) |p| if (p.highest) |i| if (axis.xOf(i)) |x| if (d.stream.energy(i)) |e| {
             const y = yOf(e, scale, p0.y, h, 4) + 3;
@@ -856,11 +950,16 @@ fn plot(app: *App, d: *App.Document) void {
     if (s.coord) |*x| {
         const at = blk: {
             const choice = s.coord_key.?.choice;
-            if (choice == .path) break :blk cv.path.alignment;
-            const a = choice.variable.source;
-            a.lock();
-            defer a.unlock();
-            break :blk a.aligned(n);
+            switch (choice) {
+                .path => break :blk cv.path.alignment,
+                .computed => break :blk each_frame,
+                .variable => |v| {
+                    const a = v.source;
+                    a.lock();
+                    defer a.unlock();
+                    break :blk a.aligned(n);
+                },
+            }
         };
         var buf: [128]u8 = undefined;
         var notes: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);
@@ -907,6 +1006,20 @@ fn plot(app: *App, d: *App.Document) void {
                 const file = std.fs.path.basename(lane.source.path);
                 const stale = if (lanes.staleAt(app, lane, at)) " (stale)" else "";
                 if (lanes.valueAt(app, lane, at)) |v| ui.text("{s}: {s} = {d:.8}{s}", .{ file, name, v, stale }) else ui.text("{s}: {s} = -", .{ file, name });
+            }
+            for (app.computed.vars.items) |v| {
+                if (!v.has_lane) continue;
+                const sample = computed_mod.sampleAt(app, v, i);
+                const stale = if (sample.stale) " (stale)" else "";
+                if (sample.value) |val| {
+                    if (v.unit) |u| {
+                        ui.text("{s} = {d:.8} {s}{s}", .{ v.name, val, u, stale });
+                    } else {
+                        ui.text("{s} = {d:.8}{s}", .{ v.name, val, stale });
+                    }
+                } else {
+                    ui.text("{s} = -", .{v.name});
+                }
             }
             if (d.reaction_path) |p| if (p.highest == i) ui.text("highest point of the path", .{});
             for (marks) |m| if (m.index == i) markText(m);
@@ -1128,7 +1241,7 @@ fn strip(app: *App, d: *App.Document) void {
     c.ImDrawList_AddRectFilled(dl, outer0, outer1, c.igGetColorU32_Col(c.ImGuiCol_FrameBg, 1), 3, 0);
     c.ImDrawList_PushClipRect(dl, outer0, outer1, true);
     if (asScale(s.energy_pyramid.range(s.energies.items, 0, s.energies.items.len))) |scale| {
-        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, whole, n, outer0.y, h, 3, lineColor(app), .{ .app = app });
+        lanes.curve(dl, false, s.energies.items.len == n, s.energies.items, &s.energy_pyramid, each_frame, scale, whole, n, outer0.y, h, 3, lineColor(app), lanes.Edited{ .app = app });
     }
     const cover = c.igGetColorU32_Col(c.ImGuiCol_WindowBg, 0.65);
     c.ImDrawList_AddRectFilled(dl, outer0, ui.v2(x_lo, outer1.y), cover, 0, 0);

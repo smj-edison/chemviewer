@@ -8,6 +8,7 @@ const App = @import("App.zig");
 const drag = @import("drag.zig");
 const messages = @import("messages.zig");
 const plot = @import("plot.zig");
+const computed_mod = @import("computed.zig");
 const geom = cv.geometry;
 const occlusion = @import("occlusion.zig");
 
@@ -190,9 +191,18 @@ pub fn bar(app: *App) void {
             modeSelector(app, atomLabel(&l2, f.numbers, sel[2]));
         },
     }
-    c.igSameLine(0, fs * 1.5);
+    var do_plot = false;
+    if (sel.len >= 2 and sel.len <= 4) {
+        c.igSameLine(0, fs * 1.2);
+        do_plot = c.igSmallButton("Plot");
+        ui.tooltip("Plot this measurement across the trajectory as a timeline lane.");
+        c.igSameLine(0, fs * 0.6);
+    } else {
+        c.igSameLine(0, fs * 1.5);
+    }
     const clear = c.igSmallButton("Clear");
     rowTail(app, f.numbers);
+    if (do_plot) computed_mod.plotSelection(app);
     if (clear) app.deselect();
     if (submitted) |edit| app.applyEdit(edit);
 }

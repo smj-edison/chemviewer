@@ -60,6 +60,22 @@ pub const Pyramid = struct {
         }
     }
 
+    /// Recompute the blocks covering `index` after `values[index]` changed in place.
+    pub fn updateAt(p: *Pyramid, values: []const f64, index: usize) void {
+        var idx = index / block;
+        if (idx >= p.levels[0].items.len) return;
+        var r: Range = .{};
+        for (values[idx * block ..][0..block]) |v| r.add(v);
+        p.levels[0].items[idx] = r;
+        for (p.levels[0 .. depth - 1], p.levels[1..]) |*lower, *l| {
+            idx /= block;
+            if (idx >= l.items.len) break;
+            var up: Range = .{};
+            for (lower.items[idx * block ..][0..block]) |x| up.join(x);
+            l.items[idx] = up;
+        }
+    }
+
     /// Of `values[a..b]`.
     pub fn range(p: *const Pyramid, values: []const f64, a: usize, b: usize) Range {
         var r: Range = .{};
@@ -150,4 +166,30 @@ test "out of memory it still answers, and catches up" {
         try testing.expectEqual(5000 / 16, p.levels[0].items.len);
         try testing.expectEqual(slow(values[3..4321]), p.range(&values, 3, 4321));
     }
+}
+
+test "updateAt updates pyramid blocks in place when a single value changes" {
+    const gpa = testing.allocator;
+    var values: [600]f64 = undefined;
+    for (&values, 0..) |*v, i| v.* = @floatFromInt(i);
+    var p: Pyramid = .{};
+    defer p.deinit(gpa);
+    p.update(gpa, &values, 0);
+
+    // Raise a middle value to a new global maximum and check ranges.
+    values[273] = 9999.0;
+    p.updateAt(&values, 273);
+    try testing.expectEqual(slow(&values), p.range(&values, 0, values.len));
+    try testing.expectEqual(slow(values[100..400]), p.range(&values, 100, 400));
+
+    // Lower it back and replace another with NaN.
+    values[273] = 273.0;
+    p.updateAt(&values, 273);
+    values[0] = std.math.nan(f64);
+    p.updateAt(&values, 0);
+    values[599] = -50.0;
+    p.updateAt(&values, 599);
+    try testing.expectEqual(slow(&values), p.range(&values, 0, values.len));
+    try testing.expectEqual(slow(values[0..32]), p.range(&values, 0, 32));
+    try testing.expectEqual(slow(values[256..300]), p.range(&values, 256, 300));
 }
