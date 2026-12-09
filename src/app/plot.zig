@@ -186,7 +186,7 @@ pub const State = struct {
             .document = app.documents_opened,
         };
         if (s.coord_key) |k| if (std.meta.eql(k, key)) return;
-        if (v.state == .scanning) {
+        if (v.state == .scanning or v.state == .pending) {
             s.take(app, .{ .refused = .reading }, key, v.name);
             return;
         }

@@ -6,6 +6,8 @@ const Io = std.Io;
 const cv = @import("chemviewer");
 const App = @import("App.zig");
 const data_mod = @import("data.zig");
+const computed_mod = @import("computed.zig");
+const py_abi = @import("../python/abi.zig");
 const recall = cv.recall;
 const Attached = cv.attached.Attached;
 
@@ -63,10 +65,32 @@ pub fn capture(app: *App, arena: std.mem.Allocator) !?recall.Entry {
         .points = l.points,
         .plot = plotOf(l.slot, l.fitted),
     });
+    var computed: std.ArrayList(recall.ComputedVariable) = .empty;
+    for (app.computed.vars.items) |v| {
+        const expr = switch (v.origin) {
+            .expr => |expr| expr,
+            .callable => continue,
+        };
+        try computed.append(arena, .{
+            .name = v.name,
+            .expr = expr,
+            .unit = v.unit,
+            .has_lane = v.has_lane,
+            .points = v.points,
+            .zero_indexed = v.zero_indexed,
+            .plot = plotOf(v.slot, v.fitted),
+        });
+    }
     var axis: recall.Axis = .frames;
     if (s.axis) |x| axis = switch (x) {
         .path => .path,
-        .computed => .frames,
+        .computed => |id| blk: {
+            const v = app.computed.findById(id) orelse break :blk .frames;
+            break :blk switch (v.origin) {
+                .expr => .{ .computed = v.name },
+                .callable => .frames,
+            };
+        },
         .variable => |v| .{ .column = .{ .source = indexOf(which.items, v.source), .name = v.source.table.columns[v.column].name } },
     };
     // The missing ones' lanes and axis.
@@ -96,6 +120,7 @@ pub fn capture(app: *App, arena: std.mem.Allocator) !?recall.Entry {
         .panel = app.timeline.panel.height,
         .sources = sources.items,
         .lanes = lanes.items,
+        .computed = computed.items,
     };
     // Its names are the document's and the sources', which may close before it is used.
     return try e.dupe(arena);
@@ -164,6 +189,19 @@ pub fn openedWith(app: *App, offer_data: ?bool) void {
     if (should_offer) data_mod.lookBeside(app, path);
 }
 
+const SavedCallable = struct {
+    place: usize,
+    name: []const u8,
+    unit: ?[]const u8,
+    zero_indexed: bool,
+    has_lane: bool,
+    points: bool,
+    plot: recall.Plot,
+    is_axis: bool,
+    fn_obj: ?*py_abi.PyObject,
+    abi: *const py_abi.Abi,
+};
+
 /// Read the trajectory and its data again, keeping what was made of them.
 pub fn reload(app: *App) void {
     const d = &(app.doc orelse return);
@@ -174,9 +212,74 @@ pub fn reload(app: *App) void {
     const path = a.dupe(u8, path_now) catch |e| return app.fail("Could not reload: {t}", .{e});
     const entry = (capture(app, a) catch |e| return app.fail("Could not reload: {t}", .{e})).?;
     const frame = d.current;
+
+    // Session-only Python callables aren't written to `remembered`, but stay alive across F5 reload.
+    var callables: std.ArrayList(SavedCallable) = .empty;
+    defer {
+        for (callables.items) |*sc| {
+            if (sc.fn_obj) |obj| {
+                const gs = sc.abi.PyGILState_Ensure();
+                defer sc.abi.PyGILState_Release(gs);
+                sc.abi.decRef(obj);
+                sc.fn_obj = null;
+            }
+        }
+    }
+    const active_computed_axis: ?u64 = if (app.data.axis) |ax| (if (ax == .computed) ax.computed else null) else null;
+    for (app.computed.vars.items, 0..) |v, place| {
+        const cb = switch (v.origin) {
+            .callable => |cb| cb,
+            .expr => continue,
+        };
+        const name_copy = a.dupe(u8, v.name) catch |e| return app.fail("Could not reload: {t}", .{e});
+        const unit_copy: ?[]const u8 = if (v.unit) |u| a.dupe(u8, u) catch |e| return app.fail("Could not reload: {t}", .{e}) else null;
+        {
+            const gs = cb.abi.PyGILState_Ensure();
+            defer cb.abi.PyGILState_Release(gs);
+            cb.abi.incRef(cb.fn_obj);
+        }
+        callables.append(a, .{
+            .place = place,
+            .name = name_copy,
+            .unit = unit_copy,
+            .zero_indexed = v.zero_indexed,
+            .has_lane = v.has_lane,
+            .points = v.points,
+            .plot = plotOf(v.slot, v.fitted),
+            .is_axis = active_computed_axis != null and active_computed_axis.? == v.id,
+            .fn_obj = cb.fn_obj,
+            .abi = cb.abi,
+        }) catch |e| {
+            const gs = cb.abi.PyGILState_Ensure();
+            defer cb.abi.PyGILState_Release(gs);
+            cb.abi.decRef(cb.fn_obj);
+            return app.fail("Could not reload: {t}", .{e});
+        };
+    }
+
     // It says why not.
     if (!app.openFileAs(path)) return;
     restore(app, entry, .reload);
+    for (callables.items) |*sc| {
+        const obj = sc.fn_obj orelse continue;
+        const v = computed_mod.restoreCommon(
+            app,
+            sc.name,
+            .{ .callable = .{ .fn_obj = obj, .abi = sc.abi } },
+            sc.unit,
+            sc.zero_indexed,
+            sc.has_lane,
+            sc.points,
+            sc.plot,
+            sc.place,
+        ) catch |e| {
+            app.fail("Could not bring back {s}: {t}", .{ sc.name, e });
+            continue;
+        };
+        sc.fn_obj = null;
+        if (sc.is_axis) app.data.axis = .{ .computed = v.id };
+    }
+    if (callables.items.len > 0) computed_mod.startPending(app);
     if (app.keeper != null) data_mod.lookBeside(app, path);
     app.setFrame(@min(frame, app.doc.?.frameCount() - 1));
 }
@@ -209,6 +312,12 @@ pub fn restore(app: *App, e: recall.Entry, how: How) void {
             else => app.fail("Could not bring back {s}: {t}", .{ l.column, err }),
         };
     }
+    app.computed.clear(app.io, app.gpa);
+    for (e.computed) |c| {
+        _ = computed_mod.restoreExpr(app, c) catch |err| {
+            app.fail("Could not bring back {s}: {t}", .{ c.name, err });
+        };
+    }
     s.axis = switch (e.axis) {
         .frames => null,
         .path => if (app.doc.?.reaction_path != null) .path else null,
@@ -216,6 +325,12 @@ pub fn restore(app: *App, e: recall.Entry, how: How) void {
             gone.add("{s} as the axis", .{x.name});
             break :blk null;
         } else null,
+        .computed => |name| if (app.computed.findByName(name)) |v|
+            .{ .computed = v.id }
+        else blk: {
+            gone.add("{s} as the axis", .{name});
+            break :blk null;
+        },
     };
     s.show_energy = e.show_energy;
     if (e.energy) |p| {
@@ -228,6 +343,7 @@ pub fn restore(app: *App, e: recall.Entry, how: How) void {
     // Where they are to be dealt with.
     if (s.missing.items.len > 0 or changed > 0) s.show_panel = true;
     tell(app, e, how, &gone, changed);
+    computed_mod.startPending(app);
 }
 
 /// What couldn't be brought back, in words.
@@ -259,7 +375,7 @@ fn tell(app: *App, e: recall.Entry, how: How, gone: *const Gone, changed: usize)
         app.refuse("{d} data file{s} of {s} changed since: check {s} position in the Data panel", .{ changed, if (changed == 1) "" else "s", name, if (changed == 1) "its" else "their" });
     } else if (how == .reload) {
         app.inform("Reloaded {s}", .{name});
-    } else if (e.sources.len > 0) {
+    } else if (e.sources.len > 0 or e.computed.len > 0) {
         app.inform("Brought back the data of {s}", .{name});
     }
 }

@@ -113,6 +113,7 @@ pub fn startRuntime(app: *App) bool {
         return false;
     };
     s.runtime = rt;
+    computed_mod.startPending(app);
     return true;
 }
 
@@ -329,7 +330,7 @@ fn checkParked(app: *App, parked: State.Parked) ParkProgress {
             const st = v.state;
             v.mutex.unlock(app.io);
             switch (st) {
-                .scanning => return .still_waiting,
+                .pending, .scanning => return .still_waiting,
                 .done => {
                     v.joinTask(app.io, app.gpa);
                     return .{ .done = py.Reply.okNone() };
@@ -364,7 +365,7 @@ fn finishOrParkComputedScan(app: *App, v: *computed_mod.ComputedVariable) Dispat
     const st = v.state;
     v.mutex.unlock(app.io);
     switch (st) {
-        .scanning => return .{ .park = .{ .computed_scan = .{ .var_id = v.id } } },
+        .pending, .scanning => return .{ .park = .{ .computed_scan = .{ .var_id = v.id } } },
         .done => {
             v.joinTask(app.io, app.gpa);
             return .{ .reply = py.Reply.okNone() };

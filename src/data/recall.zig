@@ -15,7 +15,7 @@ const Rule = alignment.Rule;
 const TimeUnit = @import("units.zig").TimeUnit;
 
 /// The first line. Another one, and nothing in the file is used.
-pub const header = "chemviewer remembers 1";
+pub const header = "chemviewer remembers 2";
 /// Trajectories remembered; the ones opened longest ago are forgotten.
 pub const most_entries = 200;
 
@@ -74,10 +74,21 @@ pub const Lane = struct {
     plot: Plot,
 };
 
+pub const ComputedVariable = struct {
+    name: []const u8,
+    expr: []const u8,
+    unit: ?[]const u8 = null,
+    has_lane: bool = true,
+    points: bool = false,
+    zero_indexed: bool = false,
+    plot: Plot,
+};
+
 pub const Axis = union(enum) {
     frames,
     path,
     column: struct { source: usize, name: []const u8 },
+    computed: []const u8,
 };
 
 pub const Entry = struct {
@@ -94,6 +105,7 @@ pub const Entry = struct {
     panel: ?f32 = null,
     sources: []const Source = &.{},
     lanes: []const Lane = &.{},
+    computed: []const ComputedVariable = &.{},
 
     /// A copy in `arena`.
     pub fn dupe(e: Entry, arena: Allocator) !Entry {
@@ -105,7 +117,18 @@ pub const Entry = struct {
         const lanes = try arena.dupe(Lane, e.lanes);
         for (lanes) |*l| l.column = try arena.dupe(u8, l.column);
         copy.lanes = lanes;
-        if (e.axis == .column) copy.axis.column.name = try arena.dupe(u8, e.axis.column.name);
+        const computed = try arena.dupe(ComputedVariable, e.computed);
+        for (computed) |*c| {
+            c.name = try arena.dupe(u8, c.name);
+            c.expr = try arena.dupe(u8, c.expr);
+            if (c.unit) |u| c.unit = try arena.dupe(u8, u);
+        }
+        copy.computed = computed;
+        switch (e.axis) {
+            .column => |col| copy.axis.column.name = try arena.dupe(u8, col.name),
+            .computed => |name| copy.axis.computed = try arena.dupe(u8, name),
+            .frames, .path => {},
+        }
         return copy;
     }
 
@@ -114,12 +137,23 @@ pub const Entry = struct {
         if (!oneLine(e.path)) return false;
         for (e.sources) |s| if (!oneLine(s.path)) return false;
         for (e.lanes) |l| if (!oneLine(l.column) or l.source >= e.sources.len) return false;
+        for (e.computed, 0..) |c, i| {
+            if (c.name.len == 0 or c.expr.len == 0) return false;
+            if (c.unit) |u| if (u.len == 0) return false;
+            for (e.computed[0..i]) |prev| if (std.mem.eql(u8, prev.name, c.name)) return false;
+        }
         return switch (e.axis) {
             .column => |c| oneLine(c.name) and c.source < e.sources.len,
-            else => true,
+            .computed => |name| name.len > 0 and hasComputed(e.computed, name),
+            .frames, .path => true,
         };
     }
 };
+
+fn hasComputed(list: []const ComputedVariable, name: []const u8) bool {
+    for (list) |c| if (std.mem.eql(u8, c.name, name)) return true;
+    return false;
+}
 
 fn oneLine(s: []const u8) bool {
     return s.len > 0 and std.mem.findAny(u8, s, "\r\n") == null;
@@ -155,6 +189,7 @@ const EntryReader = struct {
     entry: ?Entry = null,
     sources: std.ArrayList(Source) = .empty,
     lanes: std.ArrayList(Lane) = .empty,
+    computed: std.ArrayList(ComputedVariable) = .empty,
     bad: bool = false,
 
     const Error = error{ OutOfMemory, Unreadable };
@@ -182,6 +217,8 @@ const EntryReader = struct {
             } else if (std.mem.eql(u8, what, "column")) {
                 const source = try f.int(usize);
                 e.axis = .{ .column = .{ .source = source, .name = try f.rest() } };
+            } else if (std.mem.eql(u8, what, "computed")) {
+                e.axis = .{ .computed = try f.quoted(r.arena) };
             } else return error.Unreadable;
         } else if (std.mem.eql(u8, key, "energy")) {
             e.show_energy = try f.flag();
@@ -215,6 +252,23 @@ const EntryReader = struct {
             const points = try f.flag();
             const plot = try f.plot();
             try r.lanes.append(r.arena, .{ .source = source, .points = points, .plot = plot, .column = try f.rest() });
+        } else if (std.mem.eql(u8, key, "computed")) {
+            const has_lane = try f.flag();
+            const points = try f.flag();
+            const zero_indexed = try f.flag();
+            const plot = try f.plot();
+            const name = try f.quoted(r.arena);
+            const expr = try f.quoted(r.arena);
+            const unit = try f.optionalQuoted(r.arena);
+            try r.computed.append(r.arena, .{
+                .name = name,
+                .expr = expr,
+                .unit = unit,
+                .has_lane = has_lane,
+                .points = points,
+                .zero_indexed = zero_indexed,
+                .plot = plot,
+            });
         } else return error.Unreadable;
         if (f.next() != null) return error.Unreadable;
     }
@@ -230,6 +284,7 @@ const EntryReader = struct {
         if (r.bad) return null;
         e.sources = r.sources.items;
         e.lanes = r.lanes.items;
+        e.computed = r.computed.items;
         return if (e.writable()) e else null;
     }
 };
@@ -295,6 +350,82 @@ const Fields = struct {
         p.fitted = .{ a, b };
         return p;
     }
+
+    /// Strict double-quoted string with `\\`, `\"`, `\n`, `\r`, `\t`, `\xHH` escapes.
+    fn quoted(f: *Fields, arena: Allocator) error{ OutOfMemory, Unreadable }![]const u8 {
+        if (f.at >= f.text.len or f.text[f.at] != '"') return error.Unreadable;
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = f.at + 1;
+        while (i < f.text.len) {
+            const ch = f.text[i];
+            if (ch == '"') {
+                i += 1;
+                if (i < f.text.len) {
+                    if (f.text[i] != ' ' or i + 1 == f.text.len) return error.Unreadable;
+                    f.at = i + 1;
+                } else {
+                    f.at = f.text.len;
+                }
+                return out.items;
+            }
+            if (ch == '\\') {
+                i += 1;
+                if (i >= f.text.len) return error.Unreadable;
+                const esc = f.text[i];
+                switch (esc) {
+                    '\\' => {
+                        try out.append(arena, '\\');
+                        i += 1;
+                    },
+                    '"' => {
+                        try out.append(arena, '"');
+                        i += 1;
+                    },
+                    'n' => {
+                        try out.append(arena, '\n');
+                        i += 1;
+                    },
+                    'r' => {
+                        try out.append(arena, '\r');
+                        i += 1;
+                    },
+                    't' => {
+                        try out.append(arena, '\t');
+                        i += 1;
+                    },
+                    'x' => {
+                        if (i + 2 >= f.text.len) return error.Unreadable;
+                        const byte = std.fmt.parseInt(u8, f.text[i + 1 .. i + 3], 16) catch return error.Unreadable;
+                        try out.append(arena, byte);
+                        i += 3;
+                    },
+                    else => return error.Unreadable,
+                }
+                continue;
+            }
+            if (ch < 0x20 or ch == 0x7F) return error.Unreadable;
+            try out.append(arena, ch);
+            i += 1;
+        }
+        return error.Unreadable;
+    }
+
+    /// Either `-` (null) or a strict double-quoted string.
+    fn optionalQuoted(f: *Fields, arena: Allocator) error{ OutOfMemory, Unreadable }!?[]const u8 {
+        if (f.at >= f.text.len) return error.Unreadable;
+        if (f.text[f.at] == '-') {
+            if (f.at + 1 == f.text.len) {
+                f.at = f.text.len;
+                return null;
+            }
+            if (f.text[f.at + 1] == ' ' and f.at + 2 < f.text.len) {
+                f.at += 2;
+                return null;
+            }
+            return error.Unreadable;
+        }
+        return try f.quoted(arena);
+    }
 };
 
 /// Entries that can't be written whole are left out.
@@ -311,6 +442,11 @@ fn writeEntry(e: Entry, w: *Io.Writer) Io.Writer.Error!void {
         .frames => {},
         .path => try w.writeAll("axis path\n"),
         .column => |c| try w.print("axis column {d} {s}\n", .{ c.source, c.name }),
+        .computed => |name| {
+            try w.writeAll("axis computed ");
+            try writeQuoted(name, w);
+            try w.writeByte('\n');
+        },
     }
     if (e.energy != null or !e.show_energy) {
         try w.print("energy {d} ", .{@intFromBool(e.show_energy)});
@@ -333,6 +469,31 @@ fn writeEntry(e: Entry, w: *Io.Writer) Io.Writer.Error!void {
         try writePlot(l.plot, w);
         try w.print(" {s}\n", .{l.column});
     }
+    for (e.computed) |c| {
+        try w.print("computed {d} {d} {d} ", .{ @intFromBool(c.has_lane), @intFromBool(c.points), @intFromBool(c.zero_indexed) });
+        try writePlot(c.plot, w);
+        try w.writeByte(' ');
+        try writeQuoted(c.name, w);
+        try w.writeByte(' ');
+        try writeQuoted(c.expr, w);
+        try w.writeByte(' ');
+        if (c.unit) |u| try writeQuoted(u, w) else try w.writeByte('-');
+        try w.writeByte('\n');
+    }
+}
+
+fn writeQuoted(s: []const u8, w: *Io.Writer) Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (s) |ch| switch (ch) {
+        '\\' => try w.writeAll("\\\\"),
+        '"' => try w.writeAll("\\\""),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F, 0x7F => try w.print("\\x{x:0>2}", .{ch}),
+        else => try w.writeByte(ch),
+    };
+    try w.writeByte('"');
 }
 
 fn writePlot(p: Plot, w: *Io.Writer) Io.Writer.Error!void {
@@ -579,6 +740,99 @@ test "the keeper writes entries, keeps what it couldn't write, and writes it lat
     defer again.deinit();
     try testing.expectEqualDeep(example(), (try again.recall(a, "/runs/a b/metad.traj")).?);
     try testing.expect(try again.recall(a, "/other.xyz") != null);
+}
+
+test "chemviewer remembers 2 round-trips computed variables, escaped expressions, units, and computed axis" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqualStrings("chemviewer remembers 2", header);
+
+    const computed = [_]ComputedVariable{
+        .{
+            .name = "d(1, 2)",
+            .expr = "d(1, 2)",
+            .unit = "Å",
+            .has_lane = true,
+            .points = false,
+            .zero_indexed = false,
+            .plot = .{ .height = 5.5, .collapsed = false, .fitted = .{ 0.8, 3.2 } },
+        },
+        .{
+            .name = "complex \"quoted\"\tname",
+            .expr = "data(\"sub/COLVAR\", \"cv 1\") +\n\t(d(1, 2) \\ 1) + '\x01'",
+            .unit = null,
+            .has_lane = false,
+            .points = true,
+            .zero_indexed = true,
+            .plot = .{ .height = 4.3, .collapsed = true, .fitted = null },
+        },
+        .{
+            .name = "dash unit",
+            .expr = "energy",
+            .unit = "-",
+            .has_lane = true,
+            .points = false,
+            .zero_indexed = false,
+            .plot = .{ .height = 4.3 },
+        },
+    };
+    const sources = [_]Source{
+        .{ .path = "/runs/a b/COLVAR", .stamp = .{ .size = 120, .mtime = 12345 }, .alignment = .{ .rule = .energies, .offset = -1.5, .frames_per_row = 5, .confirmed = true, .matched = 4 }, .unit = .{ .known = .ps } },
+    };
+    const lanes = [_]Lane{
+        .{ .source = 0, .column = "cv1", .points = true, .plot = .{ .height = 5.0, .fitted = .{ -2, 2 } } },
+    };
+    const entry: Entry = .{
+        .path = "/runs/a b/metad.traj",
+        .stamp = .{ .size = 42, .mtime = 99 },
+        .offered = true,
+        .window = .{ 10, 250.5 },
+        .axis = .{ .computed = "complex \"quoted\"\tname" },
+        .sources = &sources,
+        .lanes = &lanes,
+        .computed = &computed,
+    };
+
+    var buf: [4096]u8 = undefined;
+    const text = try written(&.{entry}, &buf);
+    const back = try parse(a, text);
+    try testing.expectEqual(1, back.len);
+    try testing.expectEqualDeep(entry, back[0]);
+
+    // Stable second round-trip after dupe.
+    const duped = try back[0].dupe(a);
+    try testing.expectEqualDeep(entry, duped);
+    var buf2: [4096]u8 = undefined;
+    try testing.expectEqualStrings(text, try written(&.{duped}, &buf2));
+
+    // Version 1 files are strictly ignored.
+    const body = text[header.len + 1 ..];
+    const v1 = try std.mem.concat(a, u8, &.{ "chemviewer remembers 1\n", body });
+    try testing.expectEqual(0, (try parse(a, v1)).len);
+
+    // Malformed computed and axis computed lines drop only the damaged entry.
+    const damaged = [_][]const u8{
+        "computed 1 0 0 4.3 0 - \"unterminated\n",
+        "computed 1 0 0 4.3 0 - \"ok\" \"bad\\q\" -\n",
+        "computed 1 0 0 4.3 0 - \"ok\" \"bad\\xZZ\" -\n",
+        "computed 1 0 0 4.3 0 - \"ok\" \"raw\ttab\" -\n",
+        "computed 1 0 0 4.3 0 - \"\" \"d(1, 2)\" -\n",
+        "computed 1 0 0 4.3 0 - \"ok\" \"\" -\n",
+        "computed 1 0 0 4.3 0 - \"ok\" \"d(1, 2)\" \"\"\n",
+        "computed 1 0 0 4.3 0 - \"ok\" \"d(1, 2)\" - extra\n",
+        "computed 1 0 0 4.3 0 - \"ok\" \"d(1, 2)\" \"Å\" \n",
+        "computed 1 0 0 4.3 0 - \"dup\" \"d(1, 2)\" -\ncomputed 1 0 0 4.3 0 - \"dup\" \"d(1, 3)\" -\n",
+        "axis computed \"missing\"\n",
+        "axis computed unquoted\n",
+    };
+    for (damaged) |bad_line| {
+        const combined = try std.mem.concat(a, u8, &.{ header, "\ntrajectory 1 1 /damaged.xyz\n", bad_line, body });
+        const parsed = try parse(a, combined);
+        try testing.expectEqual(1, parsed.len);
+        try testing.expectEqualStrings("/runs/a b/metad.traj", parsed[0].path);
+    }
 }
 
 test "a damaged file is written over with what is remembered now" {

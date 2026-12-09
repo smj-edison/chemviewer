@@ -32,6 +32,8 @@ pub const Origin = union(enum) {
 };
 
 pub const ScanState = union(enum) {
+    /// Restored from `remembered` (or reload), waiting for attached sources / Python runtime.
+    pending,
     scanning,
     done,
     cancelled,
@@ -384,15 +386,6 @@ fn addCommon(
     var stale = try std.DynamicBitSetUnmanaged.initEmpty(gpa, n);
     errdefer stale.deinit(gpa);
 
-    var snap = try scan.ScanSnapshot.capture(
-        gpa,
-        data_mod.docPath(app),
-        d.source,
-        &app.session,
-        app.data.sources.items,
-    );
-    errdefer snap.deinit(gpa);
-
     const v = try gpa.create(ComputedVariable);
     errdefer gpa.destroy(v);
 
@@ -407,12 +400,132 @@ fn addCommon(
         .explicit_unit = explicit_unit,
         .values = values,
         .stale = stale,
-        .snapshot = snap,
+        .state = .pending,
         .has_lane = plot_lane,
     };
 
     try app.computed.vars.append(gpa, v);
     errdefer _ = app.computed.vars.pop();
+
+    try launchScan(app, rt, v);
+    return v;
+}
+
+/// Restore a remembered string-expression computed variable in `.pending` state
+/// (preserving its unit, lane visibility, dots, height, collapsed state, and fitted scale).
+/// Call `startPending(app)` once attached sources and Python are ready.
+pub fn restoreExpr(app: *App, saved: cv.recall.ComputedVariable) Allocator.Error!*ComputedVariable {
+    const owned_expr = try app.gpa.dupe(u8, saved.expr);
+    errdefer app.gpa.free(owned_expr);
+    return restoreCommon(app, saved.name, .{ .expr = owned_expr }, saved.unit, saved.zero_indexed, saved.has_lane, saved.points, saved.plot, null);
+}
+
+/// Shared restored-variable allocator; takes ownership of `origin` on success (caller keeps on error).
+pub fn restoreCommon(
+    app: *App,
+    name: []const u8,
+    origin: Origin,
+    unit: ?[]const u8,
+    zero_indexed: bool,
+    has_lane: bool,
+    points: bool,
+    saved_plot: cv.recall.Plot,
+    place: ?usize,
+) Allocator.Error!*ComputedVariable {
+    const d = &(app.doc orelse unreachable);
+    const gpa = app.gpa;
+    const n = d.frameCount();
+
+    const owned_name = try gpa.dupe(u8, name);
+    errdefer gpa.free(owned_name);
+    const owned_unit: ?[]u8 = if (unit) |u| try gpa.dupe(u8, u) else null;
+    errdefer if (owned_unit) |u| gpa.free(u);
+
+    const values: []f64 = if (n > 0) try gpa.alloc(f64, n) else &.{};
+    errdefer if (values.len > 0) gpa.free(values);
+    @memset(values, std.math.nan(f64));
+
+    var stale = try std.DynamicBitSetUnmanaged.initEmpty(gpa, n);
+    errdefer stale.deinit(gpa);
+
+    const v = try gpa.create(ComputedVariable);
+    errdefer gpa.destroy(v);
+
+    var slot: cv.layout.Slot = .{};
+    slot.resize(saved_plot.height);
+    slot.collapsed = saved_plot.collapsed;
+
+    const id = app.computed.next_id;
+    app.computed.next_id += 1;
+    v.* = .{
+        .id = id,
+        .name = owned_name,
+        .origin = origin,
+        .zero_indexed = zero_indexed,
+        .unit = owned_unit,
+        .explicit_unit = true,
+        .values = values,
+        .stale = stale,
+        .state = .pending,
+        .has_lane = has_lane,
+        .points = points,
+        .fitted = if (saved_plot.fitted) |f| .{ .lo = f[0], .hi = f[1] } else null,
+        .slot = slot,
+    };
+
+    const idx = @min(place orelse app.computed.vars.items.len, app.computed.vars.items.len);
+    try app.computed.vars.insert(gpa, idx, v);
+    return v;
+}
+
+/// Launch background evaluation for any `.pending` computed variables once
+/// attached data sources have finished reading and the Python runtime is available.
+pub fn startPending(app: *App) void {
+    if (app.doc == null) return;
+    if (app.data.reading()) return;
+    var has_pending = false;
+    for (app.computed.vars.items) |v| {
+        if (v.task == null and isPending(v, app.io)) {
+            has_pending = true;
+            break;
+        }
+    }
+    if (!has_pending) return;
+    if (!console_mod.ensureRuntime(app)) return;
+    const rt = app.console.runtime orelse return;
+    for (app.computed.vars.items) |v| {
+        if (v.task != null or !isPending(v, app.io)) continue;
+        launchScan(app, rt, v) catch |e| {
+            app.fail("Could not evaluate {s}: {t}", .{ v.name, e });
+        };
+    }
+}
+
+fn isPending(v: *ComputedVariable, io: Io) bool {
+    v.mutex.lockUncancelable(io);
+    defer v.mutex.unlock(io);
+    return v.state == .pending;
+}
+
+fn launchScan(app: *App, rt: *py.Runtime, v: *ComputedVariable) Allocator.Error!void {
+    const d = &(app.doc orelse return);
+    const gpa = app.gpa;
+    var snap = try scan.ScanSnapshot.capture(
+        gpa,
+        data_mod.docPath(app),
+        d.source,
+        &app.session,
+        app.data.sources.items,
+    );
+    errdefer snap.deinit(gpa);
+
+    v.cancel.store(false, .release);
+    v.snapshot = snap;
+    {
+        v.mutex.lockUncancelable(app.io);
+        defer v.mutex.unlock(app.io);
+        v.state = .scanning;
+    }
 
     const worker_args: WorkerArgs = .{
         .v = v,
@@ -428,9 +541,8 @@ fn addCommon(
             s.deinit(gpa);
             v.snapshot = null;
         }
-        return v;
+        return;
     };
-    return v;
 }
 
 const WorkerArgs = struct {
@@ -527,6 +639,7 @@ fn removeAt(app: *App, idx: usize) void {
 /// Reap finished background scan futures and apply any queued post-scan frame re-evaluations.
 /// Call once per UI frame from `App.update()`.
 pub fn update(app: *App) void {
+    startPending(app);
     for (app.computed.vars.items) |v| {
         if (v.task == null) continue;
         const finished = blk: {
@@ -577,6 +690,7 @@ pub fn reevaluateFrame(app: *App, frame_index: usize) void {
             v.mutex.lockUncancelable(app.io);
             defer v.mutex.unlock(app.io);
             switch (v.state) {
+                .pending => break :blk .skip,
                 .done => break :blk .eval,
                 .scanning => {
                     if (frame_index < v.scanned) {
@@ -683,7 +797,7 @@ pub fn scaleInView(app: *const App, v: *ComputedVariable) ?Scale {
 pub fn axisRefusal(app: *const App, v: *ComputedVariable, frames: usize) ?cv.axis.Refusal {
     v.mutex.lockUncancelable(app.io);
     defer v.mutex.unlock(app.io);
-    if (v.state == .scanning) return .reading;
+    if (v.state == .scanning or v.state == .pending) return .reading;
     if (v.state != .done) return .few;
     return cv.axis.Coordinate.refusal(v.values[0..v.scanned], each_frame, frames);
 }
@@ -760,6 +874,7 @@ pub fn drawLane(
         if (!whole.known()) {
             var pbuf: [32]u8 = undefined;
             const status: []const u8 = switch (v.state) {
+                .pending => if (app.console.init_error != null) "waiting for Python" else "waiting for data...",
                 .scanning => std.fmt.bufPrint(&pbuf, "scanning {d}%...", .{if (n > 0) v.scanned * 100 / n else 0}) catch "scanning...",
                 .failed => |msg| lanes.cut(msg, 120),
                 .cancelled => "cancelled",
@@ -775,7 +890,7 @@ pub fn drawLane(
         lanes.curve(
             dl,
             v.points,
-            v.state != .scanning,
+            v.state != .scanning and v.state != .pending,
             vals,
             &v.pyramid,
             each_frame,
@@ -792,6 +907,7 @@ pub fn drawLane(
 
         var status_buf: [160]u8 = undefined;
         const status: []const u8 = switch (v.state) {
+            .pending => "",
             .scanning => std.fmt.bufPrint(&status_buf, "  scanning {d}%", .{if (n > 0) v.scanned * 100 / n else 0}) catch "",
             .failed => |msg| std.fmt.bufPrint(&status_buf, "  error: {s}", .{lanes.cut(msg, 100)}) catch "",
             .cancelled => "  cancelled",
@@ -968,6 +1084,9 @@ pub fn dataPanelSection(app: *App) void {
         v.mutex.unlock(app.io);
 
         switch (st) {
+            .pending => {
+                ui.textDisabled("  waiting...", .{});
+            },
             .scanning => {
                 const pct = if (n > 0) scanned * 100 / n else 0;
                 ui.textDisabled("  scanning {d}%", .{pct});
