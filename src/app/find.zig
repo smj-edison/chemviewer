@@ -333,8 +333,28 @@ pub fn startScan(
     const job = try app.gpa.create(ActiveJob);
     errdefer app.gpa.destroy(job);
 
+    const new_scope: Scope = if (start_opt == null and end_opt == null) .whole else .{ .range = .{ start_idx, end_idx } };
+    const new_scan_end = end_idx + 1;
+
+    job.* = .{
+        .io = app.io,
+        .gpa = app.gpa,
+        .rt = rt,
+        .snapshot = snapshot,
+        .target = new_target.asScanTarget().?,
+        .zero_indexed = zero_indexed,
+        .start_frame = start_idx,
+        .end_frame = new_scan_end,
+        .wake_sdl = app.console.use_sdl_wake,
+    };
+    snapshot_owned = false;
+    errdefer job.snapshot.deinit(app.gpa);
+
+    // Spawn BEFORE mutating `app.find` so ConcurrencyUnavailable leaves prior state intact.
+    job.task = app.io.concurrent(ActiveJob.run, .{job}) catch return error.ConcurrencyUnavailable;
+
     const s = &app.find;
-    // Cancel & join any prior scan before mutating State.
+    // Cancel & join any prior scan, then swap in the newly started job cleanly.
     s.cancelAndJoin(app.io);
     s.target.deinit(app.gpa);
     s.target = new_target;
@@ -344,14 +364,15 @@ pub fn startScan(
     s.clearError(app.gpa);
     s.dirty_after_scan.clearRetainingCapacity();
     s.zero_indexed = zero_indexed;
-    s.scope = if (start_opt == null and end_opt == null) .whole else .{ .range = .{ start_idx, end_idx } };
+    s.scope = new_scope;
     s.scan_start = start_idx;
-    s.scan_end = end_idx + 1;
+    s.scan_end = new_scan_end;
     s.scanned_frames = 0;
-    s.total_frames = s.scan_end - s.scan_start;
+    s.total_frames = new_scan_end - start_idx;
     s.status = .scanning;
     s.document = app.documents_opened;
     s.note_len = 0;
+    s.job = job;
 
     // Mirror active string expression into input buffer for visibility in the Find panel.
     if (s.target == .expr) {
@@ -360,34 +381,23 @@ pub fn startScan(
         @memcpy(s.input_buf[0..copy_len], expr[0..copy_len]);
         s.input_buf[copy_len] = 0;
     }
-
-    job.* = .{
-        .io = app.io,
-        .gpa = app.gpa,
-        .rt = rt,
-        .snapshot = snapshot,
-        .target = s.target.asScanTarget().?,
-        .zero_indexed = zero_indexed,
-        .start_frame = s.scan_start,
-        .end_frame = s.scan_end,
-        .wake_sdl = app.console.use_sdl_wake,
-    };
-    snapshot_owned = false;
-
-    job.task = app.io.concurrent(ActiveJob.run, .{job}) catch {
-        job.snapshot.deinit(app.gpa);
-        app.gpa.destroy(job);
-        s.status = .idle;
-        s.target.deinit(app.gpa);
-        return error.ConcurrencyUnavailable;
-    };
-    s.job = job;
 }
 
 /// Drain streamed matches and finalize completed/cancelled/failed background scans.
 pub fn update(app: *App) void {
     const s = &app.find;
-    const job = s.job orelse return;
+    const job = s.job orelse {
+        if (s.status == .done and s.dirty_after_scan.items.len > 0) {
+            const python_busy = if (app.console.runtime) |rt| rt.isExecutingPython() else false;
+            if (!python_busy) {
+                var pending = s.dirty_after_scan;
+                s.dirty_after_scan = .empty;
+                defer pending.deinit(app.gpa);
+                for (pending.items) |frame_idx| evalEditedFrameNow(app, frame_idx);
+            }
+        }
+        return;
+    };
 
     var drained: std.ArrayList(usize) = .empty;
     defer drained.deinit(app.gpa);
@@ -459,8 +469,10 @@ pub fn onFrameEdited(app: *App, frame_index: usize) void {
     if (!s.isActive() or s.document != app.documents_opened) return;
     if (frame_index < s.scan_start or frame_index >= s.scan_end) return;
 
-    if (s.job != null) {
-        // Scan is still running against a pre-edit snapshot; queue for immediate refresh on finish.
+    const python_busy = if (app.console.runtime) |rt| rt.isExecutingPython() else false;
+    if (s.job != null or python_busy) {
+        // Scan is still running against a pre-edit snapshot (or a script holds the GIL);
+        // queue for immediate refresh once idle.
         s.dirty_after_scan.append(app.gpa, frame_index) catch {};
         return;
     }

@@ -283,6 +283,7 @@ pub const Runtime = struct {
     /// Pending `cv.*` request waiting for the UI thread to execute and reply.
     pending_req: ?Request = null,
     pending_req_zero_indexed: bool = false,
+    in_round_trip: bool = false,
     pending_reply: ?Reply = null,
 
     /// Captured stdout/stderr chunks waiting for the UI thread to drain into Console.
@@ -536,6 +537,14 @@ pub const Runtime = struct {
         return scan.scanBool(env, rt.io, rt.gpa, snapshot, target, o, sink);
     }
 
+    /// True when the worker thread is actively executing Python (not parked waiting
+    /// on a UI-thread `cv.*` reply where the GIL has been released).
+    pub fn isExecutingPython(rt: *Runtime) bool {
+        rt.mutex.lockUncancelable(rt.io);
+        defer rt.mutex.unlock(rt.io);
+        return rt.running and !rt.in_round_trip;
+    }
+
     /// Evaluate a scalar expression/callable on a single 0-based frame (thread-safe).
     pub fn evalScalarFrame(
         rt: *Runtime,
@@ -544,10 +553,7 @@ pub const Runtime = struct {
         frame_index: usize,
         zero_indexed: bool,
     ) scan.ScalarEvalResult {
-        const env = rt.beginScan() orelse return .{ .failed = .{
-            .frame_index = null,
-            .message = rt.gpa.dupe(u8, "Python runtime is shutting down") catch unreachable,
-        } };
+        const env = rt.beginScan() orelse return .{ .failed = scan.ScanFailure.static(null, "Python runtime is shutting down") };
         defer rt.endScan();
         const gstate = rt.abi.PyGILState_Ensure();
         defer rt.abi.PyGILState_Release(gstate);
@@ -562,10 +568,7 @@ pub const Runtime = struct {
         frame_index: usize,
         zero_indexed: bool,
     ) scan.BoolEvalResult {
-        const env = rt.beginScan() orelse return .{ .failed = .{
-            .frame_index = null,
-            .message = rt.gpa.dupe(u8, "Python runtime is shutting down") catch unreachable,
-        } };
+        const env = rt.beginScan() orelse return .{ .failed = scan.ScanFailure.static(null, "Python runtime is shutting down") };
         defer rt.endScan();
         const gstate = rt.abi.PyGILState_Ensure();
         defer rt.abi.PyGILState_Release(gstate);
@@ -614,6 +617,8 @@ pub const Runtime = struct {
             return Reply.makeErr(rt.gpa, .keyboard_interrupt, "Interrupted", .{}) catch .{ .ok = .none };
         }
 
+        rt.in_round_trip = true;
+        defer rt.in_round_trip = false;
         rt.pending_req = req;
         rt.pending_req_zero_indexed = zero_indexed;
         rt.wake();
@@ -1268,7 +1273,7 @@ fn tryCallAddVariableCallable(ctx: *CapsuleCtx, args: ?*PyObject, kwargs: ?*PyOb
     const plot_obj = optArg(a, args, kwargs, nargs, 3, "plot") catch return null;
 
     var owned_name: ?[]u8 = null;
-    errdefer if (owned_name) |s| rt.gpa.free(s);
+    defer if (owned_name) |s| rt.gpa.free(s);
     if (name_obj) |obj| {
         if (!a.isNone(obj)) {
             const s = a.strSlice(obj) orelse {
@@ -1307,7 +1312,7 @@ fn tryCallAddVariableCallable(ctx: *CapsuleCtx, args: ?*PyObject, kwargs: ?*PyOb
     }
 
     var owned_unit: ?[]u8 = null;
-    errdefer if (owned_unit) |u| rt.gpa.free(u);
+    defer if (owned_unit) |u| rt.gpa.free(u);
     if (unit_obj) |obj| {
         if (!a.isNone(obj)) {
             const s = a.strSlice(obj) orelse {

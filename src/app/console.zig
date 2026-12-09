@@ -328,6 +328,7 @@ fn checkParked(app: *App, parked: State.Parked) ParkProgress {
                 return .{ .done = errReply(app, .runtime, "Computed variable was removed", .{}) };
             v.mutex.lockUncancelable(app.io);
             const st = v.state;
+            const err_frame = v.error_frame;
             v.mutex.unlock(app.io);
             switch (st) {
                 .pending, .scanning => return .still_waiting,
@@ -340,7 +341,7 @@ fn checkParked(app: *App, parked: State.Parked) ParkProgress {
                     return .{ .done = errReply(app, .keyboard_interrupt, "Interrupted", .{}) };
                 },
                 .failed => |msg| {
-                    const rep = errReply(app, .runtime, "{s}", .{msg});
+                    const rep = errReply(app, if (err_frame == null) .value else .runtime, "{s}", .{msg orelse "Scan failed"});
                     computed_mod.removeById(app, cs.var_id);
                     return .{ .done = rep };
                 },
@@ -363,6 +364,7 @@ fn addVariableErrReply(app: *App, e: computed_mod.AddError, name: []const u8) py
 fn finishOrParkComputedScan(app: *App, v: *computed_mod.ComputedVariable) DispatchOutcome {
     v.mutex.lockUncancelable(app.io);
     const st = v.state;
+    const err_frame = v.error_frame;
     v.mutex.unlock(app.io);
     switch (st) {
         .pending, .scanning => return .{ .park = .{ .computed_scan = .{ .var_id = v.id } } },
@@ -375,7 +377,7 @@ fn finishOrParkComputedScan(app: *App, v: *computed_mod.ComputedVariable) Dispat
             return .{ .reply = errReply(app, .keyboard_interrupt, "Interrupted", .{}) };
         },
         .failed => |msg| {
-            const rep = errReply(app, .runtime, "{s}", .{msg});
+            const rep = errReply(app, if (err_frame == null) .value else .runtime, "{s}", .{msg orelse "Scan failed"});
             computed_mod.removeById(app, v.id);
             return .{ .reply = rep };
         },

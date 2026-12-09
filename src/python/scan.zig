@@ -260,11 +260,17 @@ pub const ScanFailure = struct {
     /// 0-based frame index where a runtime exception occurred, or `null` for
     /// pre-scan errors (such as `SyntaxError` compiling an expression).
     frame_index: ?usize,
-    /// Owned formatted error string (e.g. "ZeroDivisionError: division by zero").
-    message: []u8,
+    /// Formatted error string (e.g. "ZeroDivisionError: division by zero").
+    message: []const u8,
+    /// True if `message` is heap-allocated and must be freed in `deinit`.
+    owned: bool = true,
+
+    pub fn static(frame_index: ?usize, msg: []const u8) ScanFailure {
+        return .{ .frame_index = frame_index, .message = msg, .owned = false };
+    }
 
     pub fn deinit(f: *ScanFailure, gpa: Allocator) void {
-        gpa.free(f.message);
+        if (f.owned) gpa.free(f.message);
         f.* = undefined;
     }
 
@@ -691,20 +697,14 @@ const PreparedScan = struct {
         switch (target) {
             .expr => |raw| {
                 if (std.mem.indexOfScalar(u8, raw, 0) != null) {
-                    return .{ .err = .{
-                        .frame_index = null,
-                        .message = gpa.dupe(u8, "SyntaxError: expression contains null byte") catch unreachable,
-                    } };
+                    return .{ .err = ScanFailure.static(null, "SyntaxError: expression contains null byte") };
                 }
                 const trimmed = std.mem.trim(u8, raw, " \t\r\n");
                 if (trimmed.len == 0) {
-                    return .{ .err = .{
-                        .frame_index = null,
-                        .message = gpa.dupe(u8, "SyntaxError: empty expression") catch unreachable,
-                    } };
+                    return .{ .err = ScanFailure.static(null, "SyntaxError: empty expression") };
                 }
                 const expr_z = gpa.dupeSentinel(u8, trimmed, 0) catch {
-                    return .{ .err = .{ .frame_index = null, .message = gpa.dupe(u8, "OutOfMemory") catch unreachable } };
+                    return .{ .err = ScanFailure.static(null, "OutOfMemory") };
                 };
                 defer gpa.free(expr_z);
                 compiled_code = abi.Py_CompileString(expr_z.ptr, "<expr>", abi_mod.Py_eval_input) orelse {
@@ -713,10 +713,7 @@ const PreparedScan = struct {
             },
             .callable => |fn_obj| {
                 if (abi.PyCallable_Check(fn_obj) == 0) {
-                    return .{ .err = .{
-                        .frame_index = null,
-                        .message = gpa.dupe(u8, "TypeError: object is not callable") catch unreachable,
-                    } };
+                    return .{ .err = ScanFailure.static(null, "TypeError: object is not callable") };
                 }
             },
         }
@@ -827,8 +824,8 @@ const PreparedScan = struct {
 };
 
 fn failFromPy(abi: *const Abi, gpa: Allocator, frame_index: ?usize) ScanFailure {
-    const msg = abi.fetchErrorString(gpa) catch gpa.dupe(u8, "OutOfMemory") catch unreachable;
-    return .{ .frame_index = frame_index, .message = msg };
+    const msg = abi.fetchErrorString(gpa) catch return ScanFailure.static(frame_index, "OutOfMemory");
+    return .{ .frame_index = frame_index, .message = msg, .owned = true };
 }
 
 fn isCancelled(opts: ScanOptions) bool {
@@ -908,7 +905,9 @@ fn coerceScalar(abi: *const Abi, res: *PyObject) ?f64 {
 fn coerceBool(abi: *const Abi, res: *PyObject) ?bool {
     if (abi.isNone(res)) return false;
     if (abi.isBool(res)) return abi.PyObject_IsTrue(res) == 1;
-    if (abi.PyObject_IsInstance(res, abi.float_type) == 1) {
+    const is_float = abi.PyObject_IsInstance(res, abi.float_type);
+    if (is_float < 0) return null;
+    if (is_float == 1) {
         const v = abi.PyFloat_AsDouble(res);
         if (abi.PyErr_Occurred() != null) return null;
         return std.math.isFinite(v) and v != 0.0;
@@ -967,11 +966,11 @@ pub fn scanScalar(
 
     const chunk_cap = @max(opts.chunk_size, 1);
     const vals_buf = gpa.alloc(f64, chunk_cap) catch {
-        return .{ .failed = .{ .frame_index = null, .message = gpa.dupe(u8, "OutOfMemory") catch unreachable } };
+        return .{ .failed = ScanFailure.static(null, "OutOfMemory") };
     };
     defer gpa.free(vals_buf);
     const stale_buf = gpa.alloc(bool, chunk_cap) catch {
-        return .{ .failed = .{ .frame_index = null, .message = gpa.dupe(u8, "OutOfMemory") catch unreachable } };
+        return .{ .failed = ScanFailure.static(null, "OutOfMemory") };
     };
     defer gpa.free(stale_buf);
 
@@ -992,8 +991,9 @@ pub fn scanScalar(
         }
 
         var loaded = loadFrameForScan(snapshot, io, gpa, frame_idx, env.abi) catch |e| {
-            const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch gpa.dupe(u8, "OutOfMemory") catch unreachable;
-            return .{ .failed = .{ .frame_index = frame_idx, .message = msg } };
+            const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch
+                return .{ .failed = ScanFailure.static(frame_idx, "OutOfMemory") };
+            return .{ .failed = .{ .frame_index = frame_idx, .message = msg, .owned = true } };
         };
         defer loaded.deinit(gpa);
 
@@ -1067,7 +1067,7 @@ pub fn scanBool(
 
     const chunk_cap = @max(opts.chunk_size, 1);
     const match_buf = gpa.alloc(usize, chunk_cap) catch {
-        return .{ .failed = .{ .frame_index = null, .message = gpa.dupe(u8, "OutOfMemory") catch unreachable } };
+        return .{ .failed = ScanFailure.static(null, "OutOfMemory") };
     };
     defer gpa.free(match_buf);
 
@@ -1089,8 +1089,9 @@ pub fn scanBool(
         }
 
         var loaded = loadFrameForScan(snapshot, io, gpa, frame_idx, env.abi) catch |e| {
-            const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch gpa.dupe(u8, "OutOfMemory") catch unreachable;
-            return .{ .failed = .{ .frame_index = frame_idx, .message = msg } };
+            const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch
+                return .{ .failed = ScanFailure.static(frame_idx, "OutOfMemory") };
+            return .{ .failed = .{ .frame_index = frame_idx, .message = msg, .owned = true } };
         };
         defer loaded.deinit(gpa);
 
@@ -1160,15 +1161,13 @@ pub fn evalScalarFrame(
     defer prepared.deinit(&state);
 
     if (frame_index >= snapshot.frame_count) {
-        return .{ .failed = .{
-            .frame_index = frame_index,
-            .message = gpa.dupe(u8, "IndexError: frame index out of range") catch unreachable,
-        } };
+        return .{ .failed = ScanFailure.static(frame_index, "IndexError: frame index out of range") };
     }
 
     var loaded = loadFrameForScan(snapshot, io, gpa, frame_index, env.abi) catch |e| {
-        const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch gpa.dupe(u8, "OutOfMemory") catch unreachable;
-        return .{ .failed = .{ .frame_index = frame_index, .message = msg } };
+        const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch
+            return .{ .failed = ScanFailure.static(frame_index, "OutOfMemory") };
+        return .{ .failed = .{ .frame_index = frame_index, .message = msg, .owned = true } };
     };
     defer loaded.deinit(gpa);
 
@@ -1213,15 +1212,13 @@ pub fn evalBoolFrame(
     defer prepared.deinit(&state);
 
     if (frame_index >= snapshot.frame_count) {
-        return .{ .failed = .{
-            .frame_index = frame_index,
-            .message = gpa.dupe(u8, "IndexError: frame index out of range") catch unreachable,
-        } };
+        return .{ .failed = ScanFailure.static(frame_index, "IndexError: frame index out of range") };
     }
 
     var loaded = loadFrameForScan(snapshot, io, gpa, frame_index, env.abi) catch |e| {
-        const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch gpa.dupe(u8, "OutOfMemory") catch unreachable;
-        return .{ .failed = .{ .frame_index = frame_index, .message = msg } };
+        const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch
+            return .{ .failed = ScanFailure.static(frame_index, "OutOfMemory") };
+        return .{ .failed = .{ .frame_index = frame_index, .message = msg, .owned = true } };
     };
     defer loaded.deinit(gpa);
 

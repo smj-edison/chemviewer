@@ -37,7 +37,7 @@ pub const ScanState = union(enum) {
     scanning,
     done,
     cancelled,
-    failed: []u8,
+    failed: ?[]u8,
 };
 
 pub const Sample = struct {
@@ -61,6 +61,8 @@ pub const ComputedVariable = struct {
     scanned: usize = 0,
     version: u64 = 0,
     state: ScanState = .scanning,
+    /// 0-based frame where a runtime error occurred, or `null` for compile/pre-scan errors.
+    error_frame: ?usize = null,
     /// Frame indices edited while scanning that still need a post-scan re-evaluation.
     pending_reeval: std.ArrayList(usize) = .empty,
 
@@ -107,7 +109,7 @@ pub const ComputedVariable = struct {
         v.stale.deinit(gpa);
         v.pyramid.deinit(gpa);
         v.pending_reeval.deinit(gpa);
-        if (v.state == .failed) gpa.free(v.state.failed);
+        if (v.state == .failed) if (v.state.failed) |msg| gpa.free(msg);
         gpa.destroy(v);
     }
 
@@ -137,6 +139,7 @@ pub const State = struct {
     expr_buf: [1024]u8 = @splat(0),
     name_buf: [256]u8 = @splat(0),
     input_error: ?[]u8 = null,
+    refocus_expr: bool = false,
 
     pub fn clear(s: *State, io: Io, gpa: Allocator) void {
         // Signal cancel on every active scan first so concurrent workers stop in parallel.
@@ -184,9 +187,10 @@ pub const State = struct {
         return null;
     }
 
-    pub fn findByExpr(s: *const State, expr: []const u8) ?*ComputedVariable {
+    pub fn findByExpr(s: *const State, expr: []const u8, zero_indexed: bool) ?*ComputedVariable {
         const trimmed = std.mem.trim(u8, expr, " \t\r\n");
         for (s.vars.items) |v| {
+            if (v.zero_indexed != zero_indexed) continue;
             switch (v.origin) {
                 .expr => |e| if (std.mem.eql(u8, e, trimmed)) return v,
                 .callable => {},
@@ -592,18 +596,23 @@ fn scanWorker(args: WorkerArgs) void {
     defer outcome.deinit(args.gpa);
 
     const err_text: ?[]u8 = switch (outcome) {
-        .failed => |*f| f.formatUser(args.gpa) catch args.gpa.dupe(u8, "OutOfMemory") catch null,
+        .failed => |*f| f.formatUser(args.gpa) catch null,
+        .done, .cancelled => null,
+    };
+    const err_frame: ?usize = switch (outcome) {
+        .failed => |f| f.frame_index,
         .done, .cancelled => null,
     };
 
     {
         v.mutex.lockUncancelable(args.io);
         defer v.mutex.unlock(args.io);
-        if (v.state == .failed) args.gpa.free(v.state.failed);
+        if (v.state == .failed) if (v.state.failed) |old| args.gpa.free(old);
+        v.error_frame = err_frame;
         v.state = switch (outcome) {
             .done => .done,
             .cancelled => .cancelled,
-            .failed => .{ .failed = err_text orelse (args.gpa.dupe(u8, "Scan failed") catch unreachable) },
+            .failed => .{ .failed = err_text },
         };
         v.version += 1;
     }
@@ -640,26 +649,31 @@ fn removeAt(app: *App, idx: usize) void {
 /// Call once per UI frame from `App.update()`.
 pub fn update(app: *App) void {
     startPending(app);
+    const python_busy = if (app.console.runtime) |rt| rt.isExecutingPython() else false;
     for (app.computed.vars.items) |v| {
-        if (v.task == null) continue;
-        const finished = blk: {
-            v.mutex.lockUncancelable(app.io);
-            defer v.mutex.unlock(app.io);
-            break :blk v.state != .scanning;
-        };
-        if (!finished) continue;
-        v.joinTask(app.io, app.gpa);
+        if (v.task != null) {
+            const finished = blk: {
+                v.mutex.lockUncancelable(app.io);
+                defer v.mutex.unlock(app.io);
+                break :blk v.state != .scanning;
+            };
+            if (!finished) continue;
+            v.joinTask(app.io, app.gpa);
+        }
 
-        // If any frames were edited while this variable was scanning, re-evaluate them now.
+        if (python_busy) continue;
+        // Drain any frames edited while scanning or while a Python script held the GIL.
         var to_reeval: std.ArrayList(usize) = .empty;
         defer to_reeval.deinit(app.gpa);
         {
             v.mutex.lockUncancelable(app.io);
             defer v.mutex.unlock(app.io);
-            if (v.state == .done and v.pending_reeval.items.len > 0) {
+            if ((v.state == .done or v.state == .cancelled) and v.pending_reeval.items.len > 0) {
                 to_reeval.appendSlice(app.gpa, v.pending_reeval.items) catch {};
+                v.pending_reeval.clearRetainingCapacity();
+            } else if (v.state == .failed) {
+                v.pending_reeval.clearRetainingCapacity();
             }
-            v.pending_reeval.clearRetainingCapacity();
         }
         for (to_reeval.items) |frame_idx| {
             reevaluateOne(app, v, frame_idx);
@@ -674,6 +688,17 @@ pub fn reevaluateFrame(app: *App, frame_index: usize) void {
     const d = &(app.doc orelse return);
     if (frame_index >= d.frameCount()) return;
     const rt = app.console.runtime orelse return;
+    // Never block the UI thread on the GIL if a user script is actively executing Python.
+    if (rt.isExecutingPython()) {
+        for (app.computed.vars.items) |v| {
+            v.mutex.lockUncancelable(app.io);
+            defer v.mutex.unlock(app.io);
+            if (v.state == .done or v.state == .scanning or v.state == .cancelled) {
+                v.pending_reeval.append(app.gpa, frame_index) catch {};
+            }
+        }
+        return;
+    }
 
     var snap = scan.ScanSnapshot.captureSingleFrame(
         app.gpa,
@@ -811,7 +836,7 @@ pub fn plotSelection(app: *App) void {
     const sel = app.selected();
     var buf: [64]u8 = undefined;
     const expr = selectionExpr(&buf, sel) orelse return;
-    if (app.computed.findByExpr(expr)) |v| {
+    if (app.computed.findByExpr(expr, false)) |v| {
         if (!v.has_lane) {
             console_mod.runUi(app, .{ .variable_lane = .{ .name = v.name, .on = true } });
         }
@@ -876,7 +901,7 @@ pub fn drawLane(
             const status: []const u8 = switch (v.state) {
                 .pending => if (app.console.init_error != null) "waiting for Python" else "waiting for data...",
                 .scanning => std.fmt.bufPrint(&pbuf, "scanning {d}%...", .{if (n > 0) v.scanned * 100 / n else 0}) catch "scanning...",
-                .failed => |msg| lanes.cut(msg, 120),
+                .failed => |msg| lanes.cut(msg orelse "Scan failed", 120),
                 .cancelled => "cancelled",
                 .done => "no values",
             };
@@ -909,7 +934,7 @@ pub fn drawLane(
         const status: []const u8 = switch (v.state) {
             .pending => "",
             .scanning => std.fmt.bufPrint(&status_buf, "  scanning {d}%", .{if (n > 0) v.scanned * 100 / n else 0}) catch "",
-            .failed => |msg| std.fmt.bufPrint(&status_buf, "  error: {s}", .{lanes.cut(msg, 100)}) catch "",
+            .failed => |msg| std.fmt.bufPrint(&status_buf, "  error: {s}", .{lanes.cut(msg orelse "Scan failed", 100)}) catch "",
             .cancelled => "  cancelled",
             .done => "",
         };
@@ -968,6 +993,10 @@ pub fn dataPanelSection(app: *App) void {
     }
 
     // Add-variable form: expression input, optional name, Add + Insert selection.
+    if (s.refocus_expr) {
+        c.igSetKeyboardFocusHere(0);
+        s.refocus_expr = false;
+    }
     c.igSetNextItemWidth(-1);
     const expr_enter = c.igInputTextWithHint(
         "##comp_expr",
@@ -998,7 +1027,10 @@ pub fn dataPanelSection(app: *App) void {
     c.igSameLine(0, -1);
     c.igBeginDisabled(sel_expr == null);
     if (c.igSmallButton("Insert selection")) {
-        if (sel_expr) |se| appendToBuf(&s.expr_buf, se);
+        if (sel_expr) |se| {
+            appendToBuf(&s.expr_buf, se);
+            s.refocus_expr = true;
+        }
     }
     c.igEndDisabled();
     if (c.igIsItemHovered(c.ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -1096,7 +1128,7 @@ pub fn dataPanelSection(app: *App) void {
             .failed => |msg| {
                 const err_col = if (app.style.theme == .light) ui.rgba(0.75, 0.10, 0.10, 1) else ui.rgba(1.0, 0.50, 0.45, 1);
                 c.igPushStyleColor_U32(c.ImGuiCol_Text, err_col);
-                ui.textWrapped("  {s}", .{msg});
+                ui.textWrapped("  {s}", .{msg orelse "Scan failed"});
                 c.igPopStyleColor(1);
             },
             .cancelled => {
@@ -1116,7 +1148,12 @@ pub fn dataPanelSection(app: *App) void {
 }
 
 fn appendToBuf(buf: []u8, text: []const u8) void {
-    const cur_len = std.mem.sliceTo(buf, 0).len;
+    var cur_len = std.mem.sliceTo(buf, 0).len;
+    const need_space = cur_len > 0 and buf[cur_len - 1] != ' ' and buf[cur_len - 1] != '(' and buf[cur_len - 1] != '\t';
+    if (need_space and cur_len + 1 < buf.len) {
+        buf[cur_len] = ' ';
+        cur_len += 1;
+    }
     const avail = (buf.len - 1) -| cur_len;
     const take = @min(text.len, avail);
     @memcpy(buf[cur_len..][0..take], text[0..take]);

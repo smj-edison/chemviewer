@@ -195,16 +195,16 @@ pub fn deinit(app: *App) void {
 
 /// Everything but the renderer.
 fn deinitState(app: *App) void {
-    // Cancel & join any active Find and computed-variable scans and release Python
-    // callables BEFORE tearing down Console/Document.
-    app.find.resetForDocument(app.io, app.gpa);
-    app.computed.clear(app.io, app.gpa);
+    // Close document FIRST while `console.runtime`, `computed.vars`, `data`, and
+    // `timeline` are all alive so `recall_mod.save(app)` persists computed variables
+    // and active scans/callables are cancelled, joined, and decRef'd cleanly before
+    // tearing down CPython.
+    app.closeDocument();
     app.console.deinit(app.gpa);
     if (app.settings_changed or app.settings_unsaved) app.saveSettings();
     if (app.settings_path) |p| app.gpa.free(p);
     app.setHoverGroup(null, &.{});
     app.timeline.deinit(app.gpa);
-    app.closeDocument();
     recall_mod.flush(app);
     if (app.keeper) |*k| k.deinit();
     app.find.deinit(app.io, app.gpa);
@@ -1950,6 +1950,7 @@ fn showSessionChange(app: *App, index: usize) void {
         d.display.real.hide(app.gpa);
     }
     computed_mod.reevaluateFrame(app, index);
+    find_mod.onFrameEdited(app, index);
 }
 
 /// Delete the selected atoms from the current frame (undoable).
@@ -1991,7 +1992,6 @@ pub fn undoCore(app: *App) void {
         .selection => app.inform("Undid a change of selection or cuts", .{}),
         .geometry => |g| {
             app.jumpToChange(g.index, g.kept, g.side);
-            find_mod.onFrameEdited(app, g.index);
             app.inform("Undid the last change to frame {d}", .{g.index + 1});
         },
     }
@@ -2008,7 +2008,6 @@ pub fn redoCore(app: *App) void {
         .selection => app.inform("Redid a change of selection or cuts", .{}),
         .geometry => |g| {
             app.jumpToChange(g.index, g.kept, g.side);
-            find_mod.onFrameEdited(app, g.index);
             app.inform("Redid the change to frame {d}", .{g.index + 1});
         },
     }
@@ -2068,7 +2067,6 @@ pub fn revertFrameCore(app: *App) void {
     app.followRotationLock();
     app.unlockRotation();
     app.showSessionChange(d.display.real.index);
-    find_mod.onFrameEdited(app, d.display.real.index);
     // The frame asked for may be another one that can't be read.
     app.moveTo(d.display.real.index);
     app.inform("Reverted frame {d} to the file (Ctrl+Z undoes)", .{d.display.real.index + 1});
@@ -7747,7 +7745,7 @@ test "D37 Ticket 03: computed variables API, callables, zero_indexed, live edit 
         \\for bad_fn, exc in (
         \\    (lambda: cv.add_variable("d(1, 2)"), ValueError),  # duplicate name
         \\    (lambda: cv.add_variable(lambda f: 1.0), ValueError),  # anonymous lambda without name=
-        \\    (lambda: cv.add_variable("d(1,"), RuntimeError),  # syntax error
+        \\    (lambda: cv.add_variable("d(1,"), ValueError),  # syntax error
         \\    (lambda: cv.add_variable("d(1, 99) if frame == 3 else d(1, 2)", name="oom_idx"), RuntimeError),  # frame 3 error
         \\    (lambda: cv.add_variable("cv.frame()", name="reentrant"), RuntimeError),  # cv.* inside scan
         \\    (lambda: cv.variable_values("nope"), ValueError),
@@ -8328,4 +8326,68 @@ test "D37 Ticket 06: F5 reload preserves active computed variables (expr and cal
     t.app.leave(.reload);
     try expectEqual(@as(usize, 3), t.app.computed.vars.items.len);
     try expect(t.app.computed.findByName("cb10") != null);
+}
+
+test "D37 code-review regressions: quit persists recall, zero_indexed plot dedup, callable arg error leaks" {
+    var f: RecallFiles = try .init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(TestApp.io, .{
+        .sub_path = "run.xyz",
+        .data = "3\nenergy=-1.0\nH 0 0 0\nH 1.5 0 0\nH 3.5 0 0\n3\nenergy=-2.0\nH 0 0 0\nH 2.0 0 0\nH 5.0 0 0\n",
+    });
+    const run_path = try f.path("run.xyz");
+
+    // 1. Quitting directly via deinit() (WITHOUT closeDocument() first) must still persist
+    //    computed variables and `.computed` X-axis to `remembered`.
+    {
+        var t1: TestApp = try .init(1);
+        defer t1.deinit();
+        t1.app.keeper = try f.keeper();
+        var buf: [512]u8 = undefined;
+        try runPython(&t1, try std.fmt.bufPrint(&buf,
+            \\cv.open("{s}", discard=True, offer_data=False)
+            \\cv.add_variable("d(1, 3)", name="hh")
+            \\cv.set_axis("hh")
+            \\# Callable arg validation errors must not leak owned_name/owned_unit!
+            \\for bad in (
+            \\    lambda: cv.add_variable(lambda f: 1.0, name="leak1", unit=123),
+            \\    lambda: cv.add_variable(lambda f: 1.0, name="leak2", unit="A", plot="notbool"),
+            \\):
+            \\    try:
+            \\        bad()
+            \\        assert False
+            \\    except TypeError:
+            \\        pass
+        , .{run_path}));
+        // Intentionally do NOT call t1.app.closeDocument() before t1.deinit()!
+    }
+
+    // Reopen in a fresh TestApp and verify "hh" and its X-axis were saved on quit.
+    {
+        var t2: TestApp = try .init(1);
+        defer t2.deinit();
+        t2.app.keeper = try f.keeper();
+        t2.app.openFile(run_path);
+        try readAll(&t2.app);
+        try expect(console_mod.ensureRuntime(&t2.app));
+        computed_mod.update(&t2.app);
+        try waitComputedDone(&t2.app);
+        const v_hh = t2.app.computed.findByName("hh").?;
+        try expect(t2.app.data.axis != null and t2.app.data.axis.? == .computed);
+        try expectEqual(v_hh.id, t2.app.data.axis.?.computed);
+
+        // 2. One-click Plot (1-based) must NOT reuse a 0-based computed variable with the same expr!
+        try runPython(&t2, "cv.zero_indexed().add_variable('d(1, 2)', name='z_d12', plot=False)");
+        const z_v = t2.app.computed.findByName("z_d12").?;
+        try expect(!z_v.has_lane);
+        t2.app.selectAtomsExact(&.{ .fromZero(0), .fromZero(1) });
+        computed_mod.plotSelection(&t2.app);
+        try waitComputedDone(&t2.app);
+        // Should have created a fresh 1-based "d(1, 2)" rather than turning on z_d12!
+        try expect(!z_v.has_lane);
+        const v1 = t2.app.computed.findByName("d(1, 2)").?;
+        try expect(!v1.zero_indexed);
+        try expect(v1.has_lane);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.5), computed_mod.sampleAt(&t2.app, v1, 0).value.?, 1e-5);
+    }
 }
