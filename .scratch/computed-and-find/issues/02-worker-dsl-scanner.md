@@ -4,13 +4,19 @@
 
 **Blocked by:** 01 (Document-relative data source path resolution & cv.sources())
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] A lightweight CPython `Frame` object provides `d(i, j)`, `a(i, j, k)`, `t(i, j, k, l)`, `energy`, `frame`, `positions`, `numbers`, `cell`, `pbc`, and `data(source, variable)` without allocating `positions` lists unless accessed.
-- [ ] Both 1-based (default) and 0-based (`cv.zero_indexed()`) indexing work consistently for `d`, `a`, `t`, and `frame`; out-of-range atom indices raise `IndexError`.
-- [ ] String expressions compile once before scanning (failing immediately on syntax errors) and run with per-frame helpers plus the user's Console globals in scope; Python callables receive `f` directly.
-- [ ] Scanning reads edited frames' atoms live (not stale) and dynamically sets a per-frame `stale` flag whenever `energy` or `data(source, variable)` is accessed on an edited frame.
-- [ ] `data(source, variable)` uses document-relative/canonical path resolution, returns `None` when a frame falls outside the source's aligned rows, and raises `ValueError` for unknown source or variable names.
-- [ ] Per-frame `None`, `NaN`, or `Inf` maps cleanly to missing (`NaN` for scalar scans / `false` for boolean scans), while any Python runtime exception aborts the scan immediately with the exact 1-based frame number and error text.
-- [ ] Chunked scanning supports clean atomic cancellation and single-frame re-evaluation for an edited frame, with no memory leaks under `std.testing.allocator`.
-- [ ] Headless `TestApp` + real CPython tests verify geometry accuracy against `cv.distance`/`angle`/`dihedral`, Console globals, `zero_indexed()`, `data(...)`, dynamic staleness on edited frames, missing values, strict error abort with frame number, and cancellation.
+- [x] A lightweight CPython `Frame` object provides `d(i, j)`, `a(i, j, k)`, `t(i, j, k, l)`, `energy`, `frame`, `positions`, `numbers`, `cell`, `pbc`, and `data(source, variable)` without allocating `positions` lists unless accessed.
+- [x] Both 1-based (default) and 0-based (`cv.zero_indexed()`) indexing work consistently for `d`, `a`, `t`, and `frame`; out-of-range atom indices raise `IndexError`.
+- [x] String expressions compile once before scanning (failing immediately on syntax errors) and run with per-frame helpers plus the user's Console globals in scope; Python callables receive `f` directly.
+- [x] Scanning reads edited frames' atoms live (not stale) and dynamically sets a per-frame `stale` flag whenever `energy` or `data(source, variable)` is accessed on an edited frame.
+- [x] `data(source, variable)` uses document-relative/canonical path resolution, returns `None` when a frame falls outside the source's aligned rows, and raises `ValueError` for unknown source or variable names.
+- [x] Per-frame `None`, `NaN`, or `Inf` maps cleanly to missing (`NaN` for scalar scans / `false` for boolean scans), while any Python runtime exception aborts the scan immediately with the exact 1-based frame number and error text.
+- [x] Chunked scanning supports clean atomic cancellation and single-frame re-evaluation for an edited frame, with no memory leaks under `std.testing.allocator`.
+- [x] Headless `TestApp` + real CPython tests verify geometry accuracy against `cv.distance`/`angle`/`dihedral`, Console globals, `zero_indexed()`, `data(...)`, dynamic staleness on edited frames, missing values, strict error abort with frame number, and cancellation.
+
+## Answer
+
+Implemented in `576b82f` (hardened in `f69a573`): added `src/python/scan.zig` (`ScanSnapshot`, capsule-backed `_CvFrame` with permanent inactive sentinel, `_CvFrameGlobals` overlay preserving short-circuit staleness, GIL-releasing chunked `scanScalar`/`scanBool`, `evalScalarFrame`/`evalBoolFrame`, and static-safe `ScanFailure`), Stable ABI helpers in `src/python/abi.zig`, `EditSession.fileEnergy`/`cloneEdited` in `src/edit.zig`, and thread-safe `Runtime` scan wrappers in `src/python/runtime.zig`.
+
+TDD tests seen failing before passing: `EditSession.fileEnergy`/`cloneEdited` (`no field or member function`), Slice 1 scalar scan (`expected .done, found .failed`), and code-review fixes checking `coerceBool` `-1` errors and eliminating OOM `catch unreachable`.

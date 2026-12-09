@@ -579,7 +579,7 @@ Input recordings (`--record`) stay separate: they reproduce lag, scripts reprodu
 LuaJIT was faster to embed but few researchers know it.
 
 ### D37 — Computed variables and finding frames (embedded Python DSL)
-*Decided with the user 2026-12-01, refined 2026-12-02; not yet implemented.* Rather than
+*Decided with the user 2026-12-01, refined 2026-12-02, implemented 2026-12-09.* Rather than
 inventing a second expression language, computed variables and frame filters use an
 **embedded Python DSL** over the existing CPython runtime (D36), keeping features
 orthogonal. Expressions are valid Python evaluated per frame with lightweight helpers
