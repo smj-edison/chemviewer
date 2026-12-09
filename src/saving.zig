@@ -85,6 +85,8 @@ pub const What = union(enum) {
     all,
     /// From one frame to another, both included.
     range: [2]usize,
+    /// Explicit 0-based matching frame indices (cloned by `Saving.startWith`).
+    matches: []const usize,
 };
 
 pub const Saving = struct {
@@ -135,13 +137,18 @@ pub const Saving = struct {
         errdefer gpa.destroy(s);
         const own_path = try gpa.dupe(u8, path);
         errdefer gpa.free(own_path);
+        const n = source.frameCount();
         const list: ?[]usize = switch (what) {
             .frame => |i| try gpa.dupe(usize, &.{i}),
             .unsaved => try session.unsaved(gpa),
+            .matches => |indices| blk: {
+                if (indices.len == 0) return error.NothingToSave;
+                for (indices) |i| if (i >= n) return error.FrameOutOfRange;
+                break :blk try gpa.dupe(usize, indices);
+            },
             .all, .range => null,
         };
         errdefer if (list) |l| gpa.free(l);
-        const n = source.frameCount();
         const first, const count = switch (what) {
             .range => |r| .{ @min(r[0], r[1], n), @min(@max(r[0], r[1]) + 1, n) -| @min(r[0], r[1]) },
             else => .{ 0, n },
@@ -530,4 +537,116 @@ test "saving as ASE traj: frames, edits, energy scaling, and OOM leaves old file
     try testing.expect(fail_index > 0);
     try expectTraj(traj_path, &.{ 5, 1, 2 }, &.{ null, -2.0, -3.0 });
     try t.expectUnsaved(&.{});
+}
+
+test "saving matching frames: XYZ and ASE traj, edits omit energy, empty/out-of-range fail, OOM and cancel clean up" {
+    var t: TestSaving = try .init();
+    defer t.deinit();
+    t.source.memory[0].energy = -1.0;
+    testing.allocator.free(t.source.memory[0].comment);
+    t.source.memory[0].comment = try testing.allocator.dupe(u8, "a energy=-1.0");
+    t.source.memory[1].energy = -2.0;
+    testing.allocator.free(t.source.memory[1].comment);
+    t.source.memory[1].comment = try testing.allocator.dupe(u8, "b energy=-2.0");
+    t.source.memory[2].energy = -3.0;
+    testing.allocator.free(t.source.memory[2].comment);
+    t.source.memory[2].comment = try testing.allocator.dupe(u8, "c energy=-3.0");
+
+    // Empty match list and out-of-range index fail strictly without creating a file.
+    try testing.expectError(error.NothingToSave, t.save(.{ .matches = &.{} }));
+    try testing.expectError(error.FrameOutOfRange, t.save(.{ .matches = &.{ 0, 99 } }));
+
+    // Edit frame 2 (drops energy per D32) and save matches [0, 2] to XYZ.
+    try t.edit(2, 7.5);
+    const match_list = [_]usize{ 0, 2 };
+    try t.save(.{ .matches = &match_list });
+    {
+        const text = try Io.Dir.cwd().readFileAlloc(testing.io, t.path, testing.allocator, .unlimited);
+        defer testing.allocator.free(text);
+        const frames = try xyz.parseAll(testing.allocator, text);
+        defer {
+            for (frames) |*f| f.deinit(testing.allocator);
+            testing.allocator.free(frames);
+        }
+        try testing.expectEqual(@as(usize, 2), frames.len);
+        try testing.expectApproxEqAbs(@as(f32, 0.0), frames[0].positions[0][0], 1e-6);
+        try testing.expectApproxEqAbs(@as(f64, -1.0), frames[0].energy.?, 1e-9);
+        try testing.expectApproxEqAbs(@as(f32, 7.5), frames[1].positions[0][0], 1e-6);
+        try testing.expectEqual(@as(?f64, null), frames[1].energy);
+        try testing.expect(std.mem.indexOf(u8, frames[1].comment, "energy") == null);
+    }
+    try t.expectUnsaved(&.{});
+
+    // Edit frame 0 too, save matches [0, 2] to ASE .traj with Hartree -> eV scaling.
+    try t.edit(0, 4.25);
+    const traj_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/matches.traj", .{&t.tmp.sub_path});
+    defer testing.allocator.free(traj_path);
+    {
+        const s = try Saving.startWith(testing.allocator, testing.io, &t.source, &t.session, .{ .matches = &match_list }, traj_path, .{
+            .format = .traj,
+            .energy_scale = hartree_to_ev,
+        });
+        defer s.deinit();
+        while (!try s.step()) {}
+    }
+    {
+        const file = try Io.Dir.cwd().openFile(testing.io, traj_path, .{});
+        var tr = try traj.Traj.open(testing.io, testing.allocator, file);
+        defer tr.deinit(testing.io, testing.allocator);
+        try testing.expectEqual(@as(usize, 2), tr.frameCount());
+        var f0 = try tr.loadFrame(testing.io, testing.allocator, 0);
+        defer f0.deinit(testing.allocator);
+        var f1 = try tr.loadFrame(testing.io, testing.allocator, 1);
+        defer f1.deinit(testing.allocator);
+        try testing.expectApproxEqAbs(@as(f32, 4.25), f0.positions[0][0], 1e-6);
+        try testing.expectEqual(@as(?f64, null), f0.energy);
+        try testing.expectApproxEqAbs(@as(f32, 7.5), f1.positions[0][0], 1e-6);
+        try testing.expectEqual(@as(?f64, null), f1.energy);
+    }
+
+    // Save matches [1, 2] where frame 1 is unedited (retains scaled energy) and frame 2 is edited (no energy).
+    {
+        const s = try Saving.startWith(testing.allocator, testing.io, &t.source, &t.session, .{ .matches = &.{ 1, 2 } }, traj_path, .{
+            .format = .traj,
+            .energy_scale = hartree_to_ev,
+        });
+        defer s.deinit();
+        while (!try s.step()) {}
+    }
+    {
+        const file = try Io.Dir.cwd().openFile(testing.io, traj_path, .{});
+        var tr = try traj.Traj.open(testing.io, testing.allocator, file);
+        defer tr.deinit(testing.io, testing.allocator);
+        try testing.expectEqual(@as(usize, 2), tr.frameCount());
+        var f0 = try tr.loadFrame(testing.io, testing.allocator, 0);
+        defer f0.deinit(testing.allocator);
+        var f1 = try tr.loadFrame(testing.io, testing.allocator, 1);
+        defer f1.deinit(testing.allocator);
+        try testing.expectApproxEqAbs(@as(f32, 1.0), f0.positions[0][0], 1e-6);
+        try testing.expectApproxEqAbs(-2.0 * hartree_to_ev, f0.energy.?, 1e-10);
+        try testing.expectApproxEqAbs(@as(f32, 7.5), f1.positions[0][0], 1e-6);
+        try testing.expectEqual(@as(?f64, null), f1.energy);
+    }
+
+    // Cancelled save and OOM cleanup leave no leaks and keep the previous file intact.
+    {
+        const s = try t.start(.{ .matches = &.{ 0, 1 } });
+        try testing.expect(!try s.step());
+        s.deinit();
+    }
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+        const s = Saving.start(failing.allocator(), testing.io, &t.source, &t.session, .{ .matches = &.{ 0, 2 } }, t.path) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        defer s.deinit();
+        const failed = while (true) {
+            const done = s.step() catch break true;
+            if (done) break false;
+        };
+        if (!failed) break;
+    }
+    try testing.expect(fail_index > 0);
 }

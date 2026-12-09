@@ -150,6 +150,8 @@ save_what: struct {
     document: u64,
     filter_formats: [2]cv.saving.Format = .{ .xyz, .traj },
 } = .{ .what = .all, .document = 0 },
+/// Owned snapshot of matching frame indices for a pending save dialog (`save_what.what == .matches`).
+save_dialog_matches: ?[]usize = null,
 saving: ?*cv.saving.Saving = null,
 save_cancelled: bool = false,
 /// What the user is being asked about (see `leave`).
@@ -209,6 +211,7 @@ fn deinitState(app: *App) void {
     app.computed.deinit(app.io, app.gpa);
     app.data.deinit(app.gpa);
     app.session.deinit();
+    app.clearSaveDialogMatches();
     app.clearLeaving();
     app.picks.deinit(app.gpa);
     app.lasso_points.deinit(app.gpa);
@@ -2089,6 +2092,35 @@ pub fn saveDialog(app: *App) void {
     app.saveDialogFor(.{ .frame = d.display.real.index });
 }
 
+fn clearSaveDialogMatches(app: *App) void {
+    if (app.save_dialog_matches) |old| {
+        app.gpa.free(old);
+        app.save_dialog_matches = null;
+    }
+    if (app.save_what.what == .matches) app.save_what.what = .all;
+}
+
+fn captureSaveWhat(app: *App, what: cv.saving.What, order: [2]cv.saving.Format) bool {
+    app.clearSaveDialogMatches();
+    const stored_what: cv.saving.What = switch (what) {
+        .matches => |indices| blk: {
+            if (indices.len == 0) {
+                app.refuse("No matching frames to save", .{});
+                return false;
+            }
+            const owned = app.gpa.dupe(usize, indices) catch {
+                app.fail("Could not prepare matching frames to save: OutOfMemory", .{});
+                return false;
+            };
+            app.save_dialog_matches = owned;
+            break :blk .{ .matches = owned };
+        },
+        else => what,
+    };
+    app.save_what = .{ .what = stored_what, .document = app.documents_opened, .filter_formats = order };
+    return true;
+}
+
 pub fn saveDialogFor(app: *App, what: cv.saving.What) void {
     const d = app.doc orelse return;
     app.endDrag(false);
@@ -2101,7 +2133,10 @@ pub fn saveDialogFor(app: *App, what: cv.saving.What) void {
         .{ .name = order[1].label(), .pattern = order[1].extension() },
     };
     const ext = order[0].extension();
-    app.save_what = .{ .what = what, .document = app.documents_opened, .filter_formats = order };
+    if (!app.captureSaveWhat(what, order)) {
+        app.save_dialog_open.store(false, .release);
+        return;
+    }
     // Suggest <name>_frameN.<ext> next to the source file.
     var buf: [4096]u8 = undefined;
     const stem = std.fs.path.stem(d.path);
@@ -2111,6 +2146,7 @@ pub fn saveDialogFor(app: *App, what: cv.saving.What) void {
         .unsaved => ui.printZ(&buf, "{s}/{s}_edited.{s}", .{ dir, stem, ext }),
         .all => ui.printZ(&buf, "{s}/{s}_all.{s}", .{ dir, stem, ext }),
         .range => |r| ui.printZ(&buf, "{s}/{s}_frames{d}-{d}.{s}", .{ dir, stem, r[0] + 1, r[1] + 1, ext }),
+        .matches => ui.printZ(&buf, "{s}/{s}_matches.{s}", .{ dir, stem, ext }),
     } catch null;
     c.SDL_ShowSaveFileDialog(saveCallback, app, app.window, &filters, filters.len, if (suggestion) |s| s.ptr else null);
 }
@@ -2130,6 +2166,7 @@ fn saveCallback(userdata: ?*anyopaque, filelist: [*c]const [*c]const u8, filter:
 
 fn finishSaveDialog(app: *App) void {
     if (!app.save_ready.load(.acquire)) return;
+    defer app.clearSaveDialogMatches();
     const p = std.mem.sliceTo(&app.save_path, 0);
     const filter = app.save_filter.load(.acquire);
     var copy: [4096]u8 = undefined;
@@ -2147,6 +2184,7 @@ fn finishSaveDialog(app: *App) void {
                 .unsaved => .{ .save = .{ .path = path, .what = .unsaved } },
                 .all => .{ .save = .{ .path = path, .what = .all } },
                 .range => |r| .{ .save = .{ .path = path, .what = .range, .range = .{ .fromZero(r[0]), .fromZero(r[1]) } } },
+                .matches => .{ .save = .{ .path = path, .what = .matches } },
             };
             console_mod.echoUi(app, cmd, false);
         }
@@ -2423,6 +2461,9 @@ fn menuBar(app: *App) void {
         const range = plot_mod.markedRange(app);
         if (c.igMenuItem_Bool("Save range...", null, false, range != null)) app.saveDialogFor(.{ .range = range.? });
         ui.tooltip("The frames marked on the timeline with Shift+drag, with their edits.");
+        const can_save_matches = app.doc != null and app.find.matchCount() > 0 and !app.find.isScanning();
+        if (c.igMenuItem_Bool("Save matching frames...", null, false, can_save_matches)) app.saveDialogFor(.{ .matches = app.find.matches.items() });
+        ui.tooltip("Only the frames matching the active Find filter, with their edits.");
         if (c.igMenuItem_Bool("Attach data...", null, false, app.doc != null)) data_mod.fileDialog(app);
         if (c.igMenuItem_Bool("Reload", "F5", false, app.doc != null and app.doc.?.remembered_as != null)) app.leave(.reload);
         ui.tooltip("Read the file and its data again, keeping the lanes, positions and axis.");
@@ -7863,4 +7904,160 @@ test "D37 Ticket 03: computed variables API, callables, zero_indexed, live edit 
     v_cancel.requestCancel();
     t.app.closeDocument();
     try expectEqual(@as(usize, 0), t.app.computed.vars.items.len);
+}
+
+test "D37 Ticket 05: save matching frames (XYZ & .traj, edits omit energy, strict empty error, dialog snapshot & echo)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var in_path_buf: [256]u8 = undefined;
+    const in_path = try std.fmt.bufPrint(&in_path_buf, ".zig-cache/tmp/{s}/traj.xyz", .{&tmp.sub_path});
+    var out_xyz_buf: [256]u8 = undefined;
+    const out_xyz = try std.fmt.bufPrint(&out_xyz_buf, ".zig-cache/tmp/{s}/matches.xyz", .{&tmp.sub_path});
+    var out_traj_buf: [256]u8 = undefined;
+    const out_traj = try std.fmt.bufPrint(&out_traj_buf, ".zig-cache/tmp/{s}/matches.traj", .{&tmp.sub_path});
+    var dialog_traj_buf: [256]u8 = undefined;
+    const dialog_traj = try ui.printZ(&dialog_traj_buf, ".zig-cache/tmp/{s}/dialog_matches.traj", .{&tmp.sub_path});
+
+    const input_xyz =
+        \\2
+        \\f1 energy=-10.0
+        \\H 0.0 0.0 0.0
+        \\H 1.0 0.0 0.0
+        \\2
+        \\f2 energy=-20.0
+        \\H 0.0 0.0 0.0
+        \\H 2.0 0.0 0.0
+        \\2
+        \\f3 energy=-30.0
+        \\H 0.0 0.0 0.0
+        \\H 3.0 0.0 0.0
+        \\2
+        \\f4 energy=-40.0
+        \\H 0.0 0.0 0.0
+        \\H 1.5 0.0 0.0
+        \\2
+        \\f5 energy=-50.0
+        \\H 0.0 0.0 0.0
+        \\H 3.5 0.0 0.0
+        \\
+    ;
+    try std.Io.Dir.cwd().writeFile(TestApp.io, .{ .sub_path = in_path, .data = input_xyz });
+
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    t.app.openFile(in_path);
+    try t.show(0);
+
+    // 1. Strict error when no Find has been run, and when Find yields 0 matches (no file created).
+    var s_buf: [2048]u8 = undefined;
+    const s_empty = try std.fmt.bufPrint(&s_buf,
+        \\import os
+        \\try:
+        \\    cv.save("{s}", what="matches")
+        \\    assert False, "expected ValueError before find"
+        \\except ValueError:
+        \\    pass
+        \\assert not os.path.exists("{s}")
+        \\assert cv.find("d(1, 2) > 99.0") == []
+        \\try:
+        \\    cv.save("{s}", what="matches")
+        \\    assert False, "expected ValueError on empty matches"
+        \\except ValueError:
+        \\    pass
+        \\assert not os.path.exists("{s}")
+    , .{ out_xyz, out_xyz, out_xyz, out_xyz });
+    try runPython(&t, s_empty);
+
+    // 2. Find matching frames [2, 3, 5], edit frame 3 (omitting its energy per D32),
+    //    and save matches to both .xyz and .traj, waiting synchronously until atomic write completes.
+    const s_save = try std.fmt.bufPrint(&s_buf,
+        \\import os
+        \\assert cv.find("d(1, 2) > 1.8") == [2, 3, 5]
+        \\cv.goto(3)
+        \\cv.set_distance(1, 2, 4.2)
+        \\assert cv.matches() == [2, 3, 5]
+        \\cv.save("{s}", what="matches")
+        \\assert os.path.exists("{s}")
+        \\cv.save("{s}", what="matches")
+        \\assert os.path.exists("{s}")
+    , .{ out_xyz, out_xyz, out_traj, out_traj });
+    try runPython(&t, s_save);
+
+    // 3. Verify saved XYZ: exact count 3, preserved frame order, edited frame 3 geometry & omitted energy.
+    {
+        const text = try std.Io.Dir.cwd().readFileAlloc(TestApp.io, out_xyz, TestApp.gpa, .unlimited);
+        defer TestApp.gpa.free(text);
+        const frames = try cv.formats.xyz.parseAll(TestApp.gpa, text);
+        defer {
+            for (frames) |*f| f.deinit(TestApp.gpa);
+            TestApp.gpa.free(frames);
+        }
+        try expectEqual(@as(usize, 3), frames.len);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), cv.geometry.distance(frames[0].positions, 0, 1), 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f64, -20.0), frames[0].energy.?, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.2), cv.geometry.distance(frames[1].positions, 0, 1), 1e-4);
+        try expectEqual(@as(?f64, null), frames[1].energy);
+        try expect(std.mem.indexOf(u8, frames[1].comment, "energy") == null);
+        try std.testing.expectApproxEqAbs(@as(f32, 3.5), cv.geometry.distance(frames[2].positions, 0, 1), 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f64, -50.0), frames[2].energy.?, 1e-9);
+    }
+
+    // 4. Verify saved ASE .traj: exact count 3, preserved frame order, edited frame 3 geometry & omitted energy.
+    {
+        var opened = try cv.source.open(TestApp.io, TestApp.gpa, .cwd(), out_traj);
+        defer opened.source.deinit(TestApp.io, TestApp.gpa);
+        try expectEqual(cv.source.Format.ase_traj, opened.format);
+        try expectEqual(@as(usize, 3), opened.source.frameCount());
+
+        var f0 = try opened.source.loadFrame(TestApp.io, TestApp.gpa, 0);
+        defer f0.deinit(TestApp.gpa);
+        var f1 = try opened.source.loadFrame(TestApp.io, TestApp.gpa, 1);
+        defer f1.deinit(TestApp.gpa);
+        var f2 = try opened.source.loadFrame(TestApp.io, TestApp.gpa, 2);
+        defer f2.deinit(TestApp.gpa);
+
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), cv.geometry.distance(f0.positions, 0, 1), 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f64, -20.0), f0.energy.?, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.2), cv.geometry.distance(f1.positions, 0, 1), 1e-4);
+        try expectEqual(@as(?f64, null), f1.energy);
+        try std.testing.expectApproxEqAbs(@as(f32, 3.5), cv.geometry.distance(f2.positions, 0, 1), 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f64, -50.0), f2.energy.?, 1e-9);
+    }
+
+    // 5. Verify UI dialog path snapshots matches, survives clearing Find while dialog is open,
+    //    writes the exact matching frames, echoes cv.save(..., what="matches"), and frees cleanly on cancel.
+    t.app.console.log.clear();
+    try expect(t.app.captureSaveWhat(.{ .matches = t.app.find.matches.items() }, .{ .xyz, .traj }));
+    // Clear Find while dialog is "open": the dialog snapshot must still save all 3 frames!
+    console_mod.runUi(&t.app, .{ .clear_find = .{} });
+    try expectEqual(@as(usize, 0), t.app.find.matchCount());
+    var list = [_][*c]const u8{ dialog_traj.ptr, null };
+    saveCallback(&t.app, &list, -1);
+    t.app.finishSaveDialog();
+    while (t.app.saving != null) t.app.saveSome(1);
+
+    // Check dialog-saved .traj has all 3 snapshotted frames.
+    {
+        var opened = try cv.source.open(TestApp.io, TestApp.gpa, .cwd(), dialog_traj);
+        defer opened.source.deinit(TestApp.io, TestApp.gpa);
+        try expectEqual(cv.source.Format.ase_traj, opened.format);
+        try expectEqual(@as(usize, 3), opened.source.frameCount());
+    }
+
+    // Check Console echoed cv.save("<path>", what="matches").
+    var want_echo_buf: [320]u8 = undefined;
+    const want_echo = try std.fmt.bufPrint(&want_echo_buf, "cv.save(\"{s}\", what=\"matches\")", .{dialog_traj});
+    var saw_echo = false;
+    for (t.app.console.log.entries.items) |entry| {
+        if (entry.kind == .command and std.mem.eql(u8, entry.text, want_echo)) saw_echo = true;
+    }
+    try expect(saw_echo);
+
+    // Empty snapshot is refused cleanly; cancelled snapshot is freed on deinit with zero leaks.
+    try expect(!t.app.captureSaveWhat(.{ .matches = &.{} }, .{ .xyz, .traj }));
+    try runPython(&t, "assert cv.find('frame in (1, 5)') == [1, 5]");
+    try expect(t.app.captureSaveWhat(.{ .matches = t.app.find.matches.items() }, .{ .xyz, .traj }));
+    // Simulate user cancelling dialog (no finishSaveDialog); TestApp.deinit checks for leaks.
+    saveCallback(&t.app, null, -1);
 }

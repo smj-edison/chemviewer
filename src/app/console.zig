@@ -412,6 +412,8 @@ fn saveWhatErrReply(app: *App, e: anyerror) py.Reply {
         error.NoDocument => errReply(app, .runtime, "No document is open", .{}),
         error.NoFrame => errReply(app, .runtime, "No frame is shown", .{}),
         error.NoRangeMarked => errReply(app, .value, "No timeline range is marked", .{}),
+        error.NoMatches => errReply(app, .value, "No matching frames to save", .{}),
+        error.FindInProgress => errReply(app, .runtime, "Find scan is still in progress", .{}),
         else => errReply(app, .runtime, "{t}", .{e}),
     };
 }
@@ -582,6 +584,12 @@ fn resolveSaveWhat(app: *const App, sv: @FieldType(Command, "save")) !cv.saving.
             }
             const marked = plot_mod.markedRange(app) orelse return error.NoRangeMarked;
             break :blk .{ .range = marked };
+        },
+        .matches => blk: {
+            if (app.find.isScanning()) return error.FindInProgress;
+            const items = app.find.matches.items();
+            if (items.len == 0) return error.NoMatches;
+            break :blk .{ .matches = items };
         },
     };
 }

@@ -39,7 +39,7 @@ pub const FrameId = enum(usize) {
     }
 };
 
-pub const SaveWhat = enum { frame, unsaved, all, range };
+pub const SaveWhat = enum { frame, unsaved, all, range, matches };
 pub const Style = enum { cel, flat, flat_pop, aero, glass, glass_solid };
 pub const Theme = enum { light, dark };
 pub const Backdrop = enum { none, space, cells };
@@ -479,6 +479,10 @@ test "formatPython emits crisp Python for required, defaulted, and escaped args"
     try testing.expectEqualStrings(
         "cv.save(\"out.traj\", what=\"range\", range=[2, 10])",
         try fmtBuf(&buf, .{ .save = .{ .path = "out.traj", .what = .range, .range = .{ FrameId.fromZero(1), FrameId.fromZero(9) } } }),
+    );
+    try testing.expectEqualStrings(
+        "cv.save(\"matches.traj\", what=\"matches\")",
+        try fmtBuf(&buf, .{ .save = .{ .path = "matches.traj", .what = .matches } }),
     );
     try testing.expectEqualStrings(
         "cv.add_variable(\"d(1, 2)\")",

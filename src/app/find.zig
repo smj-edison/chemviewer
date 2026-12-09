@@ -726,7 +726,7 @@ pub fn draw(app: *App, timeline_h: f32) void {
         }
     }
 
-    // Row 3: navigation, Clear (Ticket 05 will place "Save matches..." beside Clear), and status/progress.
+    // Row 3: navigation, Clear, Save matches..., and status/progress.
     const count = s.matches.len();
     c.igBeginDisabled(count == 0);
     if (c.igButton("Prev", ui.v2(0, 0))) console_mod.runUi(app, .{ .prev_match = .{} });
@@ -739,7 +739,11 @@ pub fn draw(app: *App, timeline_h: f32) void {
     c.igBeginDisabled(!s.isActive() and s.error_msg == null);
     if (c.igButton("Clear", ui.v2(0, 0))) console_mod.runUi(app, .{ .clear_find = .{} });
     c.igEndDisabled();
-    // Ticket 05 ("Save matches...") button slots in right here beside Clear.
+    c.igSameLine(0, -1);
+    c.igBeginDisabled(count == 0 or s.isScanning());
+    if (c.igButton("Save matches...", ui.v2(0, 0))) app.saveDialogFor(.{ .matches = s.matches.items() });
+    c.igEndDisabled();
+    ui.tooltip("Save matching frames as XYZ or ASE .traj.");
 
     c.igSameLine(0, fs * 0.6);
     c.igAlignTextToFramePadding();

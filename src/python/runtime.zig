@@ -1794,6 +1794,22 @@ test "exhaustive CPython round-trip: every Command.formatPython decodes identica
             return error.TestUnexpectedResult;
         }
     }
+
+    // Also round-trip SaveWhat.matches explicitly (sampleForTag(.save) exercises .range).
+    const save_matches: Command = .{ .save = .{ .path = "matches.traj", .what = .matches } };
+    {
+        var w: Io.Writer = .fixed(&buf);
+        try save_matches.formatPython(&w);
+        if (rec.got) |*old| {
+            old.deinit(testing.allocator);
+            rec.got = null;
+        }
+        try rt.submit(w.buffered(), .file, "<roundtrip-save-matches>");
+        try pumpUntilDone(rt, &rec, Recorder.handle);
+        try testing.expect(!rt.lastJobFailed());
+        try testing.expect(rec.got != null);
+        try testing.expect(save_matches.eql(rec.got.?));
+    }
 }
 
 test "cv.zero_indexed() converts 0-based indices without mutating cv" {
