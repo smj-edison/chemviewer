@@ -141,6 +141,219 @@ fn energyFromInput(text: []const u8) EnergySaid {
     return said;
 }
 
+/// PLUMED's length unit names, normalized for display.
+fn lengthName(raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r");
+    const names = [_][2][]const u8{
+        .{ "a", "Å" },
+        .{ "angstrom", "Å" },
+        .{ "angstroms", "Å" },
+        .{ "nm", "nm" },
+        .{ "bohr", "Bohr" },
+        .{ "au", "Bohr" },
+        .{ "pm", "pm" },
+    };
+    for (names) |n| if (std.ascii.eqlIgnoreCase(trimmed, n[0])) return n[1];
+    if (std.fmt.parseFloat(f64, trimmed)) |v| {
+        if (@abs(v - 0.1) <= 1e-9) return "Å";
+        if (@abs(v - 1.0) <= 1e-9) return "nm";
+    } else |_| {}
+    return trimmed;
+}
+
+const LengthSaid = union(enum) {
+    nothing,
+    unit: Name,
+    unclear,
+
+    fn also(s: *LengthSaid, unit: []const u8) void {
+        const norm = lengthName(unit);
+        if (norm.len == 0) {
+            s.* = .unclear;
+            return;
+        }
+        const u: Name = .of(norm);
+        s.* = switch (s.*) {
+            .nothing => .{ .unit = u },
+            .unit => |old| if (std.mem.eql(u8, old.text(), u.text())) s.* else .unclear,
+            .unclear => .unclear,
+        };
+    }
+};
+
+/// "PLUMED:   length: A = 0.1 nm", after "Action UNITS".
+fn lengthFromLog(text: []const u8) LengthSaid {
+    var said: LengthSaid = .nothing;
+    var in_units = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, if (std.mem.startsWith(u8, raw, "PLUMED:")) raw["PLUMED:".len..] else raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "Action ")) in_units = std.mem.eql(u8, line, "Action UNITS");
+        if (!in_units or !std.mem.startsWith(u8, line, "length:")) continue;
+        const rest = line["length:".len..];
+        said.also(rest[0 .. std.mem.findScalar(u8, rest, '=') orelse rest.len]);
+    }
+    return said;
+}
+
+/// "UNITS LENGTH=A", perhaps continued over lines with "...".
+fn lengthFromInput(text: []const u8) LengthSaid {
+    var said: LengthSaid = .nothing;
+    var continued = false;
+    var in_units = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = raw[0 .. std.mem.findScalar(u8, raw, '#') orelse raw.len];
+        var it = std.mem.tokenizeAny(u8, line, " \t\r");
+        var first = true;
+        if (!continued) in_units = false;
+        while (it.next()) |word| {
+            defer first = false;
+            if (std.mem.eql(u8, word, "...")) {
+                continued = !continued;
+                if (first) break;
+                continue;
+            }
+            if (!continued and std.mem.eql(u8, word, "ENDPLUMED")) return said;
+            if (first and std.mem.endsWith(u8, word, ":")) {
+                if (it.next()) |action| {
+                    if (!continued) in_units = std.mem.eql(u8, action, "UNITS");
+                }
+                continue;
+            }
+            if (first and !continued) in_units = std.mem.eql(u8, word, "UNITS");
+            if (in_units and std.mem.startsWith(u8, word, "LENGTH=")) said.also(word["LENGTH=".len..]);
+        }
+    }
+    return said;
+}
+
+/// The length unit of PLUMED's files in a folder (for DISTANCE, RMSD, POSITION, etc.).
+pub const Length = struct {
+    /// Empty if none says.
+    unit: Name = .{},
+    /// The file that says it, or that is unclear.
+    file: Name = .{},
+    unclear: bool = false,
+    disagree: bool = false,
+
+    /// PLUMED's default (`nm`) unless a file says otherwise.
+    pub fn name(l: *const Length) []const u8 {
+        return if (l.unit.len > 0) l.unit.text() else "nm";
+    }
+};
+
+/// Physical quantity unambiguously produced by a PLUMED action.
+pub const Quantity = enum { length, angle, energy };
+
+pub const LabelQuantity = struct {
+    label: Name,
+    /// `null` when the action has no fixed physical unit or files disagree.
+    kind: ?Quantity,
+};
+
+fn actionQuantity(action: []const u8) ?Quantity {
+    for ([_][]const u8{
+        "DISTANCE",
+        "RMSD",
+        "DRMSD",
+        "GYRATION",
+        "MINDIST",
+        "MAXDIST",
+        "POSITION",
+        "DISTANCE_FROM_CONTOUR",
+        "PROJECTION_ON_AXIS",
+    }) |a| if (std.mem.eql(u8, action, a)) return .length;
+    for ([_][]const u8{ "ANGLE", "TORSION" }) |a| if (std.mem.eql(u8, action, a)) return .angle;
+    if (std.mem.eql(u8, action, "ENERGY")) return .energy;
+    return null;
+}
+
+fn recordLabel(gpa: Allocator, list: *std.ArrayList(LabelQuantity), raw_label: []const u8, kind: ?Quantity) Allocator.Error!void {
+    const label = std.mem.trim(u8, raw_label, " \t\r");
+    if (label.len == 0 or label[0] == '@' or label.len > 40) return;
+    for (list.items) |*item| {
+        if (std.mem.eql(u8, item.label.text(), label)) {
+            if (item.kind != kind) item.kind = null;
+            return;
+        }
+    }
+    try list.append(gpa, .{ .label = .of(label), .kind = kind });
+}
+
+fn labelsFromLog(gpa: Allocator, text: []const u8, list: *std.ArrayList(LabelQuantity)) Allocator.Error!void {
+    var cur_action: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, if (std.mem.startsWith(u8, raw, "PLUMED:")) raw["PLUMED:".len..] else raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "Action ")) {
+            cur_action = std.mem.trim(u8, line["Action ".len..], " \t\r");
+            continue;
+        }
+        if (cur_action) |act| {
+            if (std.mem.startsWith(u8, line, "with label ")) {
+                const lbl = std.mem.trim(u8, line["with label ".len..], " \t\r");
+                try recordLabel(gpa, list, lbl, actionQuantity(act));
+                cur_action = null;
+            }
+        }
+    }
+}
+
+fn labelsFromInput(gpa: Allocator, text: []const u8, list: *std.ArrayList(LabelQuantity)) Allocator.Error!void {
+    var continued = false;
+    var cur_action: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = raw[0 .. std.mem.findScalar(u8, raw, '#') orelse raw.len];
+        var it = std.mem.tokenizeAny(u8, line, " \t\r");
+        var first = true;
+        if (!continued) cur_action = null;
+        while (it.next()) |word| {
+            defer first = false;
+            if (std.mem.eql(u8, word, "...")) {
+                continued = !continued;
+                if (first) break;
+                continue;
+            }
+            if (!continued and std.mem.eql(u8, word, "ENDPLUMED")) return;
+            if (first and !continued) {
+                if (std.mem.endsWith(u8, word, ":")) {
+                    const lbl = word[0 .. word.len - 1];
+                    if (it.next()) |action| {
+                        cur_action = action;
+                        try recordLabel(gpa, list, lbl, actionQuantity(action));
+                    }
+                    continue;
+                }
+                cur_action = word;
+            }
+            if (cur_action) |act| {
+                if (std.mem.startsWith(u8, word, "LABEL=")) {
+                    try recordLabel(gpa, list, word["LABEL=".len..], actionQuantity(act));
+                }
+            }
+        }
+    }
+}
+
+/// Physical quantity for a PLUMED COLVAR column name, if unambiguously declared.
+pub fn quantityOf(labels: []const LabelQuantity, column_name: []const u8) ?Quantity {
+    for (labels) |item| {
+        const lbl = item.label.text();
+        if (std.mem.eql(u8, lbl, column_name)) return item.kind;
+        if (item.kind == .length and column_name.len > lbl.len + 1 and
+            std.mem.startsWith(u8, column_name, lbl) and column_name[lbl.len] == '.')
+        {
+            const suffix = column_name[lbl.len + 1 ..];
+            for ([_][]const u8{ "x", "y", "z", "proj", "ext" }) |comp| {
+                if (std.mem.eql(u8, suffix, comp)) return .length;
+            }
+        }
+    }
+    return null;
+}
+
 /// The energy unit of PLUMED's files in a folder: of biases and of HILLS's heights.
 pub const Energy = struct {
     /// Empty if none says.
@@ -260,7 +473,17 @@ const head_len = 64 * 1024;
 const most_files = 5000;
 
 /// The units of PLUMED's files in a folder.
-pub const Units = struct { time: Found, energy: Energy = .{} };
+pub const Units = struct {
+    time: Found,
+    energy: Energy = .{},
+    length: Length = .{},
+    labels: []LabelQuantity = &.{},
+
+    pub fn deinit(u: *Units, gpa: Allocator) void {
+        if (u.labels.len > 0) gpa.free(u.labels);
+        u.labels = &.{};
+    }
+};
 
 /// The units of PLUMED's files in a folder, from any log or input of PLUMED's that is
 /// there. They are known by what is in them. Those that can't be read say nothing.
@@ -275,15 +498,25 @@ pub fn find(io: Io, gpa: Allocator, path: []const u8) error{ OutOfMemory, Cancel
     // Once it is known that the time unit isn't clear.
     var problem: ?Found = null;
     var energy: Energy = .{};
+    var length: Length = .{};
+    var labels: std.ArrayList(LabelQuantity) = .empty;
+    errdefer labels.deinit(gpa);
     var it = dir.iterate();
     var looked: usize = 0;
     while (it.next(io) catch |e| return if (e == error.Canceled) error.Canceled else unreadable) |entry| {
         try io.checkCancel();
         if (entry.kind != .file and entry.kind != .sym_link and entry.kind != .unknown) continue;
         looked += 1;
-        if (looked > most_files) return .{ .time = .{ .problem = "there are too many files beside it to look at" }, .energy = energy };
+        if (looked > most_files) {
+            return .{
+                .time = .{ .problem = "there are too many files beside it to look at" },
+                .energy = energy,
+                .length = length,
+                .labels = try labels.toOwnedSlice(gpa),
+            };
+        }
         const name: Name = .of(entry.name);
-        const said = try saidBy(io, dir, entry.name, buf);
+        const said = try saidBy(io, gpa, dir, entry.name, buf, &labels);
         if (problem == null) switch (said.time) {
             .nothing => {},
             .unclear => problem = .{ .name = name, .problem = "isn't clear" },
@@ -302,13 +535,27 @@ pub fn find(io: Io, gpa: Allocator, path: []const u8) error{ OutOfMemory, Cancel
                 energy = .{ .unit = u, .file = name };
             },
         };
+        if (!length.unclear) switch (said.length) {
+            .nothing => {},
+            .unclear => length = .{ .file = name, .unclear = true },
+            .unit => |u| if (length.unit.len > 0) {
+                if (!std.mem.eql(u8, length.unit.text(), u.text())) length = .{ .file = length.file, .unclear = true, .disagree = true };
+            } else {
+                length = .{ .unit = u, .file = name };
+            },
+        };
     }
-    return .{ .time = problem orelse found orelse nothing, .energy = energy };
+    return .{
+        .time = problem orelse found orelse nothing,
+        .energy = energy,
+        .length = length,
+        .labels = try labels.toOwnedSlice(gpa),
+    };
 }
 
-const BothSaid = struct { time: Said = .nothing, energy: EnergySaid = .nothing };
+const FileSaid = struct { time: Said = .nothing, energy: EnergySaid = .nothing, length: LengthSaid = .nothing };
 
-fn saidBy(io: Io, dir: Io.Dir, name: []const u8, buf: []u8) error{Canceled}!BothSaid {
+fn saidBy(io: Io, gpa: Allocator, dir: Io.Dir, name: []const u8, buf: []u8, labels: *std.ArrayList(LabelQuantity)) error{ OutOfMemory, Canceled }!FileSaid {
     // Opening a pipe could wait for ever.
     const stat = dir.statFile(io, name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else .{};
     if (stat.kind != .file) return .{};
@@ -318,10 +565,17 @@ fn saidBy(io: Io, dir: Io.Dir, name: []const u8, buf: []u8) error{Canceled}!Both
     const kind = kindOf(buf[0..head]) orelse return .{};
     // Units are set at the start, but a log may begin with other programs' lines.
     const got = if (head < head_len) head else file.readPositionalAll(io, buf, 0) catch |e| return if (e == error.Canceled) error.Canceled else .{};
-    return switch (kind) {
-        .log => .{ .time = fromLog(buf[0..got]), .energy = energyFromLog(buf[0..got]) },
-        .input => .{ .time = fromInput(buf[0..got]), .energy = energyFromInput(buf[0..got]) },
-    };
+    const content = buf[0..got];
+    switch (kind) {
+        .log => {
+            try labelsFromLog(gpa, content, labels);
+            return .{ .time = fromLog(content), .energy = energyFromLog(content), .length = lengthFromLog(content) };
+        },
+        .input => {
+            try labelsFromInput(gpa, content, labels);
+            return .{ .time = fromInput(content), .energy = energyFromInput(content), .length = lengthFromInput(content) };
+        },
+    }
 }
 
 const testing = std.testing;
@@ -398,7 +652,9 @@ test "the unit of a run, from files of any name, and why it is unknown" {
         // Not files, whatever they are called.
         tmp.dir.createDir(testing.io, "plumed.dat", .default_dir) catch {};
         var path: [64]u8 = undefined;
-        const got = (try find(testing.io, testing.allocator, try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{&tmp.sub_path}))).time;
+        var res = try find(testing.io, testing.allocator, try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{&tmp.sub_path}));
+        defer res.deinit(testing.allocator);
+        const got = res.time;
         try expectEqual(case.unit, got.unit);
         var buf: [128]u8 = undefined;
         try testing.expectEqualStrings(case.why, got.why(&buf));
@@ -410,13 +666,21 @@ test "the unit of a run, from files of any name, and why it is unknown" {
     const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "x", .data = run_log });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "y", .data = input });
-    try expectEqual(.fs, (try find(testing.io, testing.allocator, path)).time.unit.?);
+    {
+        var r1 = try find(testing.io, testing.allocator, path);
+        defer r1.deinit(testing.allocator);
+        try expectEqual(.fs, r1.time.unit.?);
+    }
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "y", .data = "UNITS TIME=ps\n" });
-    const got = (try find(testing.io, testing.allocator, path)).time;
+    var r2 = try find(testing.io, testing.allocator, path);
+    defer r2.deinit(testing.allocator);
+    const got = r2.time;
     try expectEqual(null, got.unit);
     var buf: [128]u8 = undefined;
     try testing.expect(std.mem.endsWith(u8, got.why(&buf), "and another file beside it disagree"));
-    try expectEqual(null, (try find(testing.io, testing.allocator, "no/such/folder")).time.unit);
+    var r3 = try find(testing.io, testing.allocator, "no/such/folder");
+    defer r3.deinit(testing.allocator);
+    try expectEqual(null, r3.time.unit);
 }
 
 test "the energy unit of biases, from PLUMED's log or input, or its default" {
@@ -435,14 +699,66 @@ test "the energy unit of biases, from PLUMED's log or input, or its default" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "plumed.log", .data = run_log });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "x", .data = "UNITS TIME=ps\n" });
     var path: [64]u8 = undefined;
-    const got = try find(testing.io, testing.allocator, try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{&tmp.sub_path}));
+    var got = try find(testing.io, testing.allocator, try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{&tmp.sub_path}));
+    defer got.deinit(testing.allocator);
     try expectEqual(null, got.time.unit);
     e = got.energy;
     try testing.expectEqualStrings("kcal/mol", e.name());
     try testing.expectEqualStrings("from plumed.log", e.why(&buf));
     // Another file says otherwise: neither is taken, and it says why.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "x", .data = "UNITS ENERGY=eV\n" });
-    e = (try find(testing.io, testing.allocator, try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{&tmp.sub_path}))).energy;
+    var got2 = try find(testing.io, testing.allocator, try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}", .{&tmp.sub_path}));
+    defer got2.deinit(testing.allocator);
+    e = got2.energy;
     try testing.expectEqualStrings("kJ/mol", e.name());
     try testing.expect(std.mem.endsWith(u8, e.why(&buf), "and another file beside it disagree: PLUMED's default taken"));
+}
+
+test "PLUMED length, angle, and action label quantities from log and input" {
+    try testing.expectEqualStrings("Å", lengthFromLog(run_log).unit.text());
+    try testing.expectEqualStrings("Å", lengthFromInput("UNITS LENGTH=A TIME=fs\n").unit.text());
+    try testing.expectEqualStrings("Å", lengthFromInput("UNITS LENGTH=0.1\n").unit.text());
+    try testing.expectEqualStrings("nm", lengthFromInput("UNITS LENGTH=nm\n").unit.text());
+    try expectEqual(.unclear, lengthFromInput("UNITS LENGTH=A\nUNITS LENGTH=nm\n"));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "plumed.dat",
+        .data =
+        \\UNITS LENGTH=A TIME=fs ENERGY=kcal/mol
+        \\d1: DISTANCE ATOMS=1,2 COMPONENTS
+        \\DISTANCE LABEL=d2 ATOMS=3,4
+        \\a1: ANGLE ATOMS=1,2,3
+        \\cn: COORDINATION GROUPA=1 GROUPB=2 R_0=2.5
+        \\
+        ,
+    });
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var res = try find(testing.io, testing.allocator, path);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("Å", res.length.name());
+    try expectEqual(.length, quantityOf(res.labels, "d1").?);
+    try expectEqual(.length, quantityOf(res.labels, "d1.x").?);
+    try expectEqual(.length, quantityOf(res.labels, "d2").?);
+    try expectEqual(.angle, quantityOf(res.labels, "a1").?);
+    try expectEqual(null, quantityOf(res.labels, "cn"));
+    try expectEqual(null, quantityOf(res.labels, "d1.bias"));
+
+    // A second file declaring the same label as a different quantity clears it rather than guessing.
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "plumed.log",
+        .data =
+        \\PLUMED: Action ANGLE
+        \\PLUMED:   with label d2
+        \\PLUMED: Action TORSION
+        \\PLUMED:   with label phi
+        \\
+        ,
+    });
+    var res2 = try find(testing.io, testing.allocator, path);
+    defer res2.deinit(testing.allocator);
+    try expectEqual(null, quantityOf(res2.labels, "d2"));
+    try expectEqual(.angle, quantityOf(res2.labels, "phi").?);
 }

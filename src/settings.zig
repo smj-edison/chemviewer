@@ -36,8 +36,8 @@ pub const Settings = struct {
     file_open: bool = true,
     bonds_open: bool = true,
     display_open: bool = true,
-    /// Console verbosity and Python interpreter override (D36).
-    /// Console panel itself always starts closed.
+    /// Console panel state and Python interpreter override (D36).
+    console_open: bool = false,
     console_verbose: bool = false,
     python_path: Path = .{},
 
@@ -160,18 +160,17 @@ test "settings that can't be read are left at their defaults" {
 
 test "console and python_path settings round-trip and ignore invalid paths" {
     const s: Settings = .{
+        .console_open = true,
         .console_verbose = true,
         .python_path = Path.of("/opt/venv/bin/python"),
     };
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     try s.write(&w);
-    try std.testing.expectEqualStrings("console_verbose=1\npython_path=/opt/venv/bin/python\n", w.buffered());
+    try std.testing.expectEqualStrings("console_open=1\nconsole_verbose=1\npython_path=/opt/venv/bin/python\n", w.buffered());
     const parsed = Settings.parse(w.buffered());
     try std.testing.expectEqual(s, parsed);
     try std.testing.expectEqualStrings("/opt/venv/bin/python", parsed.python_path.text());
-    // Legacy `console_open=1` lines in old settings files are ignored safely.
-    try std.testing.expectEqual(Settings{}, Settings.parse("console_open=1\n"));
 
     // Overlong or multiline paths are rejected safely back to empty default.
     const too_long: [600]u8 = @splat('a');

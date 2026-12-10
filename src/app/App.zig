@@ -2926,6 +2926,7 @@ fn applyLooks(app: *App, s: cv.settings.Settings) void {
     }
     app.bond_params.cutoff_factor = s.cutoff_factor;
     app.ui_scale = s.ui_scale;
+    app.console.show = s.console_open;
     app.console.log.verbose = s.console_verbose;
 }
 
@@ -2952,6 +2953,7 @@ fn looks(app: *const App) cv.settings.Settings {
     }
     s.cutoff_factor = app.bond_params.cutoff_factor;
     s.ui_scale = app.ui_scale;
+    s.console_open = app.console.show;
     s.console_verbose = app.console.log.verbose;
     s.python_path = app.settings.python_path;
     return s;

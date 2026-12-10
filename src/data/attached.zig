@@ -55,6 +55,10 @@ pub const Attached = struct {
     unit: units.Found = .{},
     /// Of PLUMED's energies: biases, and the heights of HILLS (D35).
     energy: units.Energy = .{},
+    /// Of PLUMED's length CVs (DISTANCE, RMSD, POSITION, ...).
+    length: units.Length = .{},
+    /// Declared PLUMED action labels → physical quantity (owned slice).
+    labels: []units.LabelQuantity = &.{},
     /// It isn't the file that was remembered: it was changed since.
     changed: bool = false,
 
@@ -90,6 +94,8 @@ pub const Attached = struct {
 
     pub fn deinit(a: *Attached) void {
         if (a.worker) |*w| w.cancel(a.io) catch {};
+        if (a.found) |*f| f.deinit(a.gpa);
+        if (a.labels.len > 0) a.gpa.free(a.labels);
         a.file.close(a.io);
         for (a.pyramids) |*p| p.deinit(a.gpa);
         a.gpa.free(a.pyramids);
@@ -179,6 +185,15 @@ pub const Attached = struct {
     pub fn unitOf(a: *const Attached, column: usize) ?[]const u8 {
         if (a.table.time == column) return if (a.unit.unit) |u| @tagName(u) else null;
         if (a.isEnergy(column)) return a.energy.name();
+        if (a.table.kind == .plumed) {
+            if (units.quantityOf(a.labels, a.table.columns[column].name)) |q| {
+                return switch (q) {
+                    .length => if (a.length.unclear) null else a.length.name(),
+                    .angle => "rad",
+                    .energy => a.energy.name(),
+                };
+            }
+        }
         return a.table.columns[column].unit;
     }
 
@@ -352,9 +367,13 @@ pub const Attached = struct {
 
     /// Call locked.
     fn adoptUnit(a: *Attached) void {
-        const found = a.found orelse return;
+        var found = a.found orelse return;
         a.found = null;
         a.energy = found.energy;
+        a.length = found.length;
+        if (a.labels.len > 0) a.gpa.free(a.labels);
+        a.labels = found.labels;
+        found.labels = &.{};
         // A time unit in the header is better than one found beside it.
         if (a.table.time != null and a.table.columns[a.table.time.?].unit != null) return;
         // Not if the user has said what it is meanwhile.
@@ -873,4 +892,42 @@ test "a time is an axis once its unit is known, and a column once it is read" {
     var c = (try a.coordinate(testing.allocator, 0, 1000)).ok;
     defer c.deinit(testing.allocator);
     try testing.expectApproxEqAbs(95, c.valueOf(c.place(19).?), 1e-9);
+}
+
+test "PLUMED COLVAR distance and angle columns inherit units from plumed.dat" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "plumed.dat",
+        .data =
+        \\UNITS LENGTH=A TIME=fs ENERGY=kcal/mol
+        \\d1: DISTANCE ATOMS=1,2
+        \\ang: ANGLE ATOMS=1,2,3
+        \\cn: COORDINATION GROUPA=1 GROUPB=2 R_0=2.5
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "COLVAR",
+        .data = "#! FIELDS time d1 ang cn metad.bias\n0 2.5 1.57 1.0 0.5\n1 2.6 1.58 1.1 0.6\n",
+    });
+    var buf: [128]u8 = undefined;
+    const p = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/COLVAR", .{&tmp.sub_path});
+    const a = try Attached.start(testing.io, testing.allocator, p);
+    defer a.deinit();
+    while (true) {
+        a.lock();
+        const done = a.state != .reading;
+        a.unlock();
+        if (done) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    a.lock();
+    defer a.unlock();
+    a.adoptUnit();
+    try testing.expectEqualStrings("fs", a.unitOf(0).?);
+    try testing.expectEqualStrings("Å", a.unitOf(1).?);
+    try testing.expectEqualStrings("rad", a.unitOf(2).?);
+    try expectEqual(null, a.unitOf(3));
+    try testing.expectEqualStrings("kcal/mol", a.unitOf(4).?);
 }

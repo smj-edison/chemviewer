@@ -994,9 +994,9 @@ fn plot(app: *App, d: *App.Document) void {
         const i = if (app.fine_scrub != null) d.current else if (pointed) |m| m.index else axis.frameAt(mouse.x, n);
         const at = if (app.fine_scrub != null) head else @as(f64, @floatFromInt(i));
         if (c.igBeginTooltip()) {
-            // Long titles and notes wrap instead of widening it. Popped before the
-            // tooltip ends, in the window it was pushed in.
-            c.igPushTextWrapPos(fs * 26);
+            // Long titles and notes wrap instead of widening it; leave enough room for
+            // `file: column = value unit` without wrapping the unit onto a second line.
+            c.igPushTextWrapPos(fs * 40);
             const stale_here = if (app.session.isEdited(i)) " (stale)" else "";
             if (d.stream.energy(i)) |e| ui.text("frame {d}: E = {d:.8} {s}{s}", .{ i + 1, e, unit orelse "", stale_here }) else ui.text("frame {d}", .{i + 1});
             const title = frameTitle(app, d, i);

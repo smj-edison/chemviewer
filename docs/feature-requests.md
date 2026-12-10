@@ -256,17 +256,25 @@ something is picked up.
 - [x] Timeline tooltip doesn't show units for things from COLVAR, and nor does
   "E = ..." in the inspector.
   *Done 2026-12-09: timeline tooltip now displays `lane.source.unitOf(lane.column)` for attached
-  data lanes, and Inspector shows `E (<unit>) =` using `d.format.energyUnit()`.*
+  data lanes (widened to `40 * fs` so units don't wrap), Inspector shows `E (<unit>) =` using
+  `d.format.energyUnit()`, and `units.zig` now detects PLUMED length (`Å`/`nm`/...) and angle
+  (`rad`) units for declared `DISTANCE`/`RMSD`/`POSITION`/`ANGLE`/`TORSION` labels.*
 - [x] Don't reconfirm if already confirmed when opened last time data ingestion.
   *Done 2026-12-09: clicking Confirm (or `cv.confirm_alignment`) now persists recall immediately
   instead of waiting for close, and reopening a trajectory whose data was already offered rescans
   companion files silently for `+ Data` without re-opening the Data panel.*
 - [x] Don't start with python console open by default.
-  *Done 2026-12-09: removed `console_open` persistence from settings (old `console_open=1` lines
-  are ignored safely) so Console always starts closed.*
+  *Done 2026-12-09: `console_open` defaults to `false` and remembers whether you leave it open.*
 - [x] Fit to view based on open panels on start.
   *Done 2026-12-09: moved `fitIfAsked()` out of pre-UI `App.update()` into post-UI `App.refresh()`
   so startup fitting sees the real panel rectangles recorded by `drawUi()`.*
+- [ ] Fit to view seems broken, isn't accounting for timeline position.
+- [ ] Panning also feels a bit off, but tbh it does with most editors. Is there an algorithm
+  that implements panning particularly nicely? Or maybe to communicate to the user where
+  it's rotating around? Also, dragging the timeline up should also pan up to readjust the viewport.
+  Same goes for the other windows.
+- [ ] Shrinking should stop if there's no more room, not scroll more at the bottom.
+- [ ] Windows build is broken. (Shouldn't you test it under wine with Zig's builtin wine support?)
 - [ ] Do an audit of all text the user sees and tidy for consistency and brevity.
   *Triage 2026-12-09: medium (ready). Dedicated copy-audit pass across menus, tooltips, status bar, and panels.*
 - [ ] Titles of XYZ sections often contain info separated by key/value, could we extract
