@@ -342,7 +342,7 @@ fn isFitted(app: *const App) bool {
     return false;
 }
 
-pub const hint: [:0]const u8 = "drag: scrub   right drag: finely   Shift+drag: mark a range   Ctrl+wheel: zoom   Shift+wheel or middle drag: pan   Z: show all";
+pub const hint: [:0]const u8 = "Drag: scrub   Right drag: fine scrub   Shift+drag: mark range   Ctrl+wheel: zoom   Shift+wheel or middle drag: pan   Z: show all";
 
 /// How high the plots are, in pixels. The energy's is first.
 const Heights = struct {
@@ -495,18 +495,18 @@ fn axisMenu(app: *App, n: usize) void {
     if (c.igSmallButton(label.ptr)) _ = c.igOpenPopup_Str("choose", 0);
     const chosen_now: ?data_mod.AxisChoice = if (app.timeline.coord_key) |k| k.choice else null;
     if (chosen_now) |choice| switch (choice) {
-        .path => ui.tooltip("The reaction coordinate: the distance along the path, as in the file. 0 where the paths start, negative on the reverse one. Click for another axis."),
+        .path => ui.tooltip("Reaction coordinate from the file (0 at start, negative on reverse path). Click to change axis."),
         .computed => |id| {
             var tip: [256]u8 = undefined;
             const cname = if (app.computed.findById(id)) |v| lanes.cut(v.name, 80) else "computed";
-            ui.tooltip(ui.printZ(&tip, "{s} (computed variable). Click for another axis.", .{cname}) catch "");
+            ui.tooltip(ui.printZ(&tip, "{s} (computed variable). Click to change axis.", .{cname}) catch "");
         },
         .variable => |v| {
             var tip: [400]u8 = undefined;
             const col = v.source.table.columns[v.column].name;
-            ui.tooltip(ui.printZ(&tip, "{s} of {s}. Frames between two of its samples are spread evenly; that is only where they are, values are never estimated. Click for another axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(v.source.path), 80) }) catch "");
+            ui.tooltip(ui.printZ(&tip, "{s} from {s}. Frames between samples are spaced evenly without interpolating values. Click to change axis.", .{ lanes.cut(col, 80), lanes.cut(std.fs.path.basename(v.source.path), 80) }) catch "");
         },
-    } else ui.tooltip("The axis is the frame number. Click for another.");
+    } else ui.tooltip("Horizontal axis: frame number. Click to change axis.");
     if (!c.igBeginPopup("choose", 0)) return;
     defer c.igEndPopup();
     const s = &app.data;
@@ -696,7 +696,7 @@ fn arrange(app: *App, dl: *c.ImDrawList, hs: Heights, at: c.ImVec2_c, width: f32
         c.igSetCursorScreenPos(ui.v2(at.x + 0.2 * fs, y + 0.2 * fs));
         if (c.igInvisibleButton("##fold", ui.v2(fs, fs), 0)) slot.collapsed = !slot.collapsed;
         const hot = c.igIsItemHovered(0);
-        ui.tooltip(if (slot.collapsed) "Open this plot" else "Collapse this plot");
+        ui.tooltip(if (slot.collapsed) "Expand plot." else "Collapse plot.");
         const col = c.igGetColorU32_Col(if (hot) c.ImGuiCol_Text else c.ImGuiCol_TextDisabled, 1);
         const m = ui.v2(at.x + 0.7 * fs, y + 0.7 * fs);
         const r = 0.3 * fs;
@@ -887,7 +887,7 @@ fn plot(app: *App, d: *App.Document) void {
     }
     arrange(app, dl, hs, ui.v2(outer0.x, p0.y), outer_w - bar_w);
     if (!app.data.show_energy) {
-        if (app.data.lanes.items.len == 0 and app.computed.laneCount() == 0) c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, "nothing shown (see Data)", null);
+        if (app.data.lanes.items.len == 0 and app.computed.laneCount() == 0) c.ImDrawList_AddText_Vec2(dl, ui.v2(p0.x + 6, p0.y + 3), label_col, "Nothing shown (see Data)", null);
     } else if (app.data.energy_slot.collapsed) {
         ui.valueBox("##energy", p1.x - 4, p0.y + 2, d.stream.energy(d.current));
         var buf: [64]u8 = undefined;
@@ -964,7 +964,7 @@ fn plot(app: *App, d: *App.Document) void {
         };
         var buf: [128]u8 = undefined;
         var notes: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);
-        if (!at.confirmed) notes.print("axis position {s}  ", .{at.standing()}) catch {};
+        if (!at.confirmed) notes.print("axis alignment {s}  ", .{at.standing()}) catch {};
         if (x.first > 0) notes.print("{d} frame{s} before its first sample not shown", .{ x.first, if (x.first == 1) "" else "s" }) catch {};
         buf[notes.end] = 0;
         c.ImDrawList_AddText_Vec2(outer_dl, ui.v2(p1.x - c.igCalcTextSize(&buf, null, false, -1).x, axis_top), label_col, &buf, null);
@@ -1037,7 +1037,7 @@ fn plot(app: *App, d: *App.Document) void {
             if (d.reaction_path) |p| if (p.highest == i) ui.text("highest point of the path", .{});
             for (marks) |m| if (m.index == i) markText(m);
             if (app.find.isActive() and app.find.matches.contains(i)) ui.textDisabled("Matches active Find filter", .{});
-            if (markedRange(app)) |r| ui.textDisabled("Marked: frames {d} to {d}. Right-click it to save.", .{ r[0] + 1, r[1] + 1 });
+            if (markedRange(app)) |r| ui.textDisabled("Marked: frames {d} to {d}. Right-click range to save.", .{ r[0] + 1, r[1] + 1 });
             c.igPopTextWrapPos();
             c.igEndTooltip();
         }
@@ -1114,19 +1114,19 @@ pub fn frameTitle(app: *App, d: *const App.Document, i: usize) []const u8 {
 
 /// Which edits made the values of a frame stale.
 fn markText(m: Mark) void {
-    const saved = if (m.unsaved) "not saved" else "saved";
+    const saved = if (m.unsaved) "unsaved" else "saved";
     if (m.last) |what| {
         // Undo is across frames, so the last step here may not be the one Ctrl+Z undoes next.
-        ui.text("edited ({s}): last by {t}, {d} step{s} in the undo history", .{ saved, what, m.steps, if (m.steps == 1) "" else "s" });
-    } else ui.text("edited ({s}): its edits are no longer in the undo history; Edit > Revert undoes them", .{saved});
-    ui.textDisabled("Values read from files for this frame are stale. Click the mark to go there.", .{});
+        ui.text("Edited ({s}): last {t}, {d} undo step{s}", .{ saved, what, m.steps, if (m.steps == 1) "" else "s" });
+    } else ui.text("Edited ({s}): outside undo history; use Edit > Revert frame to file", .{saved});
+    ui.textDisabled("File values for this frame are stale. Click the mark to jump here.", .{});
 }
 
 /// The energy's unit, whether it is fitted, and whether the playhead's is stale.
 fn energyLabel(app: *const App, d: *const App.Document, buf: []u8) [:0]const u8 {
     const of = if (app.timeline.fitted != null) "  fitted" else "";
     // The energy at the playhead is the file's; an edited frame has none.
-    const stale = if (app.session.isEdited(d.current)) "  stale at the playhead: its frame is edited" else "";
+    const stale = if (app.session.isEdited(d.current)) "  stale (frame edited)" else "";
     const unit = d.format.energyUnit();
     return (if (unit) |u| ui.printZ(buf, "E ({s}){s}{s}", .{ u, of, stale }) else ui.printZ(buf, "E{s}{s}", .{ of, stale })) catch "E";
 }
@@ -1269,12 +1269,12 @@ fn strip(app: *App, d: *App.Document) void {
     // Handles, to be seen as such.
     for ([_]f32{ x_lo, x_hi }) |x| c.ImDrawList_AddLine(dl, ui.v2(x, outer0.y + h * 0.25), ui.v2(x, outer0.y + h * 0.75), edge, 3, 0);
     c.ImDrawList_PopClipRect(dl);
-    if (hovered and s.grab == null) ui.tooltip("The whole trajectory. Drag the box to pan, its ends to zoom.");
+    if (hovered and s.grab == null) ui.tooltip("Full trajectory overview. Drag the box to pan, or its edges to zoom.");
 
     c.igSameLine(0, -1);
     c.igSetNextItemWidth(slider_w);
     var level: f32 = @floatCast(s.window.zoomLevel(n));
-    if (c.igSliderFloat("##zoom", &level, 0, 1, "zoom", c.ImGuiSliderFlags_NoInput)) {
+    if (c.igSliderFloat("##zoom", &level, 0, 1, "Zoom", c.ImGuiSliderFlags_NoInput)) {
         // Around the playhead if it is in view.
         const current = s.place(playhead(app, d)) orelse s.window.lo - 1;
         const at = if (s.window.containsAt(current)) current else s.window.middle();
@@ -1286,13 +1286,13 @@ fn strip(app: *App, d: *App.Document) void {
             .end = s.window.hi + 1,
         } }, false);
     }
-    ui.tooltip("Zoom in around the playhead, or the middle if it is out of view.");
+    ui.tooltip("Zoom around the playhead (or the middle if it is out of view).");
     c.igSameLine(0, -1);
     if (!isFitted(app)) {
         if (c.igButton("Fit scales##scale", ui.v2(fit_w, 0))) dispatch_mod.ui(app, .{ .fit_scales = .{} });
-        ui.tooltip("Fit every plot's scale to what is in view now. They stay so until you reset them.");
+        ui.tooltip("Fit every plot's Y-scale to the visible range until reset.");
     } else {
         if (c.igButton("Reset scales##scale", ui.v2(fit_w, 0))) dispatch_mod.ui(app, .{ .reset_scales = .{} });
-        ui.tooltip("Back to the scales of the whole trajectory.");
+        ui.tooltip("Reset every plot's Y-scale to the full trajectory.");
     }
 }

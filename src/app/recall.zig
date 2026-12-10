@@ -17,10 +17,10 @@ pub fn save(app: *App) void {
     var arena: std.heap.ArenaAllocator = .init(app.gpa);
     defer arena.deinit();
     const entry = (capture(app, arena.allocator()) catch |e| {
-        return app.fail("Could not remember the data of this file: {t}", .{e});
+        return app.fail("Could not save data layout: {t}", .{e});
     }) orelse return;
     k.remember(entry) catch |e| {
-        app.fail("Could not remember the data of {s}: {t}. Tried again later.", .{ std.fs.path.basename(entry.path), e });
+        app.fail("Could not save data layout for {s}: {t} (will retry)", .{ std.fs.path.basename(entry.path), e });
     };
 }
 
@@ -295,7 +295,7 @@ pub fn reload(app: *App) !void {
             sc.plot,
             sc.place,
         ) catch |e| {
-            app.fail("Could not bring back {s}: {t}", .{ sc.name, e });
+            app.fail("Could not restore {s}: {t}", .{ sc.name, e });
             continue;
         };
         sc.fn_obj = null;
@@ -312,7 +312,7 @@ pub fn reload(app: *App) !void {
 pub fn restore(app: *App, e: recall.Entry, how: How) void {
     const s = &app.data;
     var gone: Gone = .{};
-    var placed = std.ArrayList(?*Attached).initCapacity(app.gpa, e.sources.len) catch |err| return app.fail("Could not bring back the data: {t}", .{err});
+    var placed = std.ArrayList(?*Attached).initCapacity(app.gpa, e.sources.len) catch |err| return app.fail("Could not restore data: {t}", .{err});
     defer placed.deinit(app.gpa);
     var changed: usize = 0;
     // Its frames may not be where they were: nothing is surely in its place.
@@ -333,13 +333,13 @@ pub fn restore(app: *App, e: recall.Entry, how: How) void {
         const a = placed.items[l.source] orelse continue;
         addLane(app, a, l, null) catch |err| switch (err) {
             error.NoColumn => gone.add("{s} of {s}", .{ l.column, std.fs.path.basename(a.path) }),
-            else => app.fail("Could not bring back {s}: {t}", .{ l.column, err }),
+            else => app.fail("Could not restore {s}: {t}", .{ l.column, err }),
         };
     }
     app.computed.clear(app.io, app.gpa);
     for (e.computed) |c| {
         _ = computed_mod.restoreExpr(app, c) catch |err| {
-            app.fail("Could not bring back {s}: {t}", .{ c.name, err });
+            app.fail("Could not restore {s}: {t}", .{ c.name, err });
         };
     }
     s.axis = switch (e.axis) {
@@ -392,15 +392,15 @@ fn tell(app: *App, e: recall.Entry, how: How, gone: *const Gone, changed: usize)
     const name = std.fs.path.basename(e.path);
     const missing = app.data.missing.items.len;
     if (gone.count > 0) {
-        app.refuse("{s} {s}, but not: {s}", .{ if (how == .reload) "Reloaded" else "Brought back the data of", name, gone.text() });
+        app.refuse("{s} {s}, but not: {s}", .{ if (how == .reload) "Reloaded" else "Restored data for", name, gone.text() });
     } else if (missing > 0) {
-        app.refuse("{d} data file{s} of {s} not found: Locate {s} in the Data panel", .{ missing, if (missing == 1) "" else "s", name, if (missing == 1) "it" else "them" });
+        app.refuse("{d} data file{s} of {s} not found: locate {s} in the Data panel", .{ missing, if (missing == 1) "" else "s", name, if (missing == 1) "it" else "them" });
     } else if (changed > 0) {
-        app.refuse("{d} data file{s} of {s} changed since: check {s} position in the Data panel", .{ changed, if (changed == 1) "" else "s", name, if (changed == 1) "its" else "their" });
+        app.refuse("{d} data file{s} of {s} changed since last opened: check alignment in the Data panel", .{ changed, if (changed == 1) "" else "s", name });
     } else if (how == .reload) {
         app.inform("Reloaded {s}", .{name});
     } else if (e.sources.len > 0 or e.computed.len > 0) {
-        app.inform("Brought back the data of {s}", .{name});
+        app.inform("Restored data for {s}", .{name});
     }
 }
 

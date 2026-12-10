@@ -89,7 +89,7 @@ fn modeSelector(app: *App, last_label: []const u8) void {
     if (mode != mode_before) {
         App.dispatch_mod.ui(app, .{ .edit_mode = .{ .mode = @fromBackingInt(@intCast(mode)) } });
     }
-    ui.tooltip("Everything bonded to the moved atom, through the bonds that are drawn, moves with it (adjust with \"Hide weaker\" / \"Longest bond\"). Inside rings only the atom itself moves.");
+    ui.tooltip("Atoms connected through drawn bonds move with the edited atom (adjust in Inspector > Bonds). Inside rings, only the atom itself moves.");
 }
 
 /// One row: what is selected and its measurement, editable.
@@ -120,7 +120,7 @@ pub fn bar(app: *App) void {
         return;
     };
     const f = d.display.real.frame orelse {
-        ui.textDisabled("loading...", .{});
+        ui.textDisabled("Loading...", .{});
         _ = messageAfterRow(app);
         return;
     };
@@ -138,7 +138,7 @@ pub fn bar(app: *App) void {
     if (hintReplacesRow()) return gestureHint(app, f.numbers, true);
     if (mouseHintReplacesRow(app)) |hint| return ui.textDisabled("{s}", .{hint});
     if (sel.len == 0) {
-        ui.textDisabled("Click atoms to select; Ctrl+drag: lasso; Ctrl+A: molecule, then all.", .{});
+        ui.textDisabled("Click atoms to select; Ctrl+drag: lasso; Ctrl+A: molecule, then all", .{});
         rowTail(app, f.numbers);
         return;
     }
@@ -195,7 +195,7 @@ pub fn bar(app: *App) void {
     if (sel.len >= 2 and sel.len <= 4) {
         c.igSameLine(0, fs * 1.2);
         do_plot = c.igSmallButton("Plot");
-        ui.tooltip("Plot this measurement across the trajectory as a timeline lane.");
+        ui.tooltip("Plot this measurement across the trajectory as a timeline plot.");
         c.igSameLine(0, fs * 0.6);
     } else {
         c.igSameLine(0, fs * 1.5);
@@ -434,7 +434,7 @@ fn gestureHint(app: *App, numbers: []const u8, alone: bool) void {
 
     const fs = c.igGetFontSize();
     const gap = fs * 0.9;
-    const lead: [:0]const u8 = "Alt + drag";
+    const lead: [:0]const u8 = "Alt+drag";
     var width = c.igCalcTextSize(lead.ptr, null, false, -1).x;
     for (pieces[0..n]) |p| width += gap + c.igCalcTextSize(p.text.ptr, null, false, -1).x;
     if (!alone) {
@@ -442,7 +442,7 @@ fn gestureHint(app: *App, numbers: []const u8, alone: bool) void {
         c.igAlignTextToFramePadding();
         if (c.igGetContentRegionAvail().x < width) {
             const kind = going_on orelse {
-                ui.textDisabled("Alt + drag (?)", .{});
+                ui.textDisabled("Alt+drag (?)", .{});
                 short_hint = .{ c.igGetItemRectMin(), c.igGetItemRectMax() };
                 return;
             };

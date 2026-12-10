@@ -283,8 +283,11 @@ something is picked up.
   *Done 2026-12-10: clamped drag-scroll tracking (`layout.dragScroll`) to the dragged slot's actual clamped height so shrinking stops scrolling once `Slot.least` is reached; single-plot panel shrink stops at `Slot.least` without scrolling; disabled child scrollbars when content fits.*
 - [x] Windows build is broken. (Shouldn't you test it under wine with Zig's builtin wine support?)
   *Done 2026-12-10: declared `LoadLibraryW`/`GetProcAddress` via `extern "kernel32"` in `src/python/abi.zig` for Zig 0.17, made Windows/Wine unit tests portable, and verified both `zig build -Dtarget=x86_64-windows-gnu` and `zig build test -Dtarget=x86_64-windows-gnu -fwine`.*
-- [ ] Do an audit of all text the user sees and tidy for consistency and brevity.
-  *Triage 2026-12-09: medium (ready). Dedicated copy-audit pass across menus, tooltips, status bar, and panels.*
+- [x] Do an audit of all text the user sees and tidy for consistency and brevity.
+  *Done 2026-12-10: audited all `src/app/` panels, menus, tooltips, status messages, Help table, and
+  CLI `--help`; standardized on British English, Sentence case, no spaces around `+` in shortcuts,
+  consistent domain terms (`frame`, `plot`, `alignment`, `Console`, `stopped`), trailing periods on
+  tooltips only, Unicode `Å`, human-readable error strings, `View > Data`, and a grouped stdout `--help`.*
 - [ ] Titles of XYZ sections often contain info separated by key/value, could we extract
   that and plot it, using the same data ingestion interface?
   *Triage 2026-12-09: medium (needs design, best after Timeline `Series`/`Lane` seam — Candidate 1).*
@@ -303,9 +306,11 @@ something is picked up.
   be similar to contrast of light mode.
   *Done 2026-12-09: derived dark `backdrop()` tones in OKLCh to match light mode's calm ΔL and
   low chroma (enforced by unit test; verified via `renders/ux-batch/dark-space.png`).*
-- [ ] Main README needs cleaning up, and should emphasize the features most applicable to
+- [x] Main README needs cleaning up, and should emphasize the features most applicable to
   the user.
-  *Triage 2026-12-09: small (ready). Follow-up docs pass.*
+  *Done 2026-12-10: rewrote `README.md` to lead with supported formats, concise user-facing highlights
+  (including Find, computed variables, pivot/panning, and embedded Python), grouped shortcut tables,
+  practical CLI/scripting examples, and a trimmed build-from-source section.*
 - [x] Find menu takes a while to run for large trajectories, is this necessary or unnecessary
   overhead?
   *Done 2026-12-09: profiled on 10k frames × 500 atoms (85 MB XYZ / 116 MB `.traj`) and found

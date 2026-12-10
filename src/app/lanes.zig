@@ -136,10 +136,10 @@ pub fn draw(app: *App, dl: *c.ImDrawList, i: usize, axis: plot.Axis, top: f32, h
         c.ImDrawList_PopClipRect(dl);
         const unit = a.unitOf(lane.column);
         const label = ui.printZ(&buf, "{s}: {s}{s}{s}{s}{s}  {s}{s}{s}", .{
-            name,                                  column,
-            if (unit != null) " (" else "",        cut(unit orelse "", 20),
-            if (unit != null) ")" else "",         if (lane.fitted != null) "  fitted" else "",
-            if (al.confirmed) "" else "position ", if (al.confirmed) "" else al.standing(),
+            name,                                   column,
+            if (unit != null) " (" else "",         cut(unit orelse "", 20),
+            if (unit != null) ")" else "",          if (lane.fitted != null) "  fitted" else "",
+            if (al.confirmed) "" else "alignment ", if (al.confirmed) "" else al.standing(),
             if (al.confirmed) "" else ": ",
         }) catch "";
         laneLabel(app, a, axis, top, label, doubt, label_col, n, al.confirmed);

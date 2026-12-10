@@ -465,7 +465,11 @@ pub fn setClipboardText(bytes: []const u8) !void {
 /// `as_new`, open it as a new structure instead.
 pub fn pasteXyz(app: *App, as_new: bool) void {
     app.endDrag(false);
-    app.pasteXyzInner(as_new) catch |e| app.refuse("Nothing pasteable on the clipboard ({t})", .{e});
+    app.pasteXyzInner(as_new) catch |e| switch (e) {
+        error.Empty => app.refuse("Clipboard is empty", .{}),
+        error.OutOfMemory => app.fail("Paste failed: out of memory", .{}),
+        else => app.refuse("Clipboard does not contain a readable structure", .{}),
+    };
 }
 
 fn pasteXyzInner(app: *App, as_new: bool) !void {
@@ -1744,7 +1748,7 @@ fn beginDrag(app: *App, kind: drag_mod.Kind, x: f32, y: f32) void {
         switch (e) {
             error.NotAnAtom => app.refuse("Drag an atom, not a bond", .{}),
             error.NotSelected => app.refuse("Drag one of the selected atoms to move the selection", .{}),
-            error.NeedsOneBase => app.refuse("To twist, select a single atom and drag another: its branch turns about the line between them", .{}),
+            error.NeedsOneBase => app.refuse("To twist, select one base atom and Alt+right-drag another atom on its branch", .{}),
             else => app.fail("Can't move that: {t}", .{e}),
         }
     };
@@ -1770,7 +1774,7 @@ fn altPress(app: *App, sdl_button: u8, shift: bool, x: f32, y: f32) void {
     app.drag_button = sdl_button;
     const kind = drag_mod.gesture(button, shift) orelse {
         app.aborted_button = sdl_button;
-        return app.refuse("With Alt, Shift only goes with the left button: it rotates", .{});
+        return app.refuse("Use Alt+Shift+left drag to rotate", .{});
     };
     app.beginDrag(kind, x, y);
 }
@@ -2203,7 +2207,7 @@ fn captureSaveWhat(app: *App, what: cv.saving.What, order: [2]cv.saving.Format) 
                 return false;
             }
             const owned = app.gpa.dupe(usize, indices) catch {
-                app.fail("Could not prepare matching frames to save: OutOfMemory", .{});
+                app.fail("Could not prepare matching frames to save: out of memory", .{});
                 return false;
             };
             app.save_dialog_matches = owned;
@@ -2463,7 +2467,7 @@ pub fn leaveToOpenWith(app: *App, path: []const u8, offer_data: ?bool) void {
 pub fn leaveToPaste(app: *App, text: []const u8) void {
     const owned = app.gpa.dupe(u8, text) catch {
         app.leave_outcome = .{ .failed = error.OutOfMemory };
-        return app.fail("Paste failed: OutOfMemory", .{});
+        return app.fail("Paste failed: out of memory", .{});
     };
     app.leave(.{ .paste_text = owned });
 }
@@ -2534,7 +2538,7 @@ fn leaveNow(app: *App) void {
 
 /// The question, in the middle: everything else would discard the edits.
 fn leaveQuestion(app: *App) void {
-    const title = "Not saved yet";
+    const title = "Unsaved edits";
     const open = c.igIsPopupOpen_Str(title, 0);
     if (app.leaving == null and !open) return;
     if (!open) _ = c.igOpenPopup_Str(title, 0);
@@ -2554,7 +2558,7 @@ fn leaveQuestion(app: *App) void {
     const fs = c.igGetFontSize();
     var buf: [96]u8 = undefined;
     if (list.len > 0) {
-        ui.text("{d} frame{s} with edits that aren't saved", .{ list.len, if (list.len == 1) "" else "s" });
+        ui.text("{d} frame{s} with unsaved edits", .{ list.len, if (list.len == 1) "" else "s" });
         const rows: f32 = @floatFromInt(@min(list.len, 8));
         if (c.igBeginChild_Str("##unsaved", ui.v2(fs * 24, rows * c.igGetFrameHeightWithSpacing() + fs), c.ImGuiChildFlags_Borders, 0)) {
             for (list) |index| {
@@ -2568,14 +2572,14 @@ fn leaveQuestion(app: *App) void {
         }
         c.igEndChild();
         if (list.len > 1) {
-            const label = ui.printZ(&buf, "Save the {d} edited frames...###edited", .{list.len}) catch "Save the edited frames...###edited";
+            const label = ui.printZ(&buf, "Save {d} edited frames...###edited", .{list.len}) catch "Save edited frames...###edited";
             if (c.igButton(label.ptr, ui.v2(0, 0))) app.saveDialogFor(.unsaved);
             ui.tooltip("Only these frames, in one file.");
         }
         if (app.doc.?.frameCount() > 1) {
             if (list.len > 1) c.igSameLine(0, -1);
-            if (c.igButton("Save the whole trajectory...", ui.v2(0, 0))) app.saveDialogFor(.all);
-            ui.tooltip("Every frame of the file, with the edits, in one file.");
+            if (c.igButton("Save trajectory...", ui.v2(0, 0))) app.saveDialogFor(.all);
+            ui.tooltip("Every frame, with its edits, in one file.");
         }
     }
     if (app.savingHint(&buf)) |hint| ui.text("{s}", .{hint});
@@ -2656,7 +2660,7 @@ fn menuBar(app: *App) void {
         ui.tooltip("Only the frames matching the active Find filter, with their edits.");
         if (c.igMenuItem_Bool("Attach data...", null, false, app.doc != null)) data_mod.fileDialog(app);
         if (c.igMenuItem_Bool("Reload", "F5", false, app.doc != null and app.doc.?.remembered_as != null)) app.leave(.reload);
-        ui.tooltip("Read the file and its data again, keeping the lanes, positions and axis.");
+        ui.tooltip("Reload the file and its data, keeping plots, alignments, and axis.");
         if (c.igMenuItem_Bool("Close", null, false, app.doc != null)) app.leave(.close);
         c.igSeparator();
         if (c.igMenuItem_Bool("Quit", "Ctrl+Q", false, true)) app.leave(.quit);
@@ -2685,6 +2689,7 @@ fn menuBar(app: *App) void {
     if (c.igBeginMenu("View", true)) {
         _ = c.igMenuItem_BoolPtr("Inspector", null, &app.show_inspector, true);
         _ = c.igMenuItem_BoolPtr("Diff", null, &app.show_diff, true);
+        if (c.igMenuItem_Bool("Data", null, app.data.show_panel, true)) data_mod.togglePanel(app);
         if (c.igMenuItem_Bool("Find", "Ctrl+F", app.find.show, true)) find_mod.togglePanel(app);
         _ = c.igMenuItem_BoolPtr("Console", "`", &app.console.show, true);
         const has_cell = if (app.doc) |d| (if (d.display.real.frame) |f| f.cell != null else false) else false;
@@ -2704,17 +2709,17 @@ fn menuBar(app: *App) void {
         if (c.igMenuItem_BoolPtr("Element labels", null, &show_el, true)) {
             dispatch_mod.ui(app, .{ .element_labels = .{ .on = show_el } });
         }
-        ui.tooltip("Show element symbols on atoms whose colour could be mistaken for another element in the structure (the rarer of the two).");
+        ui.tooltip("Show element symbols on atoms whose colour is close to another element present.");
         const fit_label: [:0]const u8 = if (app.selected().len > 0) "Fit to selection" else "Fit to view";
         if (c.igMenuItem_Bool(fit_label.ptr, "F", false, app.doc != null)) dispatch_mod.ui(app, .{ .fit = .{} });
         _ = c.igMenuItem_BoolPtr("Frame times", "F12", &app.show_frame_times, true);
-        ui.tooltip("Frames per second, and how long the parts of a frame take (medians of the last 60). The app draws only when something changes.");
+        ui.tooltip("Show FPS and median frame timings (last 60 frames). Only redraws when the scene changes.");
         c.igSeparator();
         c.igSetNextItemWidth(c.igGetFontSize() * 8);
         // Applied when let go: the slider would move away under the pointer.
         var scale = app.ui_scale_edit orelse app.ui_scale;
         _ = c.igSliderFloat("UI scale", &scale, 0.5, 2.0, "%.2fx", c.ImGuiSliderFlags_AlwaysClamp);
-        ui.tooltip("Applied when you let go. Ctrl+click to type a number.");
+        ui.tooltip("Applied on release. Ctrl+click to type a value.");
         if (c.igIsItemActive()) {
             app.ui_scale_edit = scale;
         } else if (app.ui_scale_edit != null) {
@@ -2806,11 +2811,11 @@ fn fileSection(app: *App, d: Document) void {
                 if (p.coordinate) |x| ui.textWrapped("Rxn coord {d}{s}{s}", .{ x, if (p.mass_weighted) " " ++ cv.path.mass_weighted_unit else "", stale });
                 // Always two lines, so that nothing below moves from frame to frame.
                 if (p.number == 0 and p.moved > 0) {
-                    ui.textWrapped("point 0, moved {d:.3} A to match the others; geometry {d} of the file", .{ p.moved, p.geometry });
-                    ui.tooltip("Gaussian prints where the path starts as it was in the input, and every other point with its centre of mass at the origin. This one was moved there as a whole; nothing within it changed.");
+                    ui.textWrapped("Point 0, moved {d:.3} Å to match the others; geometry {d} of the file", .{ p.moved, p.geometry });
+                    ui.tooltip("Gaussian writes IRC point 0 in input orientation and other points at their centre of mass. Point 0 was translated rigidly to match.");
                 } else if (p.number == 0) {
-                    ui.textWrapped("point 0, where the path starts; geometry {d} of the file", .{p.geometry});
-                } else ui.textWrapped("point {d} of the {s} path; geometry {d} of the file", .{ p.number, if (p.reverse) "reverse" else "forward", p.geometry });
+                    ui.textWrapped("Point 0, where the path starts; geometry {d} of the file", .{p.geometry});
+                } else ui.textWrapped("Point {d} of the {s} path; geometry {d} of the file", .{ p.number, if (p.reverse) "reverse" else "forward", p.geometry });
             }
             var drawn: usize = 0;
             for (app.bonds()) |b| drawn += @intFromBool(Renderer.isDrawn(app.style, b.character));
@@ -2824,13 +2829,13 @@ fn fileSection(app: *App, d: Document) void {
                 } else {
                     ui.text("{s} =", .{if (edited) "E (stale)" else "E"});
                 }
-                if (edited) ui.tooltip("The file's energy for this frame, from before it was edited. It isn't saved or copied with the edited atoms.");
+                if (edited) ui.tooltip("Original file energy before editing. Omitted when saving or copying edited atoms.");
                 c.igSameLine(0, -1);
                 ui.selectableText("##energy", "{d}", .{e});
             }
             if (f.comment.len > 0) ui.selectableText("##comment", "{s}", .{f.comment});
             app.composition(f);
-        } else ui.textDisabled("loading...", .{});
+        } else ui.textDisabled("Loading...", .{});
     }
 }
 
@@ -2870,7 +2875,7 @@ fn displaySection(app: *App) void {
         .{ "Flat", .flat, false, .flat, "Inspired by Kurzgesagt's flat illustrations: solid colours, flat drop shadows, depth shown by fading into the background." },
         .{ "Flat+", .flat, true, .flat_pop, "Flat, with blurred drop shadows and a thin dark outline, so the molecule stands out more." },
         .{ "Aero", .aero, false, .aero, "Glossy, in the spirit of Frutiger Aero: glassy atoms with highlight caps." },
-        .{ "Glass", .glass, false, .glass, "Experimental: liquid glass. Translucent tinted glass atoms and bonds that refract whatever is behind them, other glass included, with bright rims." },
+        .{ "Glass", .glass, false, .glass, "Translucent tinted glass atoms and bonds with refraction and bright rims." },
     }, 0..) |o, i| {
         if (i > 0) ui.sameLineIfFits(o[0]);
         const plus = app.style.shading == .flat and app.style.flat_pop;
@@ -2928,28 +2933,26 @@ const help = .{
         .{ "Left drag", "rotate" },
         .{ "Right drag left/right", "rotate about the viewing axis" },
         .{ "Right drag up/down", "zoom (up = closer)" },
-        .{ "Middle drag, or Shift + left or right drag", "translate (keeps grabbed point under cursor)" },
+        .{ "Middle drag, or Shift+left / Shift+right drag", "translate (keeps grabbed point under cursor)" },
         .{ "Wheel", "zoom" },
         .{ "Double-click an atom", "centre rotation pivot on it" },
-        .{ "F", "fit the selection, or everything" },
-        .{ "`", "show / hide the Python Console" },
-        .{ "F12", "frame rate and times" },
+        .{ "F", "fit selection, or whole structure" },
     } },
     .{ "Selecting", .{
-        .{ "Left click", "select / deselect an atom; empty space: clear selection" },
-        .{ "Ctrl + left drag", "lasso: add atoms inside (including hidden ones)" },
-        .{ "Ctrl + Shift + left drag", "lasso: remove atoms inside" },
+        .{ "Left click", "select / deselect an atom; empty space clears selection" },
+        .{ "Ctrl+left drag", "lasso: add atoms inside (including hidden ones)" },
+        .{ "Ctrl+Shift+left drag", "lasso: remove atoms inside" },
         .{ "Ctrl+A", "grow selection to whole molecules; again: select all" },
-        .{ "Esc", "cancel a fragment drag, else clear selection" },
+        .{ "Esc", "stop saving, cancel a drag, clear timeline range, or clear selection" },
         .{ "N", "show / hide atom numbers" },
     } },
     .{ "Editing", .{
-        .{ "Alt + left drag", "move the selection; with one base atom selected, the branch beyond it; with nothing selected, a molecule" },
-        .{ "Alt + right drag", "twist the branch about the line from the base to the grabbed atom" },
-        .{ "Alt + middle drag, or Alt + Shift + left drag", "rotate about the base, else about the centre" },
-        .{ "Double-click a bond", "cut / restore it (until you leave the frame)" },
-        .{ "Delete / Backspace", "delete the selected atoms" },
-        .{ "Ctrl+Z", "undo the last edit, selection or cut" },
+        .{ "Alt+left drag", "move selection; with one base atom, its branch; with none, a molecule" },
+        .{ "Alt+right drag", "twist branch about the line from base to grabbed atom" },
+        .{ "Alt+middle drag, or Alt+Shift+left drag", "rotate about the base, else about the centre" },
+        .{ "Double-click a bond", "cut / restore it (within current frame)" },
+        .{ "Delete / Backspace", "delete selected atoms" },
+        .{ "Ctrl+Z", "undo last edit, selection, or cut" },
         .{ "Ctrl+Shift+Z / Ctrl+Y", "redo" },
     } },
     .{ "Timeline", .{
@@ -2957,15 +2960,17 @@ const help = .{
         .{ "Left / Right, or , .", "previous / next frame" },
         .{ "PgUp / PgDn", "jump 5%" },
         .{ "Home / End", "first / last frame" },
-        .{ "Right drag on the timeline", "scrub one frame per pixel" },
-        .{ "Wheel on the timeline", "scroll the plots" },
-        .{ "Ctrl + wheel on the timeline", "zoom at the mouse" },
-        .{ "Shift + wheel, or middle drag, on the timeline", "pan" },
+        .{ "Left drag on timeline", "scrub frames" },
+        .{ "Right drag on timeline", "fine scrub (one frame per pixel)" },
+        .{ "Shift+drag on timeline", "mark a frame range (right-click range to save)" },
+        .{ "Wheel on timeline", "scroll plots" },
+        .{ "Ctrl+wheel on timeline", "zoom at the mouse" },
+        .{ "Shift+wheel, or middle drag, on timeline", "pan" },
         .{ "Z", "show every frame on the timeline" },
-        .{ "+ / -", "zoom the timeline in / out at the playhead" },
-        .{ "Ctrl+F", "open / focus the Find frames panel" },
-        .{ "] / F3", "jump to the next matching frame (wraps)" },
-        .{ "[ / Shift+F3", "jump to the previous matching frame (wraps)" },
+        .{ "+ / -", "zoom timeline in / out at the playhead" },
+        .{ "Ctrl+F", "open / focus the Find panel" },
+        .{ "] / F3", "next matching frame (wraps)" },
+        .{ "[ / Shift+F3", "previous matching frame (wraps)" },
     } },
     .{ "Files", .{
         .{ "Ctrl+C", "copy selection (or whole frame) as XYZ" },
@@ -2974,11 +2979,12 @@ const help = .{
         .{ "Ctrl+S", "save current frame (with edits) as XYZ or ASE .traj" },
         .{ "Ctrl+O", "open file (or drop a file on the window)" },
         .{ "Ctrl+Shift+N", "new window" },
-        .{ "F5", "reload the file and its data, keeping what was made of them" },
-        .{ "Drop a data file or a folder", "attach data to the timeline" },
+        .{ "F5", "reload file and data, keeping plots, alignments, and axis" },
+        .{ "Drop a data file or folder", "attach data to the timeline" },
     } },
-    .{ "Console & CLI", .{
-        .{ "` (backtick)", "show / hide the Python Console (Enter runs, Shift+Enter newline)" },
+    .{ "Console, panels & CLI", .{
+        .{ "` (backtick)", "show / hide the Console (Python; Enter runs, Shift+Enter newline)" },
+        .{ "F12", "show / hide frame rate and timings" },
         .{ "--python PATH", "choose Python 3.9+ interpreter (venv, conda, pixi, or system)" },
         .{ "--script FILE", "run a Python script after opening FILE and exit" },
         .{ "--repl", "run an interactive or piped Python REPL on stdin/stdout" },
@@ -3205,16 +3211,16 @@ fn diffPanel(app: *App) void {
     app.cover();
 
     if (app.doc == null) {
-        ui.textDisabled("Open a file first.", .{});
+        ui.textDisabled("Open a file first", .{});
         return;
     }
-    ui.textWrapped("Line up a reference frame with the current one (same atoms, same order).", .{});
+    ui.textWrapped("Align a reference frame to the current frame (requires matching atoms and order).", .{});
     if (c.igButton("Use current frame as reference", ui.v2(-1, 0))) dispatch_mod.ui(app, .{ .diff_ref = .{} });
     const df = &(app.diff orelse return);
     c.igAlignTextToFramePadding();
     ui.text("Reference: frame {d}", .{df.reference.index + 1});
     c.igSameLine(0, -1);
-    if (c.igSmallButton("Jump to it")) dispatch_mod.ui(app, .{ .goto = .{ .frame = .fromZero(df.reference.index) } });
+    if (c.igSmallButton("Jump to ref")) dispatch_mod.ui(app, .{ .goto = .{ .frame = .fromZero(df.reference.index) } });
     c.igSameLine(0, -1);
     if (c.igSmallButton("Clear")) {
         dispatch_mod.ui(app, .{ .clear_diff = .{} });
@@ -3223,11 +3229,11 @@ fn diffPanel(app: *App) void {
     // What of the reference is drawn: both start off.
     var ov = df.overlay;
     if (c.igCheckbox("Overlay", &ov)) dispatch_mod.ui(app, .{ .overlay = .{ .on = ov } });
-    ui.tooltip("Draw the reference frame over the current one, lined up with it.");
+    ui.tooltip("Draw the aligned reference frame overlaid on the current frame.");
     c.igSameLine(0, fs);
     var rb = df.frozen_bonds;
-    if (c.igCheckbox("Bonds of the reference", &rb)) dispatch_mod.ui(app, .{ .ref_bonds = .{ .on = rb } });
-    ui.tooltip("Draw the reference frame's bonds on every frame, in the colours they had there: only their length and direction follow the atoms. Shows whether the bonds from before still make sense. Moving and selecting go by them too.");
+    if (c.igCheckbox("Reference bonds", &rb)) dispatch_mod.ui(app, .{ .ref_bonds = .{ .on = rb } });
+    ui.tooltip("Draw the reference frame's bonds (with original colours) on every frame, following atom positions. Moving and selecting use these bonds too.");
     if (df.overlay) {
         inline for (.{ .{ "reference", reference_color }, .{ "current", current_color } }, 0..) |o, k| {
             if (k > 0) c.igSameLine(0, fs);
@@ -3237,7 +3243,7 @@ fn diffPanel(app: *App) void {
         }
     }
     if (c.igSmallButton("Show unaligned")) dispatch_mod.ui(app, .{ .show_unaligned = .{} });
-    ui.tooltip("Show both frames where the file has them, without lining the reference up with the current one. This switches Lock rotation off; switching it on lines them up again.");
+    ui.tooltip("Show both frames at their raw file coordinates (turns off Lock rotation; re-enabling realigns them).");
     if (app.frozenBonds()) {
         const d = &app.doc.?;
         // Of those that are drawn, on both sides: one too weak to be drawn in the
@@ -3250,11 +3256,11 @@ fn diffPanel(app: *App) void {
         const new = cv.diff.Diff.newBonds(app.gpa, lists[0].items, lists[1].items) catch 0;
         if (new > 0) {
             c.igSameLine(0, fs);
-            ui.textDisabled("{d} bond{s} formed since, not drawn", .{ new, if (new == 1) "" else "s" });
+            ui.textDisabled("{d} new bond{s} not shown", .{ new, if (new == 1) "" else "s" });
         }
     }
     const res = df.result orelse {
-        if (df.followed == null) ui.textWrapped("Out of memory.", .{}) else ui.textWrapped("Current frame has different atoms than the reference, or numbers them differently, so they can't be compared.", .{});
+        if (df.followed == null) ui.textWrapped("Out of memory", .{}) else ui.textWrapped("Atoms or numbering differ from the reference; cannot compare.", .{});
         return;
     };
     c.igSeparator();
@@ -4606,7 +4612,7 @@ test "attaching that fails says why and leaves everything as it was" {
     }
     data_mod.update(&t.app);
     try expectEqual(.failure, t.app.messages.last.?.kind);
-    try std.testing.expectEqualStrings("half: its variables change halfway (1 sample read)", t.app.messages.last.?.text());
+    try std.testing.expectEqualStrings("half: column layout changes mid-file (1 sample read)", t.app.messages.last.?.text());
     t.app.messages = .{};
     data_mod.update(&t.app);
     try expect(t.app.messages.last == null);

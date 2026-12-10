@@ -727,7 +727,7 @@ pub fn draw(app: *App, timeline_h: f32) void {
             s.pending_replace = s.history.next();
         }
     }
-    ui.tooltip("Python expression per frame: d(i, j), a(i, j, k), t(i, j, k, l), energy, frame, data(source, var). Press Enter to search; Up/Down for history.");
+    ui.tooltip("Python expression per frame: d(i, j), a(i, j, k), t(i, j, k, l), energy, frame, data(\"source\", \"variable\"). Press Enter to search; Up/Down for history.");
     c.igSameLine(0, -1);
     const clicked_find = c.igButton("Find", ui.v2(find_btn_w, 0));
     if (entered or clicked_find) submitUi(app);
@@ -757,10 +757,10 @@ pub fn draw(app: *App, timeline_h: f32) void {
     if (c.igIsItemHovered(c.ImGuiHoveredFlags_AllowWhenDisabled)) {
         if (sel_expr) |snip| {
             var tip_buf: [96]u8 = undefined;
-            const tip = ui.printZ(&tip_buf, "Insert {s} into the filter expression.", .{snip}) catch "Insert selection";
+            const tip = ui.printZ(&tip_buf, "Insert {s} into the filter expression.", .{snip}) catch "Insert selection.";
             _ = c.igSetTooltip("%s", tip.ptr);
         } else {
-            _ = c.igSetTooltip("%s", "Select 2-4 atoms in the viewport to insert d(), a(), or t().");
+            _ = c.igSetTooltip("%s", "Select 2 to 4 atoms in the viewport to insert d(), a(), or t().");
         }
     }
 
@@ -768,10 +768,10 @@ pub fn draw(app: *App, timeline_h: f32) void {
     const count = s.matches.len();
     c.igBeginDisabled(count == 0);
     if (c.igButton("Prev", ui.v2(0, 0))) dispatch_mod.ui(app, .{ .prev_match = .{} });
-    ui.tooltip("Previous matching frame ([ or Shift+F3)");
+    ui.tooltip("Previous matching frame ([ or Shift+F3).");
     c.igSameLine(0, -1);
     if (c.igButton("Next", ui.v2(0, 0))) dispatch_mod.ui(app, .{ .next_match = .{} });
-    ui.tooltip("Next matching frame (] or F3)");
+    ui.tooltip("Next matching frame (] or F3).");
     c.igEndDisabled();
     c.igSameLine(0, -1);
     c.igBeginDisabled(!s.isActive() and s.error_msg == null);

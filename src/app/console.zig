@@ -91,7 +91,15 @@ pub fn startRuntime(app: *App) bool {
         .mirror_stdio = s.mirror_stdio,
         .wake_fn = if (s.use_sdl_wake) wakeSdl else null,
     }) catch |e| {
-        s.init_error = std.fmt.allocPrint(app.gpa, "Python 3.9+ unavailable ({t}). Set a python executable path below.", .{e}) catch null;
+        const why: []const u8 = switch (e) {
+            error.PythonNotFound => "not found",
+            error.PythonTooOld => "version < 3.9",
+            error.LibraryLoadFailed => "failed to load libpython",
+            error.MissingSymbol => "incompatible CPython ABI",
+            error.ProbeFailed => "interpreter probe failed",
+            else => @errorName(e),
+        };
+        s.init_error = std.fmt.allocPrint(app.gpa, "Python 3.9+ unavailable ({s}). Set a Python executable path below.", .{why}) catch null;
         return false;
     };
     s.runtime = rt;
@@ -230,7 +238,7 @@ pub fn draw(app: *App, timeline_h: f32) void {
     c.igPopStyleColor(1);
     if (c.igBeginPopupContextItem("##console_log_ctx", c.ImGuiPopupFlags_MouseButtonRight)) {
         const has_entries = s.log.entries.items.len > 0;
-        if (c.igMenuItem_Bool("Copy all log", null, false, has_entries)) copyLogToClipboard(app);
+        if (c.igMenuItem_Bool("Copy log", null, false, has_entries)) copyLogToClipboard(app);
         if (c.igMenuItem_Bool("Copy commands as script", null, false, has_entries)) copyScriptToClipboard(app);
         c.igSeparator();
         if (c.igMenuItem_Bool("Clear", null, false, has_entries)) s.log.clear();
@@ -281,7 +289,7 @@ pub fn submitConsoleInput(app: *App, raw: []const u8) void {
         return;
     }
     app.console.runtime.?.submit(trimmed, .interactive, "<console>") catch |e| switch (e) {
-        error.Busy => app.console.log.append(.err, "A script is already running; click Stop first.", false) catch {},
+        error.Busy => app.console.log.append(.err, "A script is already running; click Stop first", false) catch {},
         error.Stopping => {},
         error.OutOfMemory => app.console.log.append(.err, "Out of memory", false) catch {},
     };
@@ -312,7 +320,7 @@ fn copyLogToClipboard(app: *App) void {
 fn copyScriptToClipboard(app: *App) void {
     var out: Io.Writer.Allocating = .init(app.gpa);
     defer out.deinit();
-    app.console.log.writeScript(&out.writer) catch return app.fail("Could not copy script: OutOfMemory", .{});
+    app.console.log.writeScript(&out.writer) catch return app.fail("Could not copy script: out of memory", .{});
     const text = out.written();
     if (text.len == 0) return app.inform("No commands to copy", .{});
     App.setClipboardText(text) catch |e| return app.fail("Could not copy script: {t}", .{e});

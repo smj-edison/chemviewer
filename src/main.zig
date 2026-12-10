@@ -280,18 +280,63 @@ pub fn main(init: std.process.Init) !u8 {
     if (io.lockStderr(&.{}, null)) |_| io.unlockStderr() else |_| {}
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     var args = parseArgs(argv) catch |e| {
-        std.debug.print(
-            \\usage: chemviewer [FILE] [--frame N] [--diff-ref N] [--window A,B] [--range A,B] [--data FILE]... [--lane VARIABLE]... [--axis VARIABLE|path|frame] [--screenshot OUT.png] [--size WxH] [--record FILE] [--replay FILE]
-            \\                  [--ui-scale X] [--no-ui] [--light] [--dark] [--cel] [--flat] [--flat-pop] [--aero] [--glass] [--no-liquid]
-            \\                  [--play] [--interpolate] [--fps N] [--atom-numbers]
-            \\                  [--no-bg-pattern] [--backdrop none|cells|space] [--bg-blur K]
-            \\                  [--orbit DX,DY] [--zoom STEPS] [--pan DX,DY] [--profile FRAMES] [--profile-static] [--lock-rotation]
-            \\                  [--select I,J[,K[,L]]] [--set VALUE] [--save OUT.xyz|.traj]
-            \\                  [--cut I,J]... [--add FRAGMENT_FILE]
-            \\                  [--python PATH] [--script FILE] [--repl]
+        const help_text =
+            \\Usage: chemviewer [FILE] [OPTIONS]
             \\
-        , .{});
-        if (e == error.Help) return 0;
+            \\Input & playback:
+            \\  --frame N                 Jump to 1-based frame N
+            \\  --diff-ref N              Compare against 1-based reference frame N
+            \\  --play                    Start playback immediately
+            \\  --interpolate             Smoothly blend between frames at display refresh rate
+            \\  --fps N                   Playback speed in frames/s (negative plays backward)
+            \\  --lock-rotation           Remove global tumbling relative to frame 1 (or diff ref)
+            \\
+            \\Data & timeline:
+            \\  --data FILE               Attach a companion data file (repeatable)
+            \\  --lane VARIABLE           Plot VARIABLE from attached data (repeatable)
+            \\  --axis VAR|path|frame     Set timeline horizontal axis
+            \\  --window A,B              Show frame window A..B (1-based)
+            \\  --range A,B               Mark frame range A..B (1-based)
+            \\
+            \\Display, camera & screenshots:
+            \\  --screenshot OUT.png      Render once loaded, write PNG, and exit
+            \\  --size WxH                Window / screenshot size in pixels (default 1400x900)
+            \\  --ui-scale X              UI scale multiplier (0.5..2.0)
+            \\  --no-ui                   Hide UI panels (structure only)
+            \\  --light | --dark          Theme
+            \\  --cel | --flat | --flat-pop | --aero | --glass
+            \\                            Shading style (--no-liquid for separate glass balls/sticks)
+            \\  --backdrop none|cells|space
+            \\                            Background pattern (--no-bg-pattern = none)
+            \\  --bg-blur K               Backdrop depth-of-field blur (default 0.6)
+            \\  --atom-numbers            Show 1-based atom numbers
+            \\  --orbit DX,DY             Orbit camera by mouse drag pixels
+            \\  --pan DX,DY               Pan camera by mouse drag pixels
+            \\  --zoom STEPS              Zoom camera by wheel steps
+            \\
+            \\Scripted editing & export (1-based atom indices; Å / degrees):
+            \\  --select I,J[,K[,L]]      Select 2-4 atoms
+            \\  --set VALUE               Set selected distance (Å), angle, or dihedral (°)
+            \\  --cut I,J                 Cut bond between atoms I and J (repeatable)
+            \\  --add FILE                Insert FILE as a fragment
+            \\  --save OUT.xyz|.traj      Save edited structure and exit
+            \\
+            \\Python & diagnostics:
+            \\  --python PATH             Use a specific Python 3.9+ interpreter
+            \\  --script FILE             Run Python script FILE after opening input and exit
+            \\  --repl                    Run an interactive or piped Python REPL on stdin/stdout
+            \\  --record FILE             Record inputs and frame times to FILE
+            \\  --replay FILE             Replay recorded inputs and compare frame times
+            \\  --profile N               Render N orbiting frames and print GPU timings
+            \\  --profile-static          Keep camera still during --profile
+            \\  -h, --help                Show this help and exit
+            \\
+        ;
+        if (e == error.Help) {
+            Io.File.stdout().writeStreamingAll(io, help_text) catch {};
+            return 0;
+        }
+        std.debug.print("error: {t}\nRun `chemviewer --help` for usage.\n", .{e});
         return e;
     };
 

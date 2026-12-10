@@ -569,8 +569,8 @@ fn tellFailure(app: *App, a: *Attached) void {
 
 fn reason(err: anyerror) []const u8 {
     return switch (err) {
-        error.NotATable => "no line of it has numbers for every variable",
-        error.FieldsChanged => "its variables change halfway",
+        error.NotATable => "no row has numeric values for all columns",
+        error.FieldsChanged => "column layout changes mid-file",
         else => @errorName(err),
     };
 }
@@ -593,10 +593,10 @@ pub fn panel(app: *App, timeline_h: f32) void {
     defer c.igEnd();
     if (!c.igBegin("Data", &s.show_panel, 0)) return;
     app.cover();
-    if (app.doc == null) return ui.textDisabled("Open a trajectory first, then its data.", .{});
+    if (app.doc == null) return ui.textDisabled("Open a trajectory first", .{});
     if (c.igButton("Attach files...", ui.v2(0, 0))) fileDialog(app);
     c.igSameLine(0, -1);
-    if (c.igButton("Look in a folder...", ui.v2(0, 0))) folderDialog(app);
+    if (c.igButton("Scan folder...", ui.v2(0, 0))) folderDialog(app);
 
     if (s.offered.items.len > 0) offers(app);
     c.igSeparator();
@@ -643,18 +643,18 @@ fn missingRow(app: *App, i: usize) bool {
     const open = c.igTreeNodeEx_Str(label.ptr, c.ImGuiTreeNodeFlags_DefaultOpen | c.ImGuiTreeNodeFlags_Framed);
     if (!open) return false;
     defer c.igTreePop();
-    ui.textWrapped("Not found at {s}. Its position and {d} plot{s} are kept until it is found.", .{ m.source.path, m.lanes.len, if (m.lanes.len == 1) "" else "s" });
+    ui.textWrapped("Not found at {s}. Its alignment and {d} plot{s} are kept until it is found.", .{ m.source.path, m.lanes.len, if (m.lanes.len == 1) "" else "s" });
     if (c.igSmallButton("Locate...")) locateDialog(app, i);
     c.igSameLine(0, -1);
     const forget = c.igSmallButton("Forget");
-    ui.tooltip("Stop keeping its place, its position and its plots.");
+    ui.tooltip("Discard this missing file, its saved alignment, and its plots.");
     return forget;
 }
 
 fn offers(app: *App) void {
     const s = &app.data;
     c.igSeparator();
-    ui.text("{s}", .{if (s.found_beside) "Found beside it:" else "Found:"});
+    ui.text("{s}", .{if (s.found_beside) "Found beside trajectory:" else "Found:"});
     var chosen: ?usize = null;
     for (s.offered.items, 0..) |path, i| {
         c.igPushID_Int(@intCast(i));
@@ -696,13 +696,13 @@ fn sourceTree(app: *App, a: *Attached) bool {
     defer c.igTreePop();
     const t = &a.table;
     switch (a.state) {
-        .reading => ui.textDisabled("{s}, reading: {d} %", .{ t.kind.label(), if (a.size > 0) a.read * 100 / a.size else 0 }),
+        .reading => ui.textDisabled("{s}, reading: {d}%", .{ t.kind.label(), if (a.size > 0) a.read * 100 / a.size else 0 }),
         .done => ui.textDisabled("{s}, {d} samples", .{ t.kind.label(), t.rows }),
         .failed => |e| ui.textWrapped("{s}, {d} samples, then: {s}", .{ t.kind.label(), t.rows, reason(e) }),
     }
-    if (a.changed) ui.textWrapped("Changed since it was last open: check its position, and confirm it again.", .{});
-    if (t.skipped > 0) ui.textWrapped("{d} line{s} skipped: not numbers for every variable, or cut short", .{ t.skipped, if (t.skipped == 1) "" else "s" });
-    if (t.rewinds > 0) ui.textWrapped("Time went back {d} time{s}: later samples were kept", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
+    if (a.changed) ui.textWrapped("Changed since last opened: check alignment and confirm again", .{});
+    if (t.skipped > 0) ui.textWrapped("{d} line{s} skipped (incomplete or non-numeric)", .{ t.skipped, if (t.skipped == 1) "" else "s" });
+    if (t.rewinds > 0) ui.textWrapped("Time stepped backward {d} time{s}; kept later samples", .{ t.rewinds, if (t.rewinds == 1) "" else "s" });
     const frames = app.doc.?.frameCount();
     if (t.time != null) unitChoice(app, a);
     if (a.hasEnergies()) {
@@ -752,7 +752,7 @@ fn unitChoice(app: *App, a: *Attached) void {
     ui.text("Time unit", .{});
     c.igSameLine(0, -1);
     c.igSetNextItemWidth(fs * 6);
-    const preview: [:0]const u8 = if (a.unit.unit) |u| @tagName(u) else "unknown";
+    const preview: [:0]const u8 = if (a.unit.unit) |u| @tagName(u) else "Unknown";
     if (c.igBeginCombo("##unit", preview.ptr, 0)) {
         for (std.enums.values(cv.units.TimeUnit)) |u| {
             if (c.igSelectable_Bool(@tagName(u).ptr, a.unit.unit == u, 0, ui.v2(0, 0))) {
@@ -760,17 +760,17 @@ fn unitChoice(app: *App, a: *Attached) void {
                 dispatch_mod.echo(app, .{ .set_time_unit = .{ .source = echoPath(app, a.path), .unit = timeUnitToCmd(u) } }, false);
             }
         }
-        if (c.igSelectable_Bool("unknown", a.unit.unit == null, 0, ui.v2(0, 0))) {
+        if (c.igSelectable_Bool("Unknown", a.unit.unit == null, 0, ui.v2(0, 0))) {
             a.unit = .{ .origin = .user };
             dispatch_mod.echo(app, .{ .set_time_unit = .{ .source = echoPath(app, a.path), .unit = .unknown } }, false);
         }
         c.igEndCombo();
     }
-    ui.tooltip("Of its times. With both units known, a file can be lined up by the clock of another.");
+    ui.tooltip("Time unit for this file. When both files have known units, they can align by clock.");
     c.igSameLine(0, -1);
     if (a.unit.unit != null or a.unit.origin == .user) {
         ui.textDisabled("{s}", .{a.unit.why(&buf)});
-    } else ui.textWrapped("Choose it: {s}", .{a.unit.why(&buf)});
+    } else ui.textWrapped("Choose unit: {s}", .{a.unit.why(&buf)});
 }
 
 /// Where the rows are, why, and the means to change that. Call with the source locked.
@@ -778,20 +778,20 @@ fn position(app: *App, a: *Attached, frames: usize) void {
     const fs = c.igGetFontSize();
     const al = a.aligned(frames);
     var words: [128]u8 = undefined;
-    ui.textWrapped("Position ({s}{s}): {s}", .{ al.standing(), if (al.isGuess() and !al.confirmed) " from the number of samples" else "", al.evidence(&words) });
+    ui.textWrapped("Alignment ({s}{s}): {s}", .{ al.standing(), if (al.isGuess() and !al.confirmed) " from sample count" else "", al.evidence(&words) });
     if (!al.confirmed) {
         confirmButton(app, a, frames);
         c.igSameLine(0, -1);
     }
     c.igBeginDisabled(a.alignment == null and a.preferred == null);
-    if (c.igSmallButton("Back to the proposal")) {
+    if (c.igSmallButton("Reset alignment")) {
         a.unset();
         dispatch_mod.echo(app, .{ .reset_alignment = .{ .source = echoPath(app, a.path) } }, false);
     }
     c.igEndDisabled();
 
     c.igAlignTextToFramePadding();
-    ui.text("Lined up by", .{});
+    ui.text("Align by", .{});
     c.igSameLine(0, -1);
     c.igSetNextItemWidth(-1);
     if (c.igBeginCombo("##rule", al.rule.label().ptr, 0)) {
@@ -807,12 +807,12 @@ fn position(app: *App, a: *Attached, frames: usize) void {
     var per = al.frames_per_row;
     var offset = al.offset;
     c.igSetNextItemWidth(fs * 7);
-    var edited = c.igInputDouble("frames per sample", &per, 0, 0, "%.10g", 0);
+    var edited = c.igInputDouble("Frames per sample", &per, 0, 0, "%.10g", 0);
     var committed = c.igIsItemDeactivatedAfterEdit();
     c.igSetNextItemWidth(fs * 7);
-    edited = c.igInputDouble("frame offset", &offset, 0, 0, "%.10g", 0) or edited;
+    edited = c.igInputDouble("Frame offset", &offset, 0, 0, "%.10g", 0) or edited;
     committed = c.igIsItemDeactivatedAfterEdit() or committed;
-    ui.tooltip("How many frames after the first frame the first sample is. Negative if the data starts before the trajectory.");
+    ui.tooltip("Frames between trajectory start and first sample (negative if data starts earlier).");
     // While it is being typed it may not be a number that can be used.
     if (edited) if (cv.alignment.Alignment.byHand(offset, per)) |x| {
         a.alignment = x;
@@ -835,7 +835,7 @@ pub fn confirmButton(app: *App, a: *Attached, frames: usize) void {
         app.data.recall_dirty = true;
         dispatch_mod.echo(app, .{ .confirm_alignment = .{ .source = echoPath(app, a.path) } }, false);
     }
-    ui.tooltip("Its samples are where they should be. Nothing found later changes that.");
+    ui.tooltip("Lock this alignment so auto-detection won't change it later.");
 }
 
 /// Call with the source locked.
@@ -859,7 +859,7 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
     }
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());
-        if (c.igCheckbox("dots##switch", &s.lanes.items[i].points)) {
+        if (c.igCheckbox("Dots##switch", &s.lanes.items[i].points)) {
             dispatch_mod.echo(app, .{ .lane_dots = .{
                 .source = echoPath(app, a.path),
                 .variable = a.table.columns[k].name,

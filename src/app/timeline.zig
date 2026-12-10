@@ -41,7 +41,7 @@ pub fn draw(app: *App, h: f32) void {
         App.dispatch_mod.echo(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, false);
     }
     c.igSameLine(0, -1);
-    if (c.igButton(if (app.playing) "Pause" else " Play", ui.v2(c.igGetFontSize() * 4.6, 0))) {
+    if (c.igButton(if (app.playing) "Pause" else "Play", ui.v2(c.igGetFontSize() * 4.6, 0))) {
         App.dispatch_mod.ui(app, if (app.playing) .{ .pause = .{} } else .{ .play = .{} });
     }
     c.igSameLine(0, -1);
@@ -54,7 +54,7 @@ pub fn draw(app: *App, h: f32) void {
     const enter = c.ImGuiInputTextFlags_EnterReturnsTrue | c.ImGuiInputTextFlags_AutoSelectAll;
     const head = plot.playhead(app, d);
     c.igAlignTextToFramePadding();
-    ui.text("frame", .{});
+    ui.text("Frame", .{});
     c.igSameLine(0, -1);
     c.igSetNextItemWidth(c.igGetFontSize() * 5.5);
     // A blend runs by too fast to read.
@@ -63,7 +63,7 @@ pub fn draw(app: *App, h: f32) void {
         app.goTo(number - 1);
         App.dispatch_mod.echo(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, false);
     }
-    ui.tooltip("Type a frame number and press Enter. Between two frames, the structure and all values are those of the last one before.");
+    ui.tooltip("Type a frame number and press Enter. Between frames, values come from the preceding frame.");
     c.igSameLine(0, -1);
     ui.text("/ {d}", .{n});
     c.igSameLine(0, -1);
@@ -87,8 +87,8 @@ pub fn draw(app: *App, h: f32) void {
         }
         if (hovered and c.igBeginTooltip()) {
             var buf: [256]u8 = undefined;
-            ui.text("Where the playhead is on the axis: {s}.", .{x.describe(at, plot.coordUnit(app), &buf)});
-            ui.text("Type a value and press Enter to go there.", .{});
+            ui.text("Playhead position: {s}.", .{x.describe(at, plot.coordUnit(app), &buf)});
+            ui.text("Type a value and press Enter to jump there.", .{});
             c.igEndTooltip();
         }
         c.igSameLine(0, -1);
@@ -109,14 +109,14 @@ pub fn draw(app: *App, h: f32) void {
         if (@abs(app.fps) < 1) app.fps = if (app.fps < 0) -1 else 1;
     }
     if (c.igIsItemDeactivatedAfterEdit()) App.dispatch_mod.echo(app, .{ .fps = .{ .rate = app.fps } }, false);
-    ui.tooltip("Frames per second. Negative plays backwards. Ctrl+click to type it.");
+    ui.tooltip("Playback speed (frames/s). Negative plays backward. Ctrl+click to type a value.");
     c.igSameLine(0, -1);
     var loop = app.loop_playback;
     if (c.igCheckbox("Loop", &loop)) App.dispatch_mod.ui(app, .{ .loop = .{ .on = loop } });
     c.igSameLine(0, -1);
     var interp = app.interpolate;
     if (c.igCheckbox("Interpolate", &interp)) App.dispatch_mod.ui(app, .{ .interpolate = .{ .on = interp } });
-    ui.tooltip("Play smoothly at the screen's frame rate: atoms follow a smooth curve through every real step (never overshooting between steps); the fps sets steps per second. Pausing or editing goes back to the step it was playing from.");
+    ui.tooltip("Blend smoothly between frames at the display refresh rate (fps sets trajectory frames per second). Pausing or editing returns to the last real frame.");
     c.igSameLine(0, -1);
     var lock = app.lock_rotation;
     const at = c.igGetCursorScreenPos();
@@ -139,16 +139,16 @@ pub fn draw(app: *App, h: f32) void {
         defer c.igEndTooltip();
         c.igPushTextWrapPos(c.igGetFontSize() * 30);
         defer c.igPopTextWrapPos();
-        ui.textWrapped("Turn the view with each frame so the structure keeps its orientation: every frame is superposed onto the frame shown when this was switched on, or onto the reference of a diff. Your own rotations still apply. Editing the structure switches it off.", .{});
+        ui.textWrapped("Keep orientation steady across frames by aligning each frame to the starting frame (or diff reference). Manual rotations still apply; editing switches this off.", .{});
         const held = if (app.rotation_lock) |l| (if (l.held) std.mem.count(f32, l.weights, &.{1}) else 0) else app.selected().len;
         if (held > 0) {
-            ui.textWrapped("Holds still: the {d} atom{s} selected when it was switched on.", .{ held, if (held == 1) "" else "s" });
-        } else ui.textWrapped("Holds still: all atoms alike. Where the structure has changed shape so much that several orientations fit about as well, it keeps the one nearest the last, so the view doesn't swing. Select a part that stays rigid before switching it on to hold that still instead.", .{});
+            ui.textWrapped("Holding: {d} selected atom{s}.", .{ held, if (held == 1) "" else "s" });
+        } else ui.textWrapped("Holding: all atoms. Select a rigid group before enabling to lock onto that instead.", .{});
     }
     c.igEndDisabled();
     c.igSameLine(0, -1);
     if (c.igButton("+ Data", ui.v2(0, 0))) data_mod.togglePanel(app);
-    ui.tooltip("Plot data from other files: PLUMED, MD logs, or any file with named variables. Files can be dropped on the window, too.");
+    ui.tooltip("Plot data from PLUMED, MD logs, or any tabular file with named columns (or drop files onto the window).");
     c.igSameLine(0, -1);
     if (c.igButton("Find", ui.v2(0, 0))) App.find_mod.togglePanel(app);
     ui.tooltip("Find frames matching a Python expression (Ctrl+F). Step with ] / F3 and [ / Shift+F3.");

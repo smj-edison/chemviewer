@@ -948,8 +948,8 @@ pub fn drawLane(
             const status: []const u8 = switch (v.state) {
                 .pending => if (app.console.init_error != null) "waiting for Python" else "waiting for data...",
                 .scanning => std.fmt.bufPrint(&pbuf, "scanning {d}%...", .{if (n > 0) v.scanned * 100 / n else 0}) catch "scanning...",
-                .failed => |msg| lanes.cut(msg orelse "Scan failed", 120),
-                .cancelled => "cancelled",
+                .failed => |msg| lanes.cut(msg orelse "scan failed", 120),
+                .cancelled => "stopped",
                 .done => "no values",
             };
             const label = ui.printZ(&buf, "{s}  {s}", .{ short_name, status }) catch "";
@@ -981,8 +981,8 @@ pub fn drawLane(
         const status: []const u8 = switch (v.state) {
             .pending => "",
             .scanning => std.fmt.bufPrint(&status_buf, "  scanning {d}%", .{if (n > 0) v.scanned * 100 / n else 0}) catch "",
-            .failed => |msg| std.fmt.bufPrint(&status_buf, "  error: {s}", .{lanes.cut(msg orelse "Scan failed", 100)}) catch "",
-            .cancelled => "  cancelled",
+            .failed => |msg| std.fmt.bufPrint(&status_buf, "  error: {s}", .{lanes.cut(msg orelse "scan failed", 100)}) catch "",
+            .cancelled => "  stopped",
             .done => "",
         };
         const label = ui.printZ(&buf, "{s}{s}{s}{s}{s}{s}", .{
@@ -1054,7 +1054,7 @@ pub fn dataPanelSection(app: *App) void {
         ui.wordSelectCallback,
         null,
     );
-    ui.tooltip("Python expression per frame: d(i,j), a(i,j,k), t(i,j,k,l), energy, frame, data(\"file\", \"col\"), plus Console globals.");
+    ui.tooltip("Python expression per frame: d(i, j), a(i, j, k), t(i, j, k, l), energy, frame, data(\"source\", \"variable\"), plus Console globals.");
 
     c.igSetNextItemWidth(-1);
     const name_enter = c.igInputTextWithHint(
@@ -1091,7 +1091,7 @@ pub fn dataPanelSection(app: *App) void {
         const expr = std.mem.trim(u8, std.mem.sliceTo(&s.expr_buf, 0), " \t\r\n");
         const name = std.mem.trim(u8, std.mem.sliceTo(&s.name_buf, 0), " \t\r\n");
         if (expr.len == 0) {
-            s.setInputError(app.gpa, "Enter a Python expression first.");
+            s.setInputError(app.gpa, "Enter a Python expression first");
         } else {
             const cmd: cv.commands.Command = .{ .add_variable = .{
                 .expr = expr,
@@ -1144,12 +1144,12 @@ pub fn dataPanelSection(app: *App) void {
                 var tip_buf: [256]u8 = undefined;
                 ui.tooltip(ui.printZ(&tip_buf, "Expression: {s}", .{lanes.cut(e, 200)}) catch "");
             },
-            .callable => ui.tooltip("Python callable (session-only)"),
+            .callable => ui.tooltip("Python callable (session-only)."),
         }
         if (v.has_lane) {
             c.igSameLine(0, fs);
             var dots = v.points;
-            if (c.igCheckbox("dots##switch", &dots)) {
+            if (c.igCheckbox("Dots##switch", &dots)) {
                 dispatch_mod.ui(app, .{ .variable_dots = .{ .name = v.name, .on = dots } });
             }
         }
