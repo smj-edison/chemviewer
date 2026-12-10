@@ -494,7 +494,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (args.screenshot == null) break;
         };
         const idle = !app.playing and app.saving == null and !app.data.reading() and !app.computed.anyScanning(io) and !app.find.isScanning() and !app.consoleBusy() and app.isSettled() and startup.phase == .done;
-        var wait_ms: i32 = if (app.messages.fading(app.seconds())) 16 else 100;
+        var wait_ms: i32 = if (app.animating()) 16 else 100;
         // Not past the next event of a replay, as the user's wasn't.
         if (player) |*p| if (replay_from) |from| {
             const until = p.untilNext(@intCast(@max(@divTrunc(from.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds, 1000), 0)));

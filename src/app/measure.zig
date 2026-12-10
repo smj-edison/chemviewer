@@ -340,6 +340,42 @@ fn atomCircle(app: *App, proj: App.ScreenProjector, p: cv.math.Vec3, z: u8, col:
     c.ImDrawList_AddCircle(c.igGetBackgroundDrawList_Nil(), at, r + 2, col, 0, 2, 0);
 }
 
+/// Subtle ring + crosshair drawn at `camera.target` while orbiting, panning, or
+/// recentering the pivot, fading smoothly after release.
+pub fn pivotCue(app: *const App) void {
+    const alpha = app.pivotAlpha(app.seconds());
+    if (alpha <= 0) return;
+    const at = app.screenProjector().toScreen(app.camera.target) orelse return;
+    const dl = c.igGetBackgroundDrawList_Nil();
+    const fs = c.igGetFontSize();
+    const r = fs * 0.45;
+    const tick_in = r + 1.5;
+    const tick_out = r + fs * 0.35;
+    const ac = app.style.theme.accent();
+    const fg = ui.rgba(ac[0], ac[1], ac[2], 0.8 * alpha);
+    const halo = if (app.style.theme == .dark)
+        ui.rgba(0, 0, 0, 0.45 * alpha)
+    else
+        ui.rgba(1, 1, 1, 0.65 * alpha);
+    const dirs = [_][2]f32{ .{ 1, 0 }, .{ -1, 0 }, .{ 0, 1 }, .{ 0, -1 } };
+    // Halo pass for contrast over both bright and dark atoms/backdrops.
+    c.ImDrawList_AddCircle(dl, at, r, halo, 24, 3.5, 0);
+    for (dirs) |d| {
+        const p0 = ui.v2(at.x + d[0] * tick_in, at.y + d[1] * tick_in);
+        const p1 = ui.v2(at.x + d[0] * tick_out, at.y + d[1] * tick_out);
+        c.ImDrawList_AddLine(dl, p0, p1, halo, 3.5, 0);
+    }
+    c.ImDrawList_AddCircleFilled(dl, at, 3.0, halo, 12);
+    // Crisp accent pass.
+    c.ImDrawList_AddCircle(dl, at, r, fg, 24, 1.5, 0);
+    for (dirs) |d| {
+        const p0 = ui.v2(at.x + d[0] * tick_in, at.y + d[1] * tick_in);
+        const p1 = ui.v2(at.x + d[0] * tick_out, at.y + d[1] * tick_out);
+        c.ImDrawList_AddLine(dl, p0, p1, fg, 1.5, 0);
+    }
+    c.ImDrawList_AddCircleFilled(dl, at, 1.8, fg, 12);
+}
+
 /// Where the hint was drawn shortened (null = it fitted), and for how many
 /// selected atoms.
 var short_hint: ?[2]c.ImVec2_c = null;

@@ -270,11 +270,14 @@ something is picked up.
   so startup fitting sees the real panel rectangles recorded by `drawUi()`.*
 - [x] Fit to view seems broken, isn't accounting for timeline position.
   *Done 2026-12-10: `fit_room.of` previously skipped any panel crossing both viewport midpoints, which dropped tall timelines (>= 50% height, including default 4+ lane layouts or dragged timelines). Edge-anchored panels spanning the centre now still bound their side, and `least` was lowered to `0.15` for accurate framing.*
-- [ ] Panning also feels a bit off, but tbh it does with most editors. Is there an algorithm
+- [x] Panning also feels a bit off, but tbh it does with most editors. Is there an algorithm
   that implements panning particularly nicely? Or maybe to communicate to the user where
   it's rotating around? Also, dragging the timeline up should also pan up to readjust the viewport.
   Same goes for the other windows.
-  *Partial 2026-12-10: live viewport shifting (`App.trackPanelRoom`) now adjusts `camera.shift` in lockstep when dragging the timeline or opening/closing/moving/resizing any panel. Panning feel and rotation-pivot cue remain open for design input.*
+  *Done 2026-12-10: live viewport shifting (`App.trackPanelRoom`) tracks timeline/panel drags and toggles;
+  grab-point panning (`Camera.panAtDepth`) locks the grabbed atom/bond depth 1:1 to the cursor;
+  a subtle fading pivot crosshair (`measure.pivotCue`) shows `camera.target` while orbiting/panning/recentering;
+  double-clicking an atom smoothly glides the rotation pivot onto it without changing zoom.*
 - [x] Shrinking should stop if there's no more room, not scroll more at the bottom.
   *Done 2026-12-10: clamped drag-scroll tracking (`layout.dragScroll`) to the dragged slot's actual clamped height so shrinking stops scrolling once `Slot.least` is reached; single-plot panel shrink stops at `Slot.least` without scrolling; disabled child scrollbars when content fits.*
 - [x] Windows build is broken. (Shouldn't you test it under wine with Zig's builtin wine support?)

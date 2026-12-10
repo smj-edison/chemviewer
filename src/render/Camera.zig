@@ -85,15 +85,22 @@ pub fn dragZoom(c: *Camera, dy: f32) void {
     c.distance = std.math.clamp(c.distance, 0.5, 1e5);
 }
 
-/// Pan by a drag of (dx, dy) pixels given the viewport height.
-pub fn pan(c: *Camera, dx: f32, dy: f32, viewport_h: f32) void {
-    const world_per_px = 2 * c.distance * @tan(c.fovy / 2) / @max(viewport_h, 1);
+/// Pan by a drag of (dx, dy) pixels so a point at view-space `depth` moves
+/// 1:1 with the cursor.
+pub fn panAtDepth(c: *Camera, dx: f32, dy: f32, viewport_h: f32, depth: f32) void {
+    const d = @max(depth, 0.05);
+    const world_per_px = 2 * d * @tan(c.fovy / 2) / @max(viewport_h, 1);
     // Screen axes expressed in world space = rows of the rotation matrix.
     const r = c.rotation.toMat3().transpose();
     const right = r.column(0);
     const up = r.column(1);
     c.target -= right * math.splat(dx * world_per_px);
     c.target += up * math.splat(dy * world_per_px);
+}
+
+/// Pan by a drag of (dx, dy) pixels at the target's depth.
+pub fn pan(c: *Camera, dx: f32, dy: f32, viewport_h: f32) void {
+    c.panAtDepth(dx, dy, viewport_h, c.distance);
 }
 
 pub fn zoom(c: *Camera, wheel: f32) void {
@@ -191,4 +198,31 @@ test "the target is drawn where the shift says, whichever way it is turned or ho
             cam.zoom(2);
         }
     }
+}
+
+test "panAtDepth keeps a grabbed 3D point glued 1:1 to the cursor" {
+    var cam: Camera = .{ .target = .{ 0.5, -1, 0.2 }, .distance = 18, .shift = .{ 0.25, 0.15 } };
+    cam.orbit(75, -35);
+    cam.roll(20);
+    const w: f32 = 1400;
+    const h: f32 = 900;
+    // A point significantly closer than `cam.distance` and off-centre.
+    const grab: Vec3 = .{ 2.2, 1.5, 5.0 };
+    const project = struct {
+        fn f(c: Camera, p: Vec3, ww: f32, hh: f32) [2]f32 {
+            const vp = c.projection(ww / hh, 20).mul(c.view());
+            var clip: [4]f32 = undefined;
+            for (0..4) |row| clip[row] = vp.m[0][row] * p[0] + vp.m[1][row] * p[1] + vp.m[2][row] * p[2] + vp.m[3][row];
+            return .{ (clip[0] / clip[3] + 1) * 0.5 * ww, (1 - clip[1] / clip[3]) * 0.5 * hh };
+        }
+    }.f;
+    const before = project(cam, grab, w, h);
+    const depth = -cam.view().transformPoint(grab)[2];
+    try std.testing.expect(@abs(depth - cam.distance) > 2.0);
+    const dx: f32 = 135;
+    const dy: f32 = -62;
+    cam.panAtDepth(dx, dy, h, depth);
+    const after = project(cam, grab, w, h);
+    try std.testing.expectApproxEqAbs(before[0] + dx, after[0], 1e-2);
+    try std.testing.expectApproxEqAbs(before[1] + dy, after[1], 1e-2);
 }

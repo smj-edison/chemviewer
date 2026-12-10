@@ -139,6 +139,15 @@ covered_len: usize = 0,
 /// Last free-viewport centre (in `Camera.shift` units) seen after `drawUi`, so
 /// dragging the timeline or moving/toggling panels shifts the view along with it.
 last_room_center: ?[2]f32 = null,
+/// View-space depth locked at the start of a pan drag so the grabbed point
+/// tracks the cursor 1:1.
+pan_depth: ?f32 = null,
+/// Smoothly glides `camera.target` to a double-clicked atom without changing zoom.
+pivot_anim: ?PivotAnim = null,
+/// Timestamp (`seconds()`) when the rotation pivot cue was last shown.
+pivot_shown_at: ?f64 = null,
+/// True while an orbit, pan, or roll drag is actively held.
+pivot_held: bool = false,
 frame_times: cv.frame_times.FrameTimes = .{},
 
 /// Path delivered by the (possibly off-thread) SDL file dialog callback.
@@ -285,6 +294,10 @@ pub fn closeDocument(app: *App) void {
     if (d.reaction_path) |*p| p.deinit(app.gpa);
     app.doc = null;
     app.last_room_center = null;
+    app.pan_depth = null;
+    app.pivot_anim = null;
+    app.pivot_shown_at = null;
+    app.pivot_held = false;
     app.unlockRotation();
 }
 
@@ -640,12 +653,86 @@ pub fn update(app: *App) void {
     find_mod.update(app);
 
     const d = &(app.doc orelse return);
+    const now = app.seconds();
+    app.stepPivotAnim(now);
+    if (!app.pivot_held and app.pivot_shown_at != null and app.pivotAlpha(now) <= 0) app.pivot_shown_at = null;
     app.advancePlayback();
     d.stream.request(d.current);
     app.pullFrame();
     app.reportFailures(d);
     app.updateNextFrame();
     app.refreshScene();
+}
+
+const PivotAnim = struct {
+    from: Vec3,
+    to: Vec3,
+    started: f64,
+    const duration: f64 = 0.18;
+};
+
+pub const pivot_hold_seconds: f64 = 0.15;
+pub const pivot_fade_seconds: f64 = 0.45;
+
+/// True when any short visual fade or camera glide needs ~60 fps redraws while idle.
+pub fn animating(app: *const App) bool {
+    const now = app.seconds();
+    return app.messages.fading(now) or app.pivot_anim != null or (!app.pivot_held and app.pivotAlpha(now) > 0);
+}
+
+/// Opacity in [0, 1] of the rotation-pivot crosshair at `now` seconds.
+pub fn pivotAlpha(app: *const App, now: f64) f32 {
+    if (app.doc == null) return 0;
+    if (app.pivot_held) return 1;
+    const shown = app.pivot_shown_at orelse return 0;
+    const age = now - shown;
+    if (age < pivot_hold_seconds) return 1;
+    const u = (age - pivot_hold_seconds) / pivot_fade_seconds;
+    if (u >= 1) return 0;
+    const t: f32 = @floatCast(1 - u);
+    return t * t * (3 - 2 * t);
+}
+
+fn showPivot(app: *App, held: bool) void {
+    app.pivot_shown_at = app.seconds();
+    if (held) app.pivot_held = true;
+}
+
+fn stepPivotAnim(app: *App, now: f64) void {
+    const a = app.pivot_anim orelse return;
+    if (now >= a.started + PivotAnim.duration) {
+        app.camera.target = a.to;
+        app.pivot_shown_at = now;
+        app.pivot_anim = null;
+        return;
+    }
+    const u = std.math.clamp((now - a.started) / PivotAnim.duration, 0, 1);
+    const inv = 1 - u;
+    const ease: f32 = @floatCast(1 - inv * inv * inv);
+    app.camera.target = a.from + (a.to - a.from) * cv.math.splat(ease);
+    app.pivot_shown_at = now;
+}
+
+fn focusPivot(app: *App, target: Vec3, now: f64) void {
+    if (cv.math.length(target - app.camera.target) < 1e-4) {
+        app.camera.target = target;
+        app.pivot_anim = null;
+    } else {
+        app.pivot_anim = .{ .from = app.camera.target, .to = target, .started = now };
+    }
+    app.pivot_shown_at = now;
+    app.pivot_held = false;
+}
+
+fn pickPanDepth(app: *App, x: f32, y: f32) f32 {
+    if (app.hitAt(x, y)) |h| {
+        const ws = app.windowSize();
+        const r = app.camera.ray(2 * x / ws[0] - 1, 1 - 2 * y / ws[1], ws[0] / ws[1]);
+        const p = r.origin + r.dir * cv.math.splat(h.t);
+        const depth = -app.camera.view().transformPoint(p)[2];
+        if (depth > 0.05) return depth;
+    }
+    return app.camera.distance;
 }
 
 /// The frames of a diff overlay: told apart with any colour vision, and not
@@ -836,6 +923,7 @@ fn fitIfAsked(app: *App) void {
 pub fn fitCamera(app: *App) void {
     const s = app.boundingSphere() orelse return;
     const r = app.room();
+    app.pivot_anim = null;
     app.camera.fit(s.center, s.radius, r);
     if (app.covered_len > 0) app.last_room_center = r.center;
 }
@@ -852,6 +940,7 @@ pub fn fitSelection(app: *App) void {
     const pos = app.drawnPositions() orelse return;
     const f = app.doc.?.display.real.frame orelse return;
     const r = app.room();
+    app.pivot_anim = null;
     if (sel.len == 0) {
         app.camera.fit(all.center, all.radius, r);
         if (app.covered_len > 0) app.last_room_center = r.center;
@@ -1045,6 +1134,7 @@ fn followRotationLock(app: *App) void {
     };
     if (app.rotation_lock) |*l| {
         if (l.follow(pos, numbering)) |m| {
+            app.pivot_anim = null;
             app.camera.followRigid(m.rot, m.from, m.to);
             app.lock_followed = now;
             if (app.diff) |*df| {
@@ -1083,6 +1173,11 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
             if ((mods0 & c.SDL_KMOD_ALT) != 0 and app.drag == null) {
                 return app.altPress(ev.button.button, (mods0 & c.SDL_KMOD_SHIFT) != 0, ev.button.x, ev.button.y);
             }
+            if (ev.button.button == c.SDL_BUTTON_MIDDLE or ev.button.button == c.SDL_BUTTON_RIGHT or
+                (ev.button.button == c.SDL_BUTTON_LEFT and (mods0 & c.SDL_KMOD_CTRL) == 0))
+            {
+                app.pan_depth = app.pickPanDepth(ev.button.x, ev.button.y);
+            }
             if (ev.button.button != c.SDL_BUTTON_LEFT) return;
             app.press = .{ .moved = 0 };
             const mods = c.SDL_GetModState();
@@ -1093,9 +1188,17 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 app.lasso_points.append(app.gpa, .{ .x = ev.button.x, .y = ev.button.y }) catch {};
             }
         },
-        c.SDL_EVENT_WINDOW_FOCUS_LOST => if (app.fine_scrub != null) app.endFineScrub(),
+        c.SDL_EVENT_WINDOW_FOCUS_LOST => {
+            if (app.fine_scrub != null) app.endFineScrub();
+            app.pan_depth = null;
+            app.pivot_held = false;
+        },
         c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_MAXIMIZED, c.SDL_EVENT_WINDOW_RESTORED => app.rememberWindow(),
         c.SDL_EVENT_MOUSE_BUTTON_UP => {
+            if (ev.button.button == c.SDL_BUTTON_LEFT or ev.button.button == c.SDL_BUTTON_MIDDLE or ev.button.button == c.SDL_BUTTON_RIGHT) {
+                app.pan_depth = null;
+                app.pivot_held = false;
+            }
             if (app.fine_scrub != null) {
                 if (ev.button.button == c.SDL_BUTTON_RIGHT) {
                     // Pressed and let go where it was: a right click, for the timeline's menu.
@@ -1155,16 +1258,31 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
             const right = (m.state & c.SDL_BUTTON_RMASK) != 0;
             const middle = (m.state & c.SDL_BUTTON_MMASK) != 0;
             if (middle or (shift and (left or right))) {
+                const depth = app.pan_depth orelse blk: {
+                    const d = app.pickPanDepth(m.x - m.xrel, m.y - m.yrel);
+                    app.pan_depth = d;
+                    break :blk d;
+                };
+                app.pivot_anim = null;
                 var h: c_int = 0;
                 _ = c.SDL_GetWindowSize(app.window, null, &h);
-                app.camera.pan(m.xrel, m.yrel, @floatFromInt(h));
-                dispatch_mod.echo(app, .{ .pan = .{ .dx = m.xrel, .dy = m.yrel } }, true);
+                app.camera.panAtDepth(m.xrel, m.yrel, @floatFromInt(h), depth);
+                app.showPivot(true);
+                const k = if (app.camera.distance > 0) depth / app.camera.distance else 1;
+                dispatch_mod.echo(app, .{ .pan = .{ .dx = m.xrel * k, .dy = m.yrel * k } }, true);
             } else if (left) {
+                app.pan_depth = null;
                 app.camera.orbit(m.xrel, m.yrel);
+                if (app.press == null or app.press.?.moved >= 5) app.showPivot(true);
                 dispatch_mod.echo(app, .{ .orbit = .{ .dx = m.xrel, .dy = m.yrel } }, true);
             } else if (right) {
+                app.pan_depth = null;
                 app.camera.roll(m.xrel);
                 app.camera.dragZoom(m.yrel);
+                app.showPivot(true);
+            } else {
+                app.pan_depth = null;
+                app.pivot_held = false;
             }
         },
         c.SDL_EVENT_MOUSE_WHEEL => {
@@ -1579,9 +1697,9 @@ fn hitAt(app: *App, x: f32, y: f32) ?Hit {
 }
 
 /// A click toggles the atom under the cursor, or clears the selection on
-/// empty space. `clicks` is SDL's click count: bonds aren't selectable, and
-/// their only action is a double click, which cuts or restores them. A double
-/// click on an atom changes nothing beyond the first click.
+/// empty space. `clicks` is SDL's click count: a double click on an atom
+/// centres the rotation pivot on it (without changing zoom); a double click on
+/// a bond cuts or restores it.
 pub fn clickAt(app: *App, x: f32, y: f32, clicks: u8) void {
     const h = app.hitAt(x, y) orelse return dispatch_mod.ui(app, .{ .clear_selection = .{} });
     switch (h.target) {
@@ -1590,6 +1708,8 @@ pub fn clickAt(app: *App, x: f32, y: f32, clicks: u8) void {
             defer app.endGesture(&before);
             app.toggleSelect(atom);
             app.echoSelection();
+        } else if (clicks == 2) {
+            if (app.drawnPositions()) |pos| if (atom < pos.len) app.focusPivot(pos[atom], app.seconds());
         },
         .bond => |pair| if (clicks == 2) dispatch_mod.ui(app, .{ .cut_bond = .{ .i = .fromZero(pair[0]), .j = .fromZero(pair[1]) } }),
     }
@@ -2512,6 +2632,7 @@ pub fn drawUi(app: *App) void {
     measure.atomLabels(app);
     measure.overlay(app);
     measure.hoverOutline(app);
+    measure.pivotCue(app);
     app.drawLasso();
     app.menuBar();
     plot_mod.applyDrag(app);
@@ -2832,8 +2953,9 @@ const help = .{
         .{ "Left drag", "rotate" },
         .{ "Right drag left/right", "rotate about the viewing axis" },
         .{ "Right drag up/down", "zoom (up = closer)" },
-        .{ "Middle drag, or Shift + left or right drag", "translate" },
+        .{ "Middle drag, or Shift + left or right drag", "translate (keeps grabbed point under cursor)" },
         .{ "Wheel", "zoom" },
+        .{ "Double-click an atom", "centre rotation pivot on it" },
         .{ "F", "fit the selection, or everything" },
         .{ "`", "show / hide the Python Console" },
         .{ "F12", "frame rate and times" },
@@ -8666,4 +8788,52 @@ test "dragging the timeline or opening panels shifts the camera live and returns
     t.app.trackPanelRoomForSize(ws);
     try std.testing.expectApproxEqAbs(shift0[0], t.app.camera.shift[0], 1e-5);
     try std.testing.expectApproxEqAbs(shift0[1], t.app.camera.shift[1], 1e-5);
+}
+
+test "double-click atom glides pivot without changing zoom, pivot cue fades, and pan depth matches hit" {
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    try t.settle();
+    t.app.fitCamera();
+    const dist_before = t.app.camera.distance;
+    const rot_before = t.app.camera.rotation;
+
+    // Project atom 2 (at z = 2, off-centre from target at z = 1).
+    const pos = t.app.drawnPositions().?;
+    const at = t.app.screenProjector().toScreen(pos[2]).?;
+    // Grab-point pan depth on atom 2 is closer than `camera.distance` (atom 2 is in front of target z=1).
+    const atom_depth = t.app.pickPanDepth(at.x, at.y);
+    try expect(atom_depth < t.app.camera.distance - 0.5);
+    // Empty space falls back to `camera.distance`.
+    try std.testing.expectApproxEqAbs(t.app.camera.distance, t.app.pickPanDepth(0, 0), 1e-4);
+
+    // Double-click atom 2: starts smooth pivot glide without altering zoom or rotation.
+    t.app.clickAt(at.x, at.y, 2);
+    try expect(t.app.pivot_anim != null);
+    const t0 = t.app.pivot_anim.?.started;
+    try std.testing.expectEqual(dist_before, t.app.camera.distance);
+    try std.testing.expectEqual(rot_before, t.app.camera.rotation);
+    try std.testing.expectEqual(@as(f32, 1), t.app.pivotAlpha(t0));
+
+    // Halfway through the glide, target is strictly between start and atom 2.
+    t.app.stepPivotAnim(t0 + PivotAnim.duration * 0.5);
+    try expect(t.app.pivot_anim != null);
+    try expect(cv.math.length(t.app.camera.target - pos[2]) > 0.05);
+
+    // At the end of the glide, target arrives cleanly at pos[2].
+    const t_done = t0 + PivotAnim.duration;
+    t.app.stepPivotAnim(t_done);
+    try expect(t.app.pivot_anim == null);
+    try expect(cv.math.length(t.app.camera.target - pos[2]) < 1e-5);
+    try std.testing.expectEqual(dist_before, t.app.camera.distance);
+
+    // Pivot cue holds briefly, fades smoothly, then reaches zero.
+    try std.testing.expectEqual(@as(f32, 1), t.app.pivotAlpha(t_done + pivot_hold_seconds * 0.5));
+    const mid_fade = t.app.pivotAlpha(t_done + pivot_hold_seconds + pivot_fade_seconds * 0.5);
+    try expect(mid_fade > 0.1 and mid_fade < 0.9);
+    try std.testing.expectEqual(@as(f32, 0), t.app.pivotAlpha(t_done + pivot_hold_seconds + pivot_fade_seconds + 0.01));
+
+    // Holding a drag keeps the cue visible regardless of timestamp.
+    t.app.pivot_held = true;
+    try std.testing.expectEqual(@as(f32, 1), t.app.pivotAlpha(t_done + 100));
 }
