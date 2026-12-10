@@ -7285,12 +7285,12 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         // Compare d(1,2) vs ref_d[frame - 1], a(1,2,3) vs ref_a[frame - 1], t(1,2,3,4) vs ref_t[frame - 1] inside Python!
         var diff_col: ScalarCollect = .{ .gpa = TestApp.gpa };
         defer diff_col.deinit();
-        var out = rt.scanScalar(
-            &snap,
-            .{ .expr = "abs(d(1, 2) - ref_d[frame - 1]) + abs(a(1, 2, 3) - ref_a[frame - 1]) + abs(t(1, 2, 3, 4) - ref_t[frame - 1])" },
-            .{ .chunk_size = 2 },
-            .{ .ctx = &diff_col, .on_chunk = ScalarCollect.onChunk },
-        );
+        var out = rt.eval(.{ .scan_scalar = .{
+            .snapshot = &snap,
+            .target = .{ .expr = "abs(d(1, 2) - ref_d[frame - 1]) + abs(a(1, 2, 3) - ref_a[frame - 1]) + abs(t(1, 2, 3, 4) - ref_t[frame - 1])" },
+            .opts = .{ .chunk_size = 2 },
+            .sink = .{ .ctx = &diff_col, .on_chunk = ScalarCollect.onChunk },
+        } }).scan;
         defer out.deinit(TestApp.gpa);
         try expectEqual(scan.ScanOutcome.done, out);
         try expectEqual(@as(usize, 4), diff_col.vals.items.len);
@@ -7302,12 +7302,12 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         // Verify zero_indexed parity with cv.zero_indexed().distance(0, 1, frame=k).
         var z_col: ScalarCollect = .{ .gpa = TestApp.gpa };
         defer z_col.deinit();
-        var z_out = rt.scanScalar(
-            &snap,
-            .{ .expr = "abs(d(0, 1) - ref_d0[frame])" },
-            .{ .zero_indexed = true },
-            .{ .ctx = &z_col, .on_chunk = ScalarCollect.onChunk },
-        );
+        var z_out = rt.eval(.{ .scan_scalar = .{
+            .snapshot = &snap,
+            .target = .{ .expr = "abs(d(0, 1) - ref_d0[frame])" },
+            .opts = .{ .zero_indexed = true },
+            .sink = .{ .ctx = &z_col, .on_chunk = ScalarCollect.onChunk },
+        } }).scan;
         defer z_out.deinit(TestApp.gpa);
         try expectEqual(scan.ScanOutcome.done, z_out);
         for (z_col.vals.items) |e| try std.testing.expectApproxEqAbs(@as(f64, 0.0), e, 1e-12);
@@ -7325,7 +7325,7 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         }
         var fn_col: ScalarCollect = .{ .gpa = TestApp.gpa };
         defer fn_col.deinit();
-        var fn_out = rt.scanScalar(&snap, .{ .callable = py_fn }, .{}, .{ .ctx = &fn_col, .on_chunk = ScalarCollect.onChunk });
+        var fn_out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .callable = py_fn }, .sink = .{ .ctx = &fn_col, .on_chunk = ScalarCollect.onChunk } } }).scan;
         defer fn_out.deinit(TestApp.gpa);
         try expectEqual(scan.ScanOutcome.done, fn_out);
         // Frame 0: 1.5*2.5 + 10 = 13.75; Frame 1: 2.0*2.5 + 20 = 25.0; Frame 2: 2.5*2.5 + 30 = 36.25; Frame 3: 3.0*2.5 + 40 = 47.5
@@ -7342,22 +7342,22 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         var single = try scan.ScanSnapshot.captureSingleFrame(TestApp.gpa, data_mod.docPath(&t.app), doc.source, 1, &t.app.session, t.app.data.sources.items);
         defer single.deinit(TestApp.gpa);
 
-        var r_dist = rt.evalScalarFrame(&single, .{ .expr = "d(1, 2)" }, 1, false);
+        var r_dist = rt.eval(.{ .scalar_frame = .{ .snapshot = &single, .target = .{ .expr = "d(1, 2)" }, .frame_index = 1 } }).scalar;
         defer r_dist.deinit(TestApp.gpa);
         try std.testing.expectApproxEqAbs(@as(f64, 4.2), r_dist.ok.value, 1e-5);
         try expect(!r_dist.ok.stale);
 
-        var r_energy = rt.evalScalarFrame(&single, .{ .expr = "energy" }, 1, false);
+        var r_energy = rt.eval(.{ .scalar_frame = .{ .snapshot = &single, .target = .{ .expr = "energy" }, .frame_index = 1 } }).scalar;
         defer r_energy.deinit(TestApp.gpa);
         try std.testing.expectApproxEqAbs(@as(f64, -9.25), r_energy.ok.value, 1e-9);
         try expect(r_energy.ok.stale);
 
-        var r_data = rt.evalScalarFrame(&single, .{ .expr = "data('COLVAR', 'cv1')" }, 1, false);
+        var r_data = rt.eval(.{ .scalar_frame = .{ .snapshot = &single, .target = .{ .expr = "data('COLVAR', 'cv1')" }, .frame_index = 1 } }).scalar;
         defer r_data.deinit(TestApp.gpa);
         try std.testing.expectApproxEqAbs(@as(f64, 20.0), r_data.ok.value, 1e-9);
         try expect(r_data.ok.stale);
 
-        var r_find = rt.evalBoolFrame(&single, .{ .expr = "d(1, 2) > 4.0" }, 1, false);
+        var r_find = rt.eval(.{ .bool_frame = .{ .snapshot = &single, .target = .{ .expr = "d(1, 2) > 4.0" }, .frame_index = 1 } }).bool_;
         defer r_find.deinit(TestApp.gpa);
         try expectEqual(scan.BoolSample{ .matched = true, .stale = false }, r_find.ok);
     }
@@ -7368,12 +7368,12 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         var single = try scan.ScanSnapshot.captureSingleFrame(TestApp.gpa, data_mod.docPath(&t.app), doc.source, 1, &t.app.session, t.app.data.sources.items);
         defer single.deinit(TestApp.gpa);
 
-        var r_dist = rt.evalScalarFrame(&single, .{ .expr = "d(1, 2)" }, 1, false);
+        var r_dist = rt.eval(.{ .scalar_frame = .{ .snapshot = &single, .target = .{ .expr = "d(1, 2)" }, .frame_index = 1 } }).scalar;
         defer r_dist.deinit(TestApp.gpa);
         try std.testing.expectApproxEqAbs(@as(f64, 2.0), r_dist.ok.value, 1e-6);
         try expect(!r_dist.ok.stale);
 
-        var r_energy = rt.evalScalarFrame(&single, .{ .expr = "energy" }, 1, false);
+        var r_energy = rt.eval(.{ .scalar_frame = .{ .snapshot = &single, .target = .{ .expr = "energy" }, .frame_index = 1 } }).scalar;
         defer r_energy.deinit(TestApp.gpa);
         try std.testing.expectApproxEqAbs(@as(f64, -9.25), r_energy.ok.value, 1e-9);
         try expect(!r_energy.ok.stale);
@@ -7385,7 +7385,7 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         var snap = try scan.ScanSnapshot.capture(TestApp.gpa, data_mod.docPath(&t.app), doc.source, &t.app.session, t.app.data.sources.items);
         defer snap.deinit(TestApp.gpa);
 
-        var r_energy = rt.evalScalarFrame(&snap, .{ .expr = "energy" }, 1, false);
+        var r_energy = rt.eval(.{ .scalar_frame = .{ .snapshot = &snap, .target = .{ .expr = "energy" }, .frame_index = 1 } }).scalar;
         defer r_energy.deinit(TestApp.gpa);
         try expect(!r_energy.ok.stale);
 
@@ -7403,12 +7403,11 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         };
         var bcol: BoolCollect = .{ .gpa = TestApp.gpa };
         defer bcol.deinit();
-        var bout = rt.scanBool(
-            &snap,
-            .{ .expr = "None if frame == 1 else (float('nan') if frame == 2 else (float('inf') if frame == 3 else True))" },
-            .{},
-            .{ .ctx = &bcol, .on_chunk = BoolCollect.onChunk },
-        );
+        var bout = rt.eval(.{ .scan_bool = .{
+            .snapshot = &snap,
+            .target = .{ .expr = "None if frame == 1 else (float('nan') if frame == 2 else (float('inf') if frame == 3 else True))" },
+            .sink = .{ .ctx = &bcol, .on_chunk = BoolCollect.onChunk },
+        } }).scan;
         defer bout.deinit(TestApp.gpa);
         try expectEqual(scan.ScanOutcome.done, bout);
         try std.testing.expectEqualSlices(usize, &.{3}, bcol.matches.items);
@@ -7416,7 +7415,7 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         // Strict error abort with exact 1-based frame number.
         var err_col: ScalarCollect = .{ .gpa = TestApp.gpa };
         defer err_col.deinit();
-        var err_out = rt.scanScalar(&snap, .{ .expr = "d(1, 99) if frame == 3 else d(1, 2)" }, .{}, .{ .ctx = &err_col, .on_chunk = ScalarCollect.onChunk });
+        var err_out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "d(1, 99) if frame == 3 else d(1, 2)" }, .sink = .{ .ctx = &err_col, .on_chunk = ScalarCollect.onChunk } } }).scan;
         defer err_out.deinit(TestApp.gpa);
         try expect(err_out == .failed);
         try expectEqual(@as(?usize, 2), err_out.failed.frame_index);
@@ -7428,7 +7427,7 @@ test "D37 Ticket 02: TestApp + CPython worker scanner parity, Console globals, z
         var cancel = std.atomic.Value(bool).init(true);
         var cancel_col: ScalarCollect = .{ .gpa = TestApp.gpa };
         defer cancel_col.deinit();
-        var c_out = rt.scanScalar(&snap, .{ .expr = "1 / 0" }, .{ .cancel = &cancel }, .{ .ctx = &cancel_col, .on_chunk = ScalarCollect.onChunk });
+        var c_out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "1 / 0" }, .opts = .{ .cancel = &cancel }, .sink = .{ .ctx = &cancel_col, .on_chunk = ScalarCollect.onChunk } } }).scan;
         defer c_out.deinit(TestApp.gpa);
         try expectEqual(scan.ScanOutcome.cancelled, c_out);
         try expectEqual(@as(usize, 0), cancel_col.vals.items.len);

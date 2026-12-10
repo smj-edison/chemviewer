@@ -1296,7 +1296,7 @@ test "Slice 1: scalar expression evaluates d, a, t, energy, frame, lazy props wi
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "d(1, 2)" }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "d(1, 2)" }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectEqual(@as(usize, 2), col.values.items.len);
@@ -1310,7 +1310,7 @@ test "Slice 1: scalar expression evaluates d, a, t, energy, frame, lazy props wi
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "a(1, 2, 3) + t(1, 2, 3, 4)" }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "a(1, 2, 3) + t(1, 2, 3, 4)" }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectApproxEqAbs(@as(f64, 180.0), col.values.items[0], 1e-4);
@@ -1321,7 +1321,7 @@ test "Slice 1: scalar expression evaluates d, a, t, energy, frame, lazy props wi
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "d(0, 1) + frame * 10" }, .{ .zero_indexed = true }, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "d(0, 1) + frame * 10" }, .opts = .{ .zero_indexed = true }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectApproxEqAbs(@as(f64, 1.0), col.values.items[0], 1e-6);
@@ -1332,7 +1332,7 @@ test "Slice 1: scalar expression evaluates d, a, t, energy, frame, lazy props wi
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "d(0, 1)" }, .{ .zero_indexed = false }, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "d(0, 1)" }, .opts = .{ .zero_indexed = false }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expect(out == .failed);
         try testing.expectEqual(@as(?usize, 0), out.failed.frame_index);
@@ -1344,7 +1344,7 @@ test "Slice 1: scalar expression evaluates d, a, t, energy, frame, lazy props wi
         test_positions_built.store(0, .monotonic);
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "d(1, 2) + a(1, 2, 3) + t(1, 2, 3, 4)" }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "d(1, 2) + a(1, 2, 3) + t(1, 2, 3, 4)" }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         // Geometry helpers MUST NOT allocate Python positions lists!
@@ -1355,7 +1355,7 @@ test "Slice 1: scalar expression evaluates d, a, t, energy, frame, lazy props wi
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
         const expr = "positions[0][1] + numbers[0] + (cell[0][0] if cell is not None else 0) + (1 if pbc[0] and not pbc[2] else 0) + energy";
-        var out = rt.scanScalar(&snap, .{ .expr = expr }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = expr }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectEqual(@as(usize, 2), test_positions_built.load(.monotonic));
@@ -1438,7 +1438,7 @@ test "Slice 2: Console globals, precedence without mutation, comprehensions, cal
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "  scale(sum([d(1, i) for i in (2, 3)])) + energy  " }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "  scale(sum([d(1, i) for i in (2, 3)])) + energy  " }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         // Frame 0: d(1,2)=1, d(1,3)=3 -> sum=4 -> scale(4)=18 -> + (-5) = 13
@@ -1465,7 +1465,7 @@ test "Slice 2: Console globals, precedence without mutation, comprehensions, cal
 
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .callable = fn_obj }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .callable = fn_obj }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         // Frame 0: 1 + (-5) + 10 = 6; Frame 1: 2 + (-4) + 10 = 8
@@ -1591,7 +1591,7 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "d(1, 2)" }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "d(1, 2)" }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectApproxEqAbs(@as(f64, 1.0), col.values.items[0], 1e-6);
@@ -1604,7 +1604,7 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "d(1, 2) + energy" }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "d(1, 2) + energy" }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectApproxEqAbs(@as(f64, -9.0), col.values.items[0], 1e-6);
@@ -1615,11 +1615,11 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
 
     // 3. Short-circuit `and`: when `energy` is NOT evaluated on edited frame 1, `stale` stays false!
     {
-        var r_short = rt.evalBoolFrame(&snap, .{ .expr = "d(1, 2) < 2.0 and energy < 0" }, 1, false);
+        var r_short = rt.eval(.{ .bool_frame = .{ .snapshot = &snap, .target = .{ .expr = "d(1, 2) < 2.0 and energy < 0" }, .frame_index = 1 } }).bool_;
         defer r_short.deinit(gpa);
         try testing.expectEqual(BoolSample{ .matched = false, .stale = false }, r_short.ok);
 
-        var r_eval = rt.evalBoolFrame(&snap, .{ .expr = "d(1, 2) > 2.0 and energy < 0" }, 1, false);
+        var r_eval = rt.eval(.{ .bool_frame = .{ .snapshot = &snap, .target = .{ .expr = "d(1, 2) > 2.0 and energy < 0" }, .frame_index = 1 } }).bool_;
         defer r_eval.deinit(gpa);
         try testing.expectEqual(BoolSample{ .matched = true, .stale = true }, r_eval.ok);
     }
@@ -1628,7 +1628,7 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "data('COLVAR', 'cv1')" }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "data('COLVAR', 'cv1')" }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectApproxEqAbs(@as(f64, 100.0), col.values.items[0], 1e-6);
@@ -1641,7 +1641,7 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "data('sub/COLVAR', 'cv1')" }, .{}, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "data('sub/COLVAR', 'cv1')" }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expect(std.math.isNan(col.values.items[0]));
@@ -1654,7 +1654,7 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
     {
         const abs_expr = try std.fmt.allocPrint(gpa, "data('{s}', 'cv1')", .{ext_abs});
         defer gpa.free(abs_expr);
-        var r = rt.evalScalarFrame(&snap, .{ .expr = abs_expr }, 0, false);
+        var r = rt.eval(.{ .scalar_frame = .{ .snapshot = &snap, .target = .{ .expr = abs_expr }, .frame_index = 0 } }).scalar;
         defer r.deinit(gpa);
         try testing.expectApproxEqAbs(@as(f64, 100.0), r.ok.value, 1e-6);
     }
@@ -1663,7 +1663,7 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
         "data('COLVAR', 'no_such_var')",
         "data('', 'cv1')",
     }) |bad_expr| {
-        var r = rt.evalScalarFrame(&snap, .{ .expr = bad_expr }, 0, false);
+        var r = rt.eval(.{ .scalar_frame = .{ .snapshot = &snap, .target = .{ .expr = bad_expr }, .frame_index = 0 } }).scalar;
         defer r.deinit(gpa);
         try testing.expect(r == .failed);
         try testing.expect(std.mem.indexOf(u8, r.failed.message, "ValueError") != null);
@@ -1673,7 +1673,7 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
     {
         var unsaved = try ScanSnapshot.capture(gpa, null, &opened.source, &session, &sources);
         defer unsaved.deinit(gpa);
-        var r = rt.evalScalarFrame(&unsaved, .{ .expr = "data('COLVAR', 'cv1')" }, 0, false);
+        var r = rt.eval(.{ .scalar_frame = .{ .snapshot = &unsaved, .target = .{ .expr = "data('COLVAR', 'cv1')" }, .frame_index = 0 } }).scalar;
         defer r.deinit(gpa);
         try testing.expect(r == .failed);
         try testing.expect(std.mem.indexOf(u8, r.failed.message, "ValueError") != null);
@@ -1709,7 +1709,7 @@ test "Slice 4: bool scans, missing None/NaN/Inf, strict errors with frame number
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "d(1, 2" }, .{ .start_frame = 5, .end_frame = 5 }, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "d(1, 2" }, .opts = .{ .start_frame = 5, .end_frame = 5 }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expect(out == .failed);
         try testing.expectEqual(@as(?usize, null), out.failed.frame_index);
@@ -1721,7 +1721,7 @@ test "Slice 4: bool scans, missing None/NaN/Inf, strict errors with frame number
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
         const expr = "None if frame == 1 else (float('nan') if frame == 2 else (float('inf') if frame == 3 else (float('-inf') if frame == 4 else d(1, 2))))";
-        var out = rt.scanScalar(&snap, .{ .expr = expr }, .{ .chunk_size = 3 }, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = expr }, .opts = .{ .chunk_size = 3 }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectEqual(@as(usize, 4), col.chunks); // 3 + 3 + 3 + 1
@@ -1735,7 +1735,7 @@ test "Slice 4: bool scans, missing None/NaN/Inf, strict errors with frame number
         var bcol: BoolCollector = .{ .gpa = gpa };
         defer bcol.deinit();
         const expr = "None if frame == 3 else (float('nan') if frame == 4 else (float('inf') if frame == 5 else (d(1, 2) >= 6.0)))";
-        var out = rt.scanBool(&snap, .{ .expr = expr }, .{ .start_frame = 2, .end_frame = 8, .chunk_size = 3 }, bcol.sink());
+        var out = rt.eval(.{ .scan_bool = .{ .snapshot = &snap, .target = .{ .expr = expr }, .opts = .{ .start_frame = 2, .end_frame = 8, .chunk_size = 3 }, .sink = bcol.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.done, out);
         try testing.expectEqual(@as(usize, 2), bcol.chunks);
@@ -1748,7 +1748,7 @@ test "Slice 4: bool scans, missing None/NaN/Inf, strict errors with frame number
     {
         var col: ScalarCollector = .{ .gpa = gpa };
         defer col.deinit();
-        var out = rt.scanScalar(&snap, .{ .expr = "1.0 / (frame - 4)" }, .{ .chunk_size = 2 }, col.sink());
+        var out = rt.eval(.{ .scan_scalar = .{ .snapshot = &snap, .target = .{ .expr = "1.0 / (frame - 4)" }, .opts = .{ .chunk_size = 2 }, .sink = col.sink() } }).scan;
         defer out.deinit(gpa);
         try testing.expect(out == .failed);
         try testing.expectEqual(@as(?usize, 3), out.failed.frame_index); // 0-based 3 == 1-based frame 4
@@ -1772,12 +1772,12 @@ test "Slice 4: bool scans, missing None/NaN/Inf, strict errors with frame number
             }
         };
         var stopper: CancelAfterOne = .{};
-        var out = rt.scanScalar(
-            &snap,
-            .{ .expr = "d(1, 2)" },
-            .{ .chunk_size = 3, .cancel = &stopper.cancel },
-            .{ .ctx = &stopper, .on_chunk = CancelAfterOne.onChunk },
-        );
+        var out = rt.eval(.{ .scan_scalar = .{
+            .snapshot = &snap,
+            .target = .{ .expr = "d(1, 2)" },
+            .opts = .{ .chunk_size = 3, .cancel = &stopper.cancel },
+            .sink = .{ .ctx = &stopper, .on_chunk = CancelAfterOne.onChunk },
+        } }).scan;
         defer out.deinit(gpa);
         try testing.expectEqual(ScanOutcome.cancelled, out);
         try testing.expectEqual(@as(usize, 3), stopper.seen_frames);

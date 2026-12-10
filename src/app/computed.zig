@@ -580,19 +580,19 @@ fn onScalarChunk(ctx_raw: ?*anyopaque, chunk: scan.ScalarChunk) void {
 fn scanWorker(args: WorkerArgs) void {
     const v = args.v;
     const snap = &(v.snapshot orelse return);
-    var outcome = args.rt.scanScalar(
-        snap,
-        v.target(),
-        .{
+    var outcome = args.rt.eval(.{ .scan_scalar = .{
+        .snapshot = snap,
+        .target = v.target(),
+        .opts = .{
             .zero_indexed = v.zero_indexed,
             .chunk_size = 256,
             .cancel = &v.cancel,
         },
-        .{
+        .sink = .{
             .ctx = @ptrCast(@constCast(&args)),
             .on_chunk = onScalarChunk,
         },
-    );
+    } }).scan;
     defer outcome.deinit(args.gpa);
 
     const err_text: ?[]u8 = switch (outcome) {
@@ -760,7 +760,12 @@ fn evalSingleWithSnapshot(
     v: *ComputedVariable,
     frame_index: usize,
 ) void {
-    var res = rt.evalScalarFrame(snap, v.target(), frame_index, v.zero_indexed);
+    var res = rt.eval(.{ .scalar_frame = .{
+        .snapshot = snap,
+        .target = v.target(),
+        .frame_index = frame_index,
+        .zero_indexed = v.zero_indexed,
+    } }).scalar;
     defer res.deinit(gpa);
 
     v.mutex.lockUncancelable(io);

@@ -46,6 +46,7 @@ pub const State = struct {
 
     /// Parked async operation waiting for streamed frame load, saving, or modal.
     parked: ?Parked = null,
+    parked_seq: u64 = 0,
 
     pub const Parked = union(enum) {
         goto: struct { index: usize },
@@ -200,22 +201,25 @@ pub fn update(app: *App) void {
                 return;
             },
             .done => |reply| {
+                const seq = s.parked_seq;
                 s.parked = null;
-                rt.deliverReply(reply);
+                s.parked_seq = 0;
+                rt.deliverReply(seq, reply);
             },
         }
     }
 
     // 3. Service queued script requests within a short time budget so rendering stays smooth.
     const start = Io.Timestamp.now(app.io, .awake);
-    while (rt.takeRequestWithMode()) |item| {
+    while (rt.takeRequest()) |item| {
         var r = item.request;
         defer r.deinit(app.gpa);
         const outcome = handleScriptRequest(app, &r, item.zero_indexed);
         switch (outcome) {
-            .reply => |rep| rt.deliverReply(rep),
+            .reply => |rep| rt.deliverReply(item.seq, rep),
             .park => |p| {
                 s.parked = p;
+                s.parked_seq = item.seq;
                 return;
             },
         }
@@ -424,6 +428,7 @@ fn saveWhatErrReply(app: *App, e: anyerror) py.Reply {
 fn handleScriptRequest(app: *App, req: *py.Request, zero_indexed: bool) DispatchOutcome {
     switch (req.*) {
         .query => |q| return .{ .reply = executeQuery(app, q) },
+        .finish => return .{ .reply = py.Reply.okNone() },
         .find_callable => |fc| {
             find_mod.startScan(
                 app,

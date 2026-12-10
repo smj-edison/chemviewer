@@ -131,18 +131,18 @@ const ActiveJob = struct {
     }
 
     fn run(job: *ActiveJob) void {
-        const out = job.rt.scanBool(
-            &job.snapshot,
-            job.target,
-            .{
+        const out = job.rt.eval(.{ .scan_bool = .{
+            .snapshot = &job.snapshot,
+            .target = job.target,
+            .opts = .{
                 .start_frame = job.start_frame,
                 .end_frame = job.end_frame,
                 .zero_indexed = job.zero_indexed,
                 .chunk_size = 256,
                 .cancel = &job.cancel,
             },
-            .{ .ctx = job, .on_chunk = onChunk },
-        );
+            .sink = .{ .ctx = job, .on_chunk = onChunk },
+        } }).scan;
         {
             job.mutex.lockUncancelable(job.io);
             defer job.mutex.unlock(job.io);
@@ -496,7 +496,12 @@ fn evalEditedFrameNow(app: *App, frame_index: usize) void {
     ) catch return;
     defer single.deinit(app.gpa);
 
-    var res = rt.evalBoolFrame(&single, target, frame_index, s.zero_indexed);
+    var res = rt.eval(.{ .bool_frame = .{
+        .snapshot = &single,
+        .target = target,
+        .frame_index = frame_index,
+        .zero_indexed = s.zero_indexed,
+    } }).bool_;
     defer res.deinit(app.gpa);
     switch (res) {
         .ok => |sample| {
