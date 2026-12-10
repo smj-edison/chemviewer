@@ -1,233 +1,128 @@
 # chemviewer
 
-A fast molecular structure and trajectory viewer written in Zig, with SDL3,
-Vulkan (via [vulkan-zig](https://github.com/Snektron/vulkan-zig)) and Dear
-ImGui (via cimgui) doing the heavy lifting.
+A fast, GPU-accelerated molecular structure and trajectory viewer for computational chemistry. Built for scrubbing large MD and metadynamics trajectories, inspecting QM optimisations and IRCs, plotting time-series data alongside structures, and making quick geometric edits.
 
-- **No bond guessing.** Every pair that *could* be bonded gets a link,
-  coloured by a continuous bond character (0 → single → double → triple)
-  based on per-pair Pyykkö reference lengths. See [docs/BONDS.md](docs/BONDS.md).
-- **Colour-blind-aware colours.** Bond order reads from lightness alone, so it
-  survives greyscale printing and any colour vision. Element colours stay
-  distinct under simulated colour blindness; when two elements in a structure
-  could still be mistaken for each other, the rarer one is labelled with its
-  symbol (View > Element labels). The inspector shows an element key.
-- **Instant scrubbing.** A timeline with an energy plot you can click or drag,
-  and zoom from the whole trajectory to single frames. Variables of PLUMED files, MD logs
-  and others ("+ Data", or drop a file or folder) get lanes on the same axis,
-  and one that only goes one way, such as the time, can be the axis (the button at its left end). Gaussian IRCs
-  open at their highest point, with the reaction coordinate as the axis.
-  Opening a trajectory again brings back its data, positions, lanes, axis and
-  view (kept in chemviewer's own config, never beside your files); unattached data files
-  beside it are rescanned and offered in the Data panel on open, F5 reload, and when
-  opening `+ Data`. F5 reloads the file and its data.
-  Large trajectories are streamed from disk with background prefetch.
-  **Lock rotation** (next to Loop) turns the view with each frame so a
-  tumbling structure keeps its orientation: every frame is superposed onto
-  the frame shown when the lock was switched on, or onto the reference of a
-  diff. With atoms selected it is **Lock selected**, and holds just those still.
-  Editing switches it off.
-- **Diffing.** Line up a reference frame with the current one (Horn/Kabsch),
-  with an orange/blue overlay, RMSD and max deviation. Alt+drag works in the
-  overlay: Lock rotation switches off, the reference stays put, and the numbers
-  update live. Lock again to refit, or show both at their file positions.
-- **Measure and edit.** Click two to four atoms to get a distance, angle or
-  dihedral in the bottom bar. Type a new value (degrees or radians for
-  angles) and the attached group moves with it, Chemcraft-style. Edits are per
-  frame, undoable (reverting to the file too), and can be saved as XYZ or ASE `.traj`.
-- **XYZ clipboard.** Ctrl+C copies the selected atoms (or the whole frame) as
-  XYZ, with the source in the comment line. Ctrl+V pastes XYZ, bare
-  `El x y z` lines, or a Gaussian/ORCA input into the current structure as a
-  new fragment (Ctrl+Shift+V opens it as a new structure instead).
-- **Drag fragments with Alt.** Alt+left drag moves, Alt+right twists, and
-  Alt+middle (or Alt+Shift+left) rotates. With a single base atom selected, drag
-  any other atom: the branch beyond the base moves, twists about the line
-  from the base to that atom, or swings around the base with the atom following
-  the cursor. With several selected, drag one of them to move or rotate them
-  all; with nothing selected, the grabbed atom's molecule. The bar above
-  the timeline says what each button does. Each drag is one undoable edit;
-  Esc cancels, and so does anything that changes the frame under it.
-- **Undo and redo.** Edits, selections and cuts are undone one gesture at a time.
-  Edits jump to the frame they were on; selections and cuts stay on yours.
-- **Cut bonds.** Double-click a bond to cut it (and again to restore it). It stays drawn (thin, red),
-  but edits and molecule selection treat the two sides as separate, so you can
-  move part of a ring or a ligand freely. Cuts end when you leave the frame.
-- **Console & embedded Python.** Press `` ` `` (or View > Console) to open a
-  Python console driven by your system or venv Python 3.9+ (loaded at runtime;
-  no compile-time `libpython` dependency). Every viewer action echoes as
-  runnable `cv.*` Python that you can copy into a script, and scripts run on a
-  dedicated worker thread so the UI never freezes. Use `--python PATH` to pick
-  an interpreter, `--script FILE` for batch workflows, or `--repl` to drive
-  chemviewer interactively or over `stdin`/`stdout` pipes.
-- **Formats:** XYZ / extended XYZ, Gaussian input (`.gjf`/`.com`) and output
-  (`.log`), ORCA input (`.inp`) and output (`.out`), ASE trajectories (`.traj`).
+## Supported formats
 
-## Build & run
+- **Geometries & trajectories:** XYZ / extended XYZ, ASE `.traj`, Gaussian input (`.gjf`, `.com`) and output (`.log`), ORCA input (`.inp`) and output (`.out`)
+- **Companion time-series data:** PLUMED `COLVAR` / hills / logs, whitespace- or comma-delimited tables, and `plumed.log` unit detection
+- **Export:** XYZ and ASE `.traj` (single frame, edited frames, marked range, matching frames, or full trajectory)
 
-Requires Zig 0.17, a Vulkan 1.3 driver, and `glslc` (the shader compiler from
-shaderc: the `shaderc` package on Arch/Homebrew, `glslc` on Debian/Ubuntu, or
-the LunarG Vulkan SDK on Windows and macOS). Point the build at another
-compiler with `-Dglslc=PATH`. On macOS, Vulkan runs on Metal through MoltenVK
-(`brew install molten-vk`, or the Vulkan SDK). Dear ImGui, cimgui, the Vulkan
-headers and the vulkan-zig bindings are fetched and compiled automatically.
-Debug builds turn on the Khronos validation layer when it is installed.
-SDL3 comes from:
+## Key features
 
-- **macOS / Linux:** the system package, found via pkg-config
-  (`brew install sdl3 pkgconf`, or your distro's `sdl3` dev package).
-- **Windows:** built from source automatically (statically linked; nothing to
-  install).
+- **Continuous bond character (no binary bond guessing).** Every pair that *could* be bonded is drawn and coloured by a continuous bond order (`0 → single → double → triple`) from per-pair Pyykkö covalent radii ([docs/BONDS.md](docs/BONDS.md)).
+- **Colour-blind-safe visuals.** Bond order reads from lightness alone, element colours stay distinct under colour-vision deficiency, and potentially ambiguous element pairs are automatically labelled (View → Element labels). Choose between Cel, Flat, Flat+, Aero, and Glass styles in Light or Dark mode.
+- **Fast streaming timeline & companion data.** Large XYZ and ASE `.traj` files stream on demand with background prefetch. Plot energies alongside PLUMED `COLVAR` or tabular data (`+ Data` or drag-and-drop), use any monotonic variable or IRC coordinate as the X axis, and zoom smoothly from the whole trajectory down to single frames. Companion files beside your trajectory are auto-detected and remembered per file.
+- **Find & computed variables.** Press `Ctrl+F` to filter frames with Python expressions (`d(1, 2) < 2.2 and E < -100`, `angle(...)`, `dihedral(...)`, `cv1 > 0.5`), step through matches with `[` / `]` or `F3`, and save only matching frames. Plot any selected distance/angle/dihedral in one click or define custom computed lanes (`d(1, 2) - d(2, 3)`) on the timeline or X axis.
+- **Structure diff & rotation lock.** Superimpose any reference frame onto the current frame (Horn/Kabsch) with live orange/blue overlay, RMSD, and max per-atom deviation. **Lock rotation** removes global tumbling across trajectory playback (or holds just your selected atoms still with **Lock selected**).
+- **Measure & edit structures.** Click 2–4 atoms to measure and edit distances, angles, or dihedrals with automatic branch motion. Drag fragments directly with `Alt` (move, twist, rotate), double-click a bond to cut/restore it for free ring/ligand motion, copy/paste XYZ fragments (`Ctrl+C` / `Ctrl+V`), and undo/redo (`Ctrl+Z` / `Ctrl+Y`) across edits, selections, and cuts.
+- **Embedded Python console & scripting.** Press `` ` `` to open a live Python console backed by your system or venv Python 3.9+ (loaded dynamically at runtime). UI actions echo as runnable `cv.*` Python you can copy straight into scripts, and you can drive chemviewer headless or interactively with `--script` or `--repl`.
 
-Pass `-Dsystem-sdl=false` to build SDL3 from source on any platform, or
-`-Dsystem-sdl=true` to use an installed one on Windows. Cross-compiling works
-too, e.g. `zig build -Dtarget=x86_64-windows-gnu`.
+## Install
 
-```sh
-zig build run -- path/to/file.log              # open a file
-zig build -Doptimize=ReleaseFast               # optimised build → zig-out/bin/
-zig build test                                 # core unit tests (headless)
-zig build inspect -- file1.xyz file2.traj      # headless summary of files
-```
+Pre-built binaries and installers for Linux, Windows, and macOS are published on the [GitHub Releases](../../releases) page.
 
-Install on Arch Linux (program, desktop entry, icons and file types). The
-package builds the latest commit on GitHub; run the same command again to
-upgrade:
-
-```sh
-cd packaging/aur && makepkg -Csi
-```
-
-On other Linux systems, `zig build -Doptimize=ReleaseSafe --prefix ~/.local`.
-
-`packaging/build-packages.sh linux|windows|macos VERSION` builds the packages into
-`dist/`, as CI does (`zig build -Dpackage=local|installer`). macOS ones need a
-Mac, as SDL needs Apple's SDK; the others can be built anywhere.
-
-| | `-local` | `-installer` |
-|---|---|---|
-| Linux | the program (`chmod +x` it) | `.tar.gz` with `install.sh`, desktop entry, icons, file types |
-| Windows | the program | per-user setup program (building it needs NSIS's `makensis`) |
-| macOS | `.app` in a `.zip` | `.dmg` |
-
-The Linux program needs only glibc 2.31+ and a Vulkan driver. The macOS app is
-a folder with MoltenVK inside, so it can't be a single file.
-`packaging/test-in-podman.sh linux|windows` runs the Linux or Windows CI build
-locally, from scratch. The GitHub workflow
-`package.yml` builds them all; pushing a `v*` tag puts them on a draft release.
-They are not signed by a paid certificate, so Windows SmartScreen and macOS
-Gatekeeper warn on first launch.
-
-Headless rendering (for CI or quick checks):
-
-```sh
-SDL_VIDEO_DRIVER=offscreen zig-out/bin/chemviewer traj.traj \
-    --frame 120 --diff-ref 1 --screenshot out.png --size 1400x900
-```
-
-Other flags: `--no-ui` (molecule only, e.g. for figures), `--dark`, `--flat` (flat style), `--flat-pop` (flat with soft shadows and a thin
-outline), `--aero` (glossy Frutiger Aero-inspired style), `--glass` (experimental glass style; `--no-liquid` for separate balls and sticks), `--play` (start playing), `--interpolate`
-(smooth playback at the display rate, blending between steps), `--fps N` (steps per second), `--atom-numbers`,
-`--ui-scale X`, `--backdrop none|cells|space`
-(background, default space; `--no-bg-pattern` is the same as `none`), `--bg-blur K` (backdrop depth of field, default 0.6), and
-a camera pose for scripted screenshots: `--orbit DX,DY` and `--pan DX,DY` (mouse
-drag in pixels), `--zoom STEPS` (wheel steps). `--lock-rotation` locks on
-the first frame before going to `--frame N`, so frame N is drawn in frame 1's
-orientation.
-
-GPU profiling: `--profile N` renders N frames while orbiting the camera and
-prints the mean GPU time of the background pass and the rest of the scene
-(`--profile-static` keeps the camera still). Use a release build.
-
-Scripted edits (atom numbers are 1-based; values in Å or degrees):
-
-```sh
-# stretch the C1–C2 distance to 1.8 Å and save the result
-zig-out/bin/chemviewer mol.xyz --select 1,2 --set 1.8 --save stretched.xyz
-# set a dihedral, then take a picture
-zig-out/bin/chemviewer mol.xyz --select 3,1,2,6 --set 75 --screenshot dih.png
-# add a fragment, cut a ring bond, then stretch: the cut side moves as a group
-zig-out/bin/chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.0 --save out.xyz
-# run a Python script (1-based indexing by default; cv.zero_indexed() for 0-based)
-zig-out/bin/chemviewer traj.traj --script analyze.py
-# drive chemviewer interactively or from another tool over stdin/stdout
-zig-out/bin/chemviewer traj.traj --python /path/to/python3 --repl
-```
+- **Arch Linux (AUR-style PKGBUILD):**
+  ```sh
+  cd packaging/aur && makepkg -Csi
+  ```
+- **Other Linux (from source):**
+  ```sh
+  zig build -Doptimize=ReleaseSafe --prefix ~/.local
+  ```
 
 ## Controls
 
+Press `F1` at any time in the app to view the full shortcut reference.
+
+### Camera
 | Input | Action |
 |---|---|
-| F1 | show / hide this list |
-| Left click | select / deselect an atom; empty space: clear selection |
-| Double-click a bond | cut / restore it (until you leave the frame) |
-| Alt + left drag | move the selection; with one base atom selected, the branch beyond it; with nothing selected, a molecule |
-| Alt + right drag | twist the branch about the line from the base to the grabbed atom |
-| Alt + middle drag / Alt + Shift + left drag | rotate about the base, else about the centre |
-| Ctrl + left drag | lasso: add atoms inside (including hidden ones) |
-| Ctrl + Shift + left drag | lasso: remove atoms inside |
-| Left drag | rotate |
-| Right drag ← → | rotate about the viewing axis |
-| Right drag ↑ ↓ | zoom (up = closer) |
-| Middle drag / Shift + left or right drag | translate |
-| Wheel | zoom |
-| Right drag on the timeline | scrub one frame per pixel |
-| Wheel on the timeline | scroll the plots |
-| Ctrl + wheel on the timeline | zoom at the mouse |
-| Shift + wheel / middle drag on the timeline | pan |
-| Z | show every frame on the timeline |
-| + / - | zoom the timeline in / out at the playhead |
-| Shift + drag on the timeline | mark a range: min and max of each plot over it, and File > Save range (XYZ or ASE `.traj`); a click or Esc clears it |
-| Drag the top edge of a plot, or of the timeline | make it higher or lower; double-click to reset |
-| Triangle left of a plot | collapse / open it |
-| Space | play / pause |
-| ← → keys or , . | previous / next frame |
-| PgUp / PgDn | jump 5% |
-| Home / End | first / last frame |
-| F | fit the selection, or everything if nothing is selected, in the middle of what panels leave free |
-| `` ` `` | show / hide the Python Console |
-| F12 | frame rate and frame times |
-| Esc | cancel a fragment drag, else clear selection |
-| Ctrl+A | grow selection to whole molecules; again: select all |
-| Ctrl+C | copy selection (or whole frame) as XYZ |
-| Ctrl+V | paste XYZ / coordinates as a fragment into the current structure |
-| Ctrl+Shift+V | paste as a new structure |
-| N | show / hide atom numbers |
-| Delete / Backspace | delete the selected atoms |
-| Ctrl+Z | undo the last edit, selection or cut (including deletes, pastes and reverts) |
-| Ctrl+Shift+Z / Ctrl+Y | redo what was undone |
-| Ctrl+S | save current frame (with edits) as XYZ or ASE `.traj` |
-| Ctrl+O | open file (or drop a file on the window) |
-| Ctrl+Shift+N | new window |
-| F5 | reload the file and its data, keeping lanes, positions and axis |
+| Left drag | Orbit |
+| Right drag ← → / ↑ ↓ | Roll / zoom (up = closer) |
+| Middle drag, or `Shift+left` / `Shift+right` drag | Pan (locks grabbed point under cursor) |
+| Wheel | Zoom |
+| Double-click an atom | Centre rotation pivot on it |
+| `F` | Fit selection (or whole structure) into the free viewport |
 
-## When something is slow or wrong
+### Selection & editing
+| Input | Action |
+|---|---|
+| Left click | Select / deselect atom (empty space clears selection) |
+| `Ctrl+left` drag / `Ctrl+Shift+left` drag | Lasso add / remove atoms |
+| `Ctrl+A` | Grow selection to whole molecules; press again for all atoms |
+| `Alt+left` / `Alt+right` / `Alt+middle` drag | Move / twist / rotate selected branch or molecule |
+| Double-click a bond | Cut / restore bond (within current frame) |
+| `Ctrl+C` / `Ctrl+V` / `Ctrl+Shift+V` | Copy XYZ / paste fragment / paste as new structure |
+| `Delete` / `Backspace` | Delete selected atoms |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / redo |
+| `N` | Toggle atom numbers |
+| `Esc` | Stop saving, cancel drag, clear timeline range, or clear selection |
 
-View > Frame times (F12) shows the frame rate and where each frame's time goes.
-To show someone what happened, record it and send the file:
+### Timeline & Find
+| Input | Action |
+|---|---|
+| `Space` | Play / pause |
+| `←` `→` or `,` `.` / `PgUp` `PgDn` / `Home` `End` | Step frame / jump 5% / first & last frame |
+| Right drag on timeline | Fine scrub (1 frame per pixel) |
+| `Ctrl+wheel` / `+` `-` / `Z` | Zoom timeline / reset zoom |
+| `Shift+wheel` or middle drag on timeline | Pan zoomed timeline |
+| `Shift+drag` on timeline | Mark frame range (shows min/max stats; File → Save range) |
+| Drag top edge of a plot or timeline | Resize (double-click to reset) |
+| `Ctrl+F` | Open Find filter |
+| `]` / `[` or `F3` / `Shift+F3` | Next / previous matching frame |
 
+### Files & windows
+| Input | Action |
+|---|---|
+| `Ctrl+O` / `Ctrl+S` | Open file (or drag-and-drop) / save current frame |
+| `Ctrl+Shift+N` | New window |
+| `F5` | Reload file and companion data (keeps plots, alignments, and axis) |
+| `` ` `` | Toggle Console (Python) |
+| `F12` | Toggle frame rate & timing overlay |
+
+## CLI, screenshots & scripting
+
+Render publication figures or automate edits directly from the terminal (works headless with `SDL_VIDEO_DRIVER=offscreen`):
+
+```sh
+# High-res headless screenshot of frame 120 compared against frame 1
+SDL_VIDEO_DRIVER=offscreen chemviewer traj.traj \
+    --frame 120 --diff-ref 1 --screenshot out.png --size 1400x900
+
+# Clean figure with no UI, dark mode, flat shading, custom camera
+chemviewer mol.xyz --no-ui --dark --flat --backdrop none \
+    --orbit 40,-20 --zoom 2 --screenshot figure.png
+
+# Scripted geometry edits (1-based atom indices, Å / degrees)
+chemviewer mol.xyz --select 1,2 --set 1.8 --save stretched.xyz
+chemviewer ring.xyz --add ligand.xyz --cut 4,5 --select 1,2 --set 2.0 --save out.xyz
+
+# Open with companion data lanes and a custom X axis
+chemviewer metad.traj --data COLVAR --lane cv1 --lane bias --axis time
+
+# Run a Python script or interactive/piped REPL (1-based by default; cv.zero_indexed() for 0-based)
+chemviewer traj.traj --script analyze.py
+chemviewer traj.traj --python /path/to/python3 --repl
 ```
-chemviewer metad.traj --record what-i-did.rec
-chemviewer metad.traj --replay what-i-did.rec     # does it again, then compares frame times
+
+Run `chemviewer --help` for the full list of CLI flags (styles, playback, camera poses, `--record`/`--replay` timing diagnostics, and GPU profiling).
+
+## Building from source
+
+Requires **Zig 0.17**, a **Vulkan 1.3** driver, and `glslc` (`shaderc` on Arch/Homebrew, `glslc` on Debian/Ubuntu, or the LunarG Vulkan SDK). On Linux/macOS, SDL3 is found via pkg-config (`sdl3` / `brew install sdl3 pkgconf`; macOS also needs `molten-vk`); on Windows, SDL3 builds from source automatically. Dear ImGui, cimgui, and vulkan-zig bindings are fetched automatically.
+
+```sh
+zig build run -- path/to/file.log         # build and open a file
+zig build -Doptimize=ReleaseFast          # optimised binary → zig-out/bin/chemviewer
+zig build test                            # headless unit test suite
+zig build inspect -- file1.xyz file2.traj # headless file summary tool
 ```
 
-A recording holds your mouse and keys from when the file is shown (what you type
-too, and the paths of files you drop), and how long each frame took. It is text.
-Replay it with the same files and window, and with `--screenshot out.png` to see
-how it ends.
+Cross-compiling (e.g. `zig build -Dtarget=x86_64-windows-gnu`) and building SDL3 from source (`-Dsystem-sdl=false`) are supported out of the box. See [docs/PLAN.md](docs/PLAN.md) for architecture details and [docs/DECISIONS.md](docs/DECISIONS.md) for design notes.
 
-## Layout
+## Credits & license
 
-See [docs/PLAN.md](docs/PLAN.md) for the architecture and roadmap, and
-[docs/DECISIONS.md](docs/DECISIONS.md) for why things are the way they are.
+The flat shading style (`--flat`) is inspired by the flat illustration aesthetic of [Kurzgesagt – In a Nutshell](https://kurzgesagt.org) (general look only; no external artwork). See [docs/style-refs/kurzgesagt/README.md](docs/style-refs/kurzgesagt/README.md).
 
-## Credits
-
-The flat style (`--flat`) is inspired by the flat illustration style of
-[Kurzgesagt – In a Nutshell](https://kurzgesagt.org). It borrows the general
-look only, not any of their artwork. See
-[docs/style-refs/kurzgesagt/README.md](docs/style-refs/kurzgesagt/README.md).
-
-## License
-
-MIT, see [LICENSE](LICENSE). Bundled libraries:
-[packaging/THIRD-PARTY-NOTICES.txt](packaging/THIRD-PARTY-NOTICES.txt).
+MIT License — see [LICENSE](LICENSE). Bundled third-party notices: [packaging/THIRD-PARTY-NOTICES.txt](packaging/THIRD-PARTY-NOTICES.txt).
