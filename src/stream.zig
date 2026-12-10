@@ -13,6 +13,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Frame = @import("core/structure.zig").Frame;
 const Source = @import("source.zig").Source;
+const Signal = @import("signal.zig").Signal;
 
 pub const Options = struct {
     /// Upper bound on cached frame bytes.
@@ -48,7 +49,19 @@ pub const FrameStream = struct {
     /// Frames [0, energy_scan_pos) have had their energy scanned.
     energy_scan_pos: std.atomic.Value(usize) = .init(0),
 
+    /// Optional one-shot waiter fired once `wait_index` becomes cached or fails. Guarded by `mutex`.
+    wait_index: usize = 0,
+    wait_signal: ?*Signal = null,
+    wait_wake_fn: ?*const fn (?*anyopaque) void = null,
+    wait_wake_ctx: ?*anyopaque = null,
+
     worker: ?Io.Future(Io.Cancelable!void) = null,
+
+    const Waiter = struct {
+        sig: *Signal,
+        wake_fn: ?*const fn (?*anyopaque) void,
+        wake_ctx: ?*anyopaque,
+    };
 
     pub const State = union(enum) { ready, pending, failed: anyerror };
     /// As `State`, with an owned copy of the frame.
@@ -74,6 +87,7 @@ pub const FrameStream = struct {
 
     pub fn deinit(s: *FrameStream) void {
         if (s.worker) |*w| w.cancel(s.io) catch {};
+        if (s.takeWaiter(null)) |w| s.fireWaiter(w);
         for (s.entries.items) |*e| e.frame.deinit(s.gpa);
         s.entries.deinit(s.gpa);
         s.gpa.free(s.energies);
@@ -95,6 +109,60 @@ pub const FrameStream = struct {
             s.wanted = index;
             s.cond.signal(s.io);
         }
+    }
+
+    /// Arrange for `sig` to fire once frame `index` is cached or has failed.
+    /// Fires immediately if `index` is already settled. Prioritizes loading `index`.
+    /// `FrameStream` acquires its own reference to `sig` and releases it on fire or `deinit`.
+    pub fn watch(
+        s: *FrameStream,
+        index: usize,
+        sig: *Signal,
+        wake_fn: ?*const fn (?*anyopaque) void,
+        wake_ctx: ?*anyopaque,
+    ) void {
+        var old_waiter: ?Waiter = null;
+        const settled = blk: {
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            if (s.isCached(index) or s.failures[index] != null) break :blk true;
+            old_waiter = s.takeWaiter(null);
+            s.wait_index = index;
+            s.wait_signal = sig.acquire();
+            s.wait_wake_fn = wake_fn;
+            s.wait_wake_ctx = wake_ctx;
+            if (index != s.wanted) {
+                s.direction = if (index > s.wanted) 1 else -1;
+                s.wanted = index;
+            }
+            s.cond.signal(s.io);
+            break :blk false;
+        };
+        if (old_waiter) |w| s.fireWaiter(w);
+        if (settled) {
+            sig.fire(s.io);
+            if (wake_fn) |wf| wf(wake_ctx);
+        }
+    }
+
+    fn takeWaiter(s: *FrameStream, index: ?usize) ?Waiter {
+        const sig = s.wait_signal orelse return null;
+        if (index) |idx| if (s.wait_index != idx) return null;
+        const w: Waiter = .{
+            .sig = sig,
+            .wake_fn = s.wait_wake_fn,
+            .wake_ctx = s.wait_wake_ctx,
+        };
+        s.wait_signal = null;
+        s.wait_wake_fn = null;
+        s.wait_wake_ctx = null;
+        return w;
+    }
+
+    fn fireWaiter(s: *FrameStream, w: Waiter) void {
+        w.sig.fire(s.io);
+        w.sig.release(s.gpa);
+        if (w.wake_fn) |wf| wf(w.wake_ctx);
     }
 
     /// An owned copy of frame `index` if it is cached, else why there is none.
@@ -238,15 +306,18 @@ pub const FrameStream = struct {
                         if (e == error.Canceled) return error.Canceled;
                         // Not tried again until `retry`, so it can't become a hot loop.
                         s.fail(index, e);
+                        if (s.takeWaiter(index)) |w| s.fireWaiter(w);
                         continue;
                     };
                     s.insert(index, frame) catch |e| {
                         var f = frame;
                         f.deinit(s.gpa);
                         s.fail(index, e);
+                        if (s.takeWaiter(index)) |w| s.fireWaiter(w);
                         continue;
                     };
                     if (frame.energy) |e| s.energies[index].store(e, .monotonic);
+                    if (s.takeWaiter(index)) |w| s.fireWaiter(w);
                 },
                 .energy => |start_index| {
                     // Scan a batch outside the lock, then publish.
@@ -483,4 +554,31 @@ test "a retry that fails is reported again" {
     try std.testing.expect(try t.settle(2) == .failed);
     try std.testing.expectEqual(2, s.takeFailure().?.index);
     try std.testing.expectEqual(null, s.takeFailure());
+}
+
+test "watch fires Signal on load, on failure, and immediately when already cached" {
+    var t: TestTrajectory = undefined;
+    try t.init(10, &.{4}, .{ .stream = .{ .prefetch = 0, .scan_energies = false } });
+    defer t.deinit();
+    const s = &t.stream;
+
+    // 1. Watch an uncached good frame -> fires when loaded.
+    const sig1 = try Signal.create(TestTrajectory.gpa);
+    defer sig1.release(TestTrajectory.gpa);
+    s.watch(7, sig1, null, null);
+    try sig1.wait(std.testing.io);
+    try std.testing.expectEqual(.ready, s.state(7));
+
+    // 2. Watching an already-cached frame fires synchronously.
+    const sig2 = try Signal.create(TestTrajectory.gpa);
+    defer sig2.release(TestTrajectory.gpa);
+    s.watch(7, sig2, null, null);
+    try std.testing.expect(sig2.isSet());
+
+    // 3. Watch a corrupted frame -> fires when it fails.
+    const sig3 = try Signal.create(TestTrajectory.gpa);
+    defer sig3.release(TestTrajectory.gpa);
+    s.watch(4, sig3, null, null);
+    try sig3.wait(std.testing.io);
+    try std.testing.expect(s.state(4) == .failed);
 }

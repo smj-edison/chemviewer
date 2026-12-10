@@ -102,16 +102,26 @@ const ActiveJob = struct {
     wake_sdl: bool,
 
     cancel: std.atomic.Value(bool) = .init(false),
+    scanned: std.atomic.Value(usize) = .init(0),
+    done: Io.Event = .unset,
     mutex: Io.Mutex = .init,
     pending_matches: std.ArrayList(usize) = .empty,
-    scanned: usize = 0,
-    done: bool = false,
-    outcome: ?scan.ScanOutcome = null,
-    task: ?Io.Future(void) = null,
+    signal: ?*cv.Signal = null,
+    task: ?Io.Future(scan.ScanOutcome) = null,
 
     fn deinit(job: *ActiveJob) void {
         const gpa = job.gpa;
-        if (job.outcome) |*o| o.deinit(gpa);
+        if (job.task) |*t| {
+            job.cancel.store(true, .release);
+            var res = t.cancel(job.io);
+            res.deinit(gpa);
+            job.task = null;
+        }
+        if (job.signal) |sig| {
+            sig.fire(job.io);
+            sig.release(gpa);
+            job.signal = null;
+        }
         job.pending_matches.deinit(gpa);
         job.snapshot.deinit(gpa);
         gpa.destroy(job);
@@ -119,19 +129,22 @@ const ActiveJob = struct {
 
     fn onChunk(ctx: ?*anyopaque, chunk: scan.BoolChunk) void {
         const job: *ActiveJob = @ptrCast(@alignCast(ctx.?));
-        {
+        if (chunk.matches.len > 0) {
             job.mutex.lockUncancelable(job.io);
             defer job.mutex.unlock(job.io);
-            if (chunk.matches.len > 0) {
-                job.pending_matches.appendSlice(job.gpa, chunk.matches) catch {};
-            }
-            job.scanned = chunk.end_frame -| job.start_frame;
+            job.pending_matches.appendSlice(job.gpa, chunk.matches) catch {};
         }
+        job.scanned.store(chunk.end_frame -| job.start_frame, .release);
         if (job.wake_sdl) console_mod.wakeSdl(null);
     }
 
-    fn run(job: *ActiveJob) void {
-        const out = job.rt.eval(.{ .scan_bool = .{
+    fn run(job: *ActiveJob) scan.ScanOutcome {
+        defer {
+            job.done.set(job.io);
+            if (job.signal) |sig| sig.fire(job.io);
+            if (job.wake_sdl) console_mod.wakeSdl(null);
+        }
+        return job.rt.eval(.{ .scan_bool = .{
             .snapshot = &job.snapshot,
             .target = job.target,
             .opts = .{
@@ -143,13 +156,6 @@ const ActiveJob = struct {
             },
             .sink = .{ .ctx = job, .on_chunk = onChunk },
         } }).scan;
-        {
-            job.mutex.lockUncancelable(job.io);
-            defer job.mutex.unlock(job.io);
-            job.outcome = out;
-            job.done = true;
-        }
-        if (job.wake_sdl) console_mod.wakeSdl(null);
     }
 };
 
@@ -235,7 +241,11 @@ pub const State = struct {
     pub fn cancelAndJoin(s: *State, io: Io) void {
         const job = s.job orelse return;
         job.cancel.store(true, .release);
-        if (job.task) |*t| t.await(io);
+        if (job.task) |*t| {
+            var res = t.cancel(io);
+            res.deinit(job.gpa);
+            job.task = null;
+        }
         job.deinit();
         s.job = null;
     }
@@ -286,7 +296,7 @@ pub fn stop(app: *App) void {
     }
 }
 
-/// Start an asynchronous background Find scan (used by both UI and parked Python scripts).
+/// Start an asynchronous background Find scan.
 /// Validates all arguments before mutating existing Find state.
 pub fn startScan(
     app: *App,
@@ -294,6 +304,18 @@ pub fn startScan(
     start_opt: ?FrameId,
     end_opt: ?FrameId,
     zero_indexed: bool,
+) StartError!void {
+    return startScanWithSignal(app, target_in, start_opt, end_opt, zero_indexed, null);
+}
+
+/// Same as `startScan`, optionally firing `signal` when the background scan finishes or cancels.
+pub fn startScanWithSignal(
+    app: *App,
+    target_in: StartTarget,
+    start_opt: ?FrameId,
+    end_opt: ?FrameId,
+    zero_indexed: bool,
+    signal: ?*cv.Signal,
 ) StartError!void {
     const d = &(app.doc orelse return error.NoDocument);
     const n = d.frameCount();
@@ -335,6 +357,8 @@ pub fn startScan(
 
     const new_scope: Scope = if (start_opt == null and end_opt == null) .whole else .{ .range = .{ start_idx, end_idx } };
     const new_scan_end = end_idx + 1;
+    const owned_sig = if (signal) |sg| sg.acquire() else null;
+    errdefer if (owned_sig) |sg| sg.release(app.gpa);
 
     job.* = .{
         .io = app.io,
@@ -346,6 +370,7 @@ pub fn startScan(
         .start_frame = start_idx,
         .end_frame = new_scan_end,
         .wake_sdl = app.console.use_sdl_wake,
+        .signal = owned_sig,
     };
     snapshot_owned = false;
     errdefer job.snapshot.deinit(app.gpa);
@@ -402,49 +427,49 @@ pub fn update(app: *App) void {
     var drained: std.ArrayList(usize) = .empty;
     defer drained.deinit(app.gpa);
 
-    var is_done = false;
     {
         job.mutex.lockUncancelable(app.io);
         defer job.mutex.unlock(app.io);
         if (job.pending_matches.items.len > 0) {
             std.mem.swap(std.ArrayList(usize), &drained, &job.pending_matches);
         }
-        s.scanned_frames = job.scanned;
-        is_done = job.done;
     }
+    s.scanned_frames = job.scanned.load(.acquire);
 
     if (drained.items.len > 0) {
         s.matches.appendSortedChunk(app.gpa, drained.items) catch {};
     }
 
-    if (!is_done) return;
+    if (!job.done.isSet()) return;
 
-    if (job.task) |*t| t.await(app.io);
+    var out: scan.ScanOutcome = if (job.task) |*t| blk: {
+        const res = t.await(app.io);
+        job.task = null;
+        break :blk res;
+    } else .cancelled;
+    defer out.deinit(app.gpa);
+
     // Drain any final matches flushed right before `done`.
     if (job.pending_matches.items.len > 0) {
         s.matches.appendSortedChunk(app.gpa, job.pending_matches.items) catch {};
     }
-    s.scanned_frames = job.scanned;
+    s.scanned_frames = job.scanned.load(.acquire);
 
-    if (job.outcome) |*out| {
-        switch (out.*) {
-            .done => {
-                s.status = .done;
-                s.scanned_frames = s.total_frames;
-            },
-            .cancelled => {
-                s.status = .cancelled;
-            },
-            .failed => |*f| {
-                s.status = .failed;
-                s.matches.clear();
-                s.clearError(app.gpa);
-                s.error_frame = f.frame_index;
-                s.error_msg = f.formatUser(app.gpa) catch null;
-            },
-        }
-    } else {
-        s.status = .cancelled;
+    switch (out) {
+        .done => {
+            s.status = .done;
+            s.scanned_frames = s.total_frames;
+        },
+        .cancelled => {
+            s.status = .cancelled;
+        },
+        .failed => |*f| {
+            s.status = .failed;
+            s.matches.clear();
+            s.clearError(app.gpa);
+            s.error_frame = f.frame_index;
+            s.error_msg = f.formatUser(app.gpa) catch null;
+        },
     }
 
     job.deinit();

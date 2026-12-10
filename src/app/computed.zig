@@ -68,7 +68,9 @@ pub const ComputedVariable = struct {
 
     /// Background scan control (UI thread owns `task` and `snapshot`).
     cancel: std.atomic.Value(bool) = .init(false),
-    task: ?Io.Future(void) = null,
+    done: Io.Event = .unset,
+    signal: ?*cv.Signal = null,
+    task: ?Io.Future(scan.ScanOutcome) = null,
     snapshot: ?scan.ScanSnapshot = null,
 
     /// Timeline lane presentation state (UI thread only).
@@ -81,14 +83,75 @@ pub const ComputedVariable = struct {
         v.cancel.store(true, .release);
     }
 
+    /// Arrange for `sig` to fire when the background scan finishes (or immediately if not scanning).
+    pub fn watchScan(v: *ComputedVariable, io: Io, gpa: Allocator, sig: *cv.Signal) void {
+        var old_sig: ?*cv.Signal = null;
+        const already_done = blk: {
+            v.mutex.lockUncancelable(io);
+            defer v.mutex.unlock(io);
+            if (v.task == null or v.done.isSet()) break :blk true;
+            old_sig = v.signal;
+            v.signal = sig.acquire();
+            break :blk false;
+        };
+        if (old_sig) |old| {
+            old.fire(io);
+            old.release(gpa);
+        }
+        if (already_done) sig.fire(io);
+    }
+
+    /// Non-blocking collection of a finished background scan task on the UI thread.
+    /// Returns true if no scan is running (either already idle or just collected).
+    pub fn collectIfDone(v: *ComputedVariable, io: Io, gpa: Allocator) bool {
+        const fut_ptr = &(v.task orelse return true);
+        if (!v.done.isSet()) return false;
+        var outcome = fut_ptr.await(io);
+        defer outcome.deinit(gpa);
+        v.task = null;
+        v.applyOutcome(io, gpa, &outcome);
+        if (v.snapshot) |*snap| {
+            snap.deinit(gpa);
+            v.snapshot = null;
+        }
+        return true;
+    }
+
+    fn applyOutcome(v: *ComputedVariable, io: Io, gpa: Allocator, outcome: *const scan.ScanOutcome) void {
+        const err_text: ?[]u8 = switch (outcome.*) {
+            .failed => |*f| f.formatUser(gpa) catch null,
+            .done, .cancelled => null,
+        };
+        const err_frame: ?usize = switch (outcome.*) {
+            .failed => |f| f.frame_index,
+            .done, .cancelled => null,
+        };
+        v.mutex.lockUncancelable(io);
+        defer v.mutex.unlock(io);
+        if (v.state == .failed) if (v.state.failed) |old| gpa.free(old);
+        v.error_frame = err_frame;
+        v.state = switch (outcome.*) {
+            .done => .done,
+            .cancelled => .cancelled,
+            .failed => .{ .failed = err_text },
+        };
+        v.version += 1;
+    }
+
     pub fn joinTask(v: *ComputedVariable, io: Io, gpa: Allocator) void {
         if (v.task) |*t| {
-            t.await(io);
+            var res = t.cancel(io);
+            res.deinit(gpa);
             v.task = null;
         }
         if (v.snapshot) |*snap| {
             snap.deinit(gpa);
             v.snapshot = null;
+        }
+        if (v.signal) |sig| {
+            sig.fire(io);
+            sig.release(gpa);
+            v.signal = null;
         }
     }
 
@@ -540,7 +603,9 @@ fn launchScan(app: *App, rt: *py.Runtime, v: *ComputedVariable) Allocator.Error!
     };
     v.task = app.io.concurrent(scanWorker, .{worker_args}) catch {
         // Fallback: run synchronously on calling thread if concurrent spawn fails.
-        scanWorker(worker_args);
+        var outcome = scanWorker(worker_args);
+        defer outcome.deinit(gpa);
+        v.applyOutcome(app.io, gpa, &outcome);
         if (v.snapshot) |*s| {
             s.deinit(gpa);
             v.snapshot = null;
@@ -577,10 +642,25 @@ fn onScalarChunk(ctx_raw: ?*anyopaque, chunk: scan.ScalarChunk) void {
     if (args.wake_sdl) console_mod.wakeSdl(null);
 }
 
-fn scanWorker(args: WorkerArgs) void {
+fn scanWorker(args: WorkerArgs) scan.ScanOutcome {
     const v = args.v;
-    const snap = &(v.snapshot orelse return);
-    var outcome = args.rt.eval(.{ .scan_scalar = .{
+    defer {
+        v.done.set(args.io);
+        const sig: ?*cv.Signal = blk: {
+            v.mutex.lockUncancelable(args.io);
+            defer v.mutex.unlock(args.io);
+            const s = v.signal;
+            v.signal = null;
+            break :blk s;
+        };
+        if (sig) |s| {
+            s.fire(args.io);
+            s.release(args.gpa);
+        }
+        if (args.wake_sdl) console_mod.wakeSdl(null);
+    }
+    const snap = &(v.snapshot orelse return .cancelled);
+    return args.rt.eval(.{ .scan_scalar = .{
         .snapshot = snap,
         .target = v.target(),
         .opts = .{
@@ -593,30 +673,6 @@ fn scanWorker(args: WorkerArgs) void {
             .on_chunk = onScalarChunk,
         },
     } }).scan;
-    defer outcome.deinit(args.gpa);
-
-    const err_text: ?[]u8 = switch (outcome) {
-        .failed => |*f| f.formatUser(args.gpa) catch null,
-        .done, .cancelled => null,
-    };
-    const err_frame: ?usize = switch (outcome) {
-        .failed => |f| f.frame_index,
-        .done, .cancelled => null,
-    };
-
-    {
-        v.mutex.lockUncancelable(args.io);
-        defer v.mutex.unlock(args.io);
-        if (v.state == .failed) if (v.state.failed) |old| args.gpa.free(old);
-        v.error_frame = err_frame;
-        v.state = switch (outcome) {
-            .done => .done,
-            .cancelled => .cancelled,
-            .failed => .{ .failed = err_text },
-        };
-        v.version += 1;
-    }
-    if (args.wake_sdl) console_mod.wakeSdl(null);
 }
 
 /// Remove a computed variable by name, cancelling & joining any active scan first.
@@ -651,15 +707,7 @@ pub fn update(app: *App) void {
     startPending(app);
     const python_busy = if (app.console.runtime) |rt| rt.isExecutingPython() else false;
     for (app.computed.vars.items) |v| {
-        if (v.task != null) {
-            const finished = blk: {
-                v.mutex.lockUncancelable(app.io);
-                defer v.mutex.unlock(app.io);
-                break :blk v.state != .scanning;
-            };
-            if (!finished) continue;
-            v.joinTask(app.io, app.gpa);
-        }
+        if (!v.collectIfDone(app.io, app.gpa)) continue;
 
         if (python_busy) continue;
         // Drain any frames edited while scanning or while a Python script held the GIL.

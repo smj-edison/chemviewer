@@ -330,16 +330,14 @@ fn checkParked(app: *App, parked: State.Parked) ParkProgress {
         .computed_scan => |cs| {
             const v = app.computed.findById(cs.var_id) orelse
                 return .{ .done = errReply(app, .runtime, "Computed variable was removed", .{}) };
+            if (!v.collectIfDone(app.io, app.gpa)) return .still_waiting;
             v.mutex.lockUncancelable(app.io);
             const st = v.state;
             const err_frame = v.error_frame;
             v.mutex.unlock(app.io);
             switch (st) {
                 .pending, .scanning => return .still_waiting,
-                .done => {
-                    v.joinTask(app.io, app.gpa);
-                    return .{ .done = py.Reply.okNone() };
-                },
+                .done => return .{ .done = py.Reply.okNone() },
                 .cancelled => {
                     computed_mod.removeById(app, cs.var_id);
                     return .{ .done = errReply(app, .keyboard_interrupt, "Interrupted", .{}) };
@@ -366,16 +364,14 @@ fn addVariableErrReply(app: *App, e: computed_mod.AddError, name: []const u8) py
 }
 
 fn finishOrParkComputedScan(app: *App, v: *computed_mod.ComputedVariable) DispatchOutcome {
+    if (!v.collectIfDone(app.io, app.gpa)) return .{ .park = .{ .computed_scan = .{ .var_id = v.id } } };
     v.mutex.lockUncancelable(app.io);
     const st = v.state;
     const err_frame = v.error_frame;
     v.mutex.unlock(app.io);
     switch (st) {
         .pending, .scanning => return .{ .park = .{ .computed_scan = .{ .var_id = v.id } } },
-        .done => {
-            v.joinTask(app.io, app.gpa);
-            return .{ .reply = py.Reply.okNone() };
-        },
+        .done => return .{ .reply = py.Reply.okNone() },
         .cancelled => {
             computed_mod.removeById(app, v.id);
             return .{ .reply = errReply(app, .keyboard_interrupt, "Interrupted", .{}) };
