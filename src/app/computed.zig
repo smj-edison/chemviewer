@@ -80,10 +80,6 @@ pub const ComputedVariable = struct {
     fitted: ?Scale = null,
     slot: cv.layout.Slot = .{},
 
-    pub fn requestCancel(v: *ComputedVariable) void {
-        v.cancel.store(true, .release);
-    }
-
     /// Arrange for `sig` to fire when the background scan finishes (or immediately if not scanning).
     pub fn watchScan(v: *ComputedVariable, io: Io, gpa: Allocator, sig: *cv.Signal) void {
         var old_sig: ?*cv.Signal = null;
@@ -139,7 +135,8 @@ pub const ComputedVariable = struct {
         v.version += 1;
     }
 
-    pub fn joinTask(v: *ComputedVariable, io: Io, gpa: Allocator) void {
+    pub fn deinit(v: *ComputedVariable, io: Io, gpa: Allocator) void {
+        v.cancel.store(true, .release);
         if (v.task) |*t| {
             var res = t.cancel(io);
             res.deinit(gpa);
@@ -154,11 +151,6 @@ pub const ComputedVariable = struct {
             sig.release(gpa);
             v.signal = null;
         }
-    }
-
-    pub fn deinit(v: *ComputedVariable, io: Io, gpa: Allocator) void {
-        v.requestCancel();
-        v.joinTask(io, gpa);
         gpa.free(v.name);
         if (v.unit) |u| gpa.free(u);
         switch (v.origin) {
@@ -207,7 +199,7 @@ pub const State = struct {
 
     pub fn clear(s: *State, io: Io, gpa: Allocator) void {
         // Signal cancel on every active scan first so concurrent workers stop in parallel.
-        for (s.vars.items) |v| v.requestCancel();
+        for (s.vars.items) |v| v.cancel.store(true, .release);
         for (s.vars.items) |v| v.deinit(io, gpa);
         s.vars.clearRetainingCapacity();
         s.setInputError(gpa, null);
@@ -1177,7 +1169,7 @@ pub fn dataPanelSection(app: *App) void {
                 const pct = if (n > 0) scanned * 100 / n else 0;
                 ui.textDisabled("  scanning {d}%", .{pct});
                 c.igSameLine(0, fs * 0.5);
-                if (c.igSmallButton("Stop")) v.requestCancel();
+                if (c.igSmallButton("Stop")) v.cancel.store(true, .release);
             },
             .failed => |msg| {
                 const err_col = if (app.style.theme == .light) ui.rgba(0.75, 0.10, 0.10, 1) else ui.rgba(1.0, 0.50, 0.45, 1);

@@ -217,7 +217,6 @@ fn deinitState(app: *App) void {
     app.session.deinit();
     app.clearSaveDialogMatches();
     app.clearLeaving();
-    app.fireLeaveSignal();
     app.picks.deinit(app.gpa);
     app.lasso_points.deinit(app.gpa);
 }
@@ -256,7 +255,7 @@ pub fn seconds(app: *const App) f64 {
 pub fn closeDocument(app: *App) void {
     app.find.resetForDocument(app.io, app.gpa);
     recall_mod.save(app);
-    app.stopSaving();
+    app.stopSavingCancelled();
     // Cancel & join any background computed scans before destroying `doc.source`!
     app.computed.clear(app.io, app.gpa);
     app.data.clear(app.gpa);
@@ -291,17 +290,12 @@ pub fn openFile(app: *App, path: []const u8) void {
 }
 
 pub fn openFileWith(app: *App, path: []const u8, offer_data: ?bool) void {
-    if (app.openFileAs(path)) recall_mod.openedWith(app, offer_data);
-}
-
-/// Without what was remembered of it. False if it couldn't be opened: it says why.
-pub fn openFileAs(app: *App, path: []const u8) bool {
-    app.openFileResult(path) catch return false;
-    return true;
+    app.openFileAs(path) catch return;
+    recall_mod.openedWith(app, offer_data);
 }
 
 /// Without what was remembered of it, returning the typed open error after posting a banner.
-pub fn openFileResult(app: *App, path: []const u8) !void {
+pub fn openFileAs(app: *App, path: []const u8) !void {
     app.endDrag(false);
     app.openFileInner(path) catch |e| {
         app.fail("Could not open {s}: {t}", .{ std.fs.path.basename(path), e });
@@ -2145,7 +2139,7 @@ fn finishSaveDialog(app: *App) void {
     if (app.save_what.document == app.documents_opened) {
         const path = copy[0..p.len];
         const fmt = cv.saving.resolveDialog(path, filter, app.save_what.filter_formats);
-        app.startSavingAs(app.save_what.what, path, fmt);
+        app.startSavingWith(app.save_what.what, path, fmt, null) catch {};
         if (app.saving != null) {
             const cmd: cv.commands.Command = switch (app.save_what.what) {
                 .frame => |idx| .{ .save = .{ .path = path, .what = .frame, .frame = .fromZero(idx) } },
@@ -2167,14 +2161,10 @@ pub fn saveFrame(app: *App, path: []const u8) void {
 }
 
 pub fn startSaving(app: *App, what: cv.saving.What, path: []const u8) void {
-    app.startSavingAs(what, path, cv.saving.formatForPath(path, .xyz));
+    app.startSavingWith(what, path, cv.saving.formatForPath(path, .xyz), null) catch {};
 }
 
-fn startSavingAs(app: *App, what: cv.saving.What, path: []const u8, format: cv.saving.Format) void {
-    app.startSavingResult(what, path, format, null) catch {};
-}
-
-pub fn startSavingResult(
+pub fn startSavingWith(
     app: *App,
     what: cv.saving.What,
     path: []const u8,
@@ -2288,7 +2278,7 @@ pub const Leaving = union(enum) {
 /// Arrange for `sig` to fire once the active `Leaving` modal/save finishes or cancels.
 pub fn watchLeaving(app: *App, sig: *cv.Signal) void {
     app.fireLeaveSignal();
-    if (app.leaving == null and app.saving == null) {
+    if (app.leaving == null) {
         sig.fire(app.io);
         return;
     }
@@ -2374,7 +2364,7 @@ fn leaveNow(app: *App) void {
         },
         .open => |op| {
             const p = op.buf[0..op.len];
-            app.openFileResult(p) catch |e| {
+            app.openFileAs(p) catch |e| {
                 app.leave_outcome = .{ .failed = e };
                 return;
             };
@@ -2400,7 +2390,7 @@ fn leaveNow(app: *App) void {
             app.leave_outcome = .completed;
         },
         .reload => {
-            recall_mod.reloadResult(app) catch |e| {
+            recall_mod.reload(app) catch |e| {
                 app.leave_outcome = .{ .failed = e };
                 return;
             };
@@ -3181,13 +3171,24 @@ const TestApp = struct {
 
     fn settle(t: *TestApp) !void {
         const d = &t.app.doc.?;
-        for (0..2000) |_| {
+        while (true) {
             d.stream.request(d.current);
             t.app.pullFrame();
             if (d.display.real.frame != null and d.display.real.index == d.current) return;
-            try io.sleep(.fromMilliseconds(1), .awake);
+            switch (d.stream.state(d.current)) {
+                .failed => return error.FrameUnavailable,
+                .ready => {
+                    t.app.pullFrame();
+                    if (d.display.real.frame != null and d.display.real.index == d.current) return;
+                    return error.FrameUnavailable;
+                },
+                .pending => {},
+            }
+            const sig = try cv.Signal.create(gpa);
+            defer sig.release(gpa);
+            d.stream.watch(d.current, sig, null, null);
+            sig.waitUncancelable(io);
         }
-        return error.TestTimeout;
     }
 
     fn setDistance(t: *TestApp, v: f64) void {
@@ -6478,7 +6479,7 @@ test "Ticket 04: Python editing commands, undo parity, save, streamed goto, moda
 
     var t: TestApp = try .init(1);
     defer t.deinit();
-    try expect(t.app.openFileAs(traj_path));
+    try t.app.openFileAs(traj_path);
     try t.show(0);
 
     // 1. Geometry edits + undo parity + fragment paste + delete + revert + save (.xyz & .traj).
@@ -6824,11 +6825,10 @@ test "D36 review regressions: streamed open/diff_ref settling, save Esc cancel, 
         \\    pass
     , .{cancel_out});
     try t.app.console.runtime.?.submit(save_script, .file, "<save_cancel>");
-    while (t.app.console.busy()) {
-        dispatch_mod.pump(&t.app);
-        if (t.app.saving != null) t.app.stopSavingCancelled(); // simulate Esc during save
-        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try expect(dispatch_mod.stepOneRequest(&t.app));
+    try expect(t.app.saving != null);
+    t.app.stopSavingCancelled(); // simulate Esc during save
+    dispatch_mod.driveUntilIdle(&t.app);
     try expect(!t.app.console.runtime.?.lastJobFailed());
 }
 
@@ -7966,8 +7966,7 @@ test "D37 Ticket 03: computed variables API, callables, zero_indexed, live edit 
     try std.testing.expectEqualStrings("°", t.app.computed.findByName("t(4, 3, 2, 1)").?.unit.?);
 
     // 6. Clean cancellation & closeDocument with active background scan (zero leaks).
-    const v_cancel = try computed_mod.addExpr(&t.app, "d(1, 2) + d(2, 3)", "to_cancel", null, true, false);
-    v_cancel.requestCancel();
+    _ = try computed_mod.addExpr(&t.app, "d(1, 2) + d(2, 3)", "to_cancel", null, true, false);
     t.app.closeDocument();
     try expectEqual(@as(usize, 0), t.app.computed.vars.items.len);
 }
@@ -8514,12 +8513,7 @@ test "dispatch: typed error returns independent of app.messages and Stop cancels
         \\except KeyboardInterrupt:
         \\    pass
     , .file, "<stop_computed>");
-    // Pump until the async computed scan is awaiting its Signal, then click Stop.
-    for (0..2000) |_| {
-        dispatch_mod.pump(&t.app);
-        if (t.app.console.active_await != null) break;
-        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try expect(dispatch_mod.stepOneRequest(&t.app));
     try expect(t.app.console.active_await != null);
     dispatch_mod.stop(&t.app);
     dispatch_mod.driveUntilIdle(&t.app);
@@ -8534,15 +8528,50 @@ test "dispatch: typed error returns independent of app.messages and Stop cancels
         \\except KeyboardInterrupt:
         \\    pass
     , .file, "<stop_find>");
-    for (0..2000) |_| {
-        dispatch_mod.pump(&t.app);
-        if (t.app.console.active_await != null) break;
-        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try expect(dispatch_mod.stepOneRequest(&t.app));
     try expect(t.app.console.active_await != null);
     dispatch_mod.stop(&t.app);
     dispatch_mod.driveUntilIdle(&t.app);
     try expect(!t.app.console.runtime.?.lastJobFailed());
     // Worker remains completely healthy afterwards.
     try runPython(&t, "assert cv.frame() == 1");
+
+    // 4. Cancelling a Leaving prompt while a background save is running wakes cv.close() without deadlock.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(TestApp.io, &pbuf);
+    const save_path = try std.fmt.allocPrint(TestApp.gpa, "{s}/bg.xyz", .{pbuf[0..dir_len]});
+    defer TestApp.gpa.free(save_path);
+
+    t.app.startSaving(.all, save_path);
+    try t.app.console.runtime.?.submit(
+        \\try:
+        \\    cv.close()
+        \\    assert False, "expected cancel error"
+        \\except RuntimeError:
+        \\    pass
+    , .file, "<leave_cancel_while_saving>");
+    try expect(dispatch_mod.stepOneRequest(&t.app));
+    try expect(t.app.leaving != null);
+    t.app.clearLeaving(); // user cancels Leaving prompt while background save may still be active
+    dispatch_mod.driveUntilIdle(&t.app);
+    t.app.waitSaving();
+    try expect(!t.app.console.runtime.?.lastJobFailed());
+
+    // 5. Closing the document during an in-flight cv.save() raises RuntimeError instead of returning None.
+    var sbuf: [512]u8 = undefined;
+    const close_save_script = try std.fmt.bufPrint(&sbuf,
+        \\try:
+        \\    cv.save("{s}", what="all")
+        \\    assert False, "expected RuntimeError on close mid-save"
+        \\except RuntimeError:
+        \\    pass
+    , .{save_path});
+    try t.app.console.runtime.?.submit(close_save_script, .file, "<close_mid_save>");
+    try expect(dispatch_mod.stepOneRequest(&t.app));
+    try expect(t.app.saving != null);
+    t.app.closeDocument();
+    dispatch_mod.driveUntilIdle(&t.app);
+    try expect(!t.app.console.runtime.?.lastJobFailed());
 }

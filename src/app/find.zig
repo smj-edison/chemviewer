@@ -179,6 +179,7 @@ pub const State = struct {
     total_frames: usize = 0,
     status: Status = .idle,
     document: u64 = 0,
+    scan_id: u64 = 0,
 
     matches: MatchSet = .{},
     error_msg: ?[]u8 = null,
@@ -297,27 +298,17 @@ pub fn stop(app: *App) void {
     }
 }
 
-/// Start an asynchronous background Find scan.
-/// Validates all arguments before mutating existing Find state.
+/// Start an asynchronous background Find scan, optionally firing `signal` when
+/// the scan finishes or cancels. Validates all arguments before mutating state
+/// and returns the new monotonic `scan_id`.
 pub fn startScan(
     app: *App,
     target_in: StartTarget,
     start_opt: ?FrameId,
     end_opt: ?FrameId,
     zero_indexed: bool,
-) StartError!void {
-    return startScanWithSignal(app, target_in, start_opt, end_opt, zero_indexed, null);
-}
-
-/// Same as `startScan`, optionally firing `signal` when the background scan finishes or cancels.
-pub fn startScanWithSignal(
-    app: *App,
-    target_in: StartTarget,
-    start_opt: ?FrameId,
-    end_opt: ?FrameId,
-    zero_indexed: bool,
     signal: ?*cv.Signal,
-) StartError!void {
+) StartError!u64 {
     const d = &(app.doc orelse return error.NoDocument);
     const n = d.frameCount();
     if (n == 0) return error.NoDocument;
@@ -397,6 +388,7 @@ pub fn startScanWithSignal(
     s.total_frames = new_scan_end - start_idx;
     s.status = .scanning;
     s.document = app.documents_opened;
+    s.scan_id += 1;
     s.note_len = 0;
     s.job = job;
 
@@ -407,6 +399,7 @@ pub fn startScanWithSignal(
         @memcpy(s.input_buf[0..copy_len], expr[0..copy_len]);
         s.input_buf[copy_len] = 0;
     }
+    return s.scan_id;
 }
 
 /// Drain streamed matches and finalize completed/cancelled/failed background scans.

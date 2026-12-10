@@ -32,22 +32,13 @@ const drag_mod = @import("drag.zig");
 
 pub const Origin = enum { ui, script };
 
-/// Execute a command from the UI, posting any error to the status bar and
-/// echoing the Python equivalent to the Console log on success.
+/// Execute a command from the UI, echoing the Python equivalent to the Console
+/// log on success or appending the error to the Console log on failure.
 pub fn ui(app: *App, cmd: Command) void {
-    runUiOpts(app, cmd, false);
-}
-
-/// Same as `ui`, marked verbose (shown in Console only when Verbose is on).
-pub fn uiVerbose(app: *App, cmd: Command) void {
-    runUiOpts(app, cmd, true);
-}
-
-fn runUiOpts(app: *App, cmd: Command, verbose: bool) void {
     var rep = exec(app, cmd, .ui);
     defer rep.deinit(app.gpa);
     switch (rep) {
-        .ok => echo(app, cmd, verbose),
+        .ok => echo(app, cmd, false),
         .err => |e| console_mod.appendError(app, e.message),
     }
 }
@@ -76,6 +67,9 @@ pub fn expandSelection(app: *App) void {
 /// was awaiting (if any).
 pub fn stop(app: *App) void {
     const s = &app.console;
+    // Mark runtime cancelled FIRST so cancelling the UI op below won't wake the
+    // worker into enqueuing a spurious `.finish` request.
+    if (s.runtime) |rt| rt.stop();
     if (s.active_await) |op| {
         s.active_await = null;
         switch (op) {
@@ -86,7 +80,6 @@ pub fn stop(app: *App) void {
             .goto, .diff_ref => {},
         }
     }
-    if (s.runtime) |rt| rt.stop();
 }
 
 /// Service console output and queued Python worker requests for one UI frame.
@@ -104,23 +97,27 @@ pub fn pump(app: *App) void {
 }
 
 /// Event-driven headless driver for `TestApp` and batch scripts: blocks on
-/// `Runtime.waitEvents` (no sleep-polling) until the active Python job finishes,
-/// servicing all `cv.*` requests, async `.finish` completions, and output chunks.
+/// `Runtime.waitRequest` (no sleep-polling) until the active Python job finishes.
 pub fn driveUntilIdle(app: *App) void {
     const rt = app.console.runtime orelse return;
-    var evs: [3]py.WaitEvent = undefined;
-    while (true) {
-        const n = rt.waitEvents(&evs, true);
-        if (n == 0) break;
-        for (evs[0..n]) |ev| switch (ev) {
-            .request => |item| serviceBridgeRequest(app, rt, item),
-            .output => |ch| appendOutputChunk(app, ch),
-        };
+    while (rt.waitRequest()) |item| {
+        drainRuntimeOutput(app, rt);
+        serviceBridgeRequest(app, rt, item);
     }
     drainRuntimeOutput(app, rt);
     computed_mod.update(app);
     find_mod.update(app);
     app.pollSaving();
+}
+
+/// Service one pending `cv.*` request (blocking until it arrives or the job ends).
+/// Used by tests that inspect or cancel an in-flight async operation deterministically.
+pub fn stepOneRequest(app: *App) bool {
+    const rt = app.console.runtime orelse return false;
+    const item = rt.waitRequest() orelse return false;
+    drainRuntimeOutput(app, rt);
+    serviceBridgeRequest(app, rt, item);
+    return true;
 }
 
 fn drainRuntimeOutput(app: *App, rt: *py.Runtime) void {
@@ -137,20 +134,13 @@ fn drainRuntimeOutput(app: *App, rt: *py.Runtime) void {
     }
 }
 
-fn appendOutputChunk(app: *App, ch: py.OutputChunk) void {
-    defer app.gpa.free(ch.text);
-    const trimmed = std.mem.trimEnd(u8, ch.text, "\r\n");
-    if (trimmed.len == 0) return;
-    app.console.log.append(if (ch.is_err) .err else .output, trimmed, false) catch {};
-}
-
 fn serviceBridgeRequest(app: *App, rt: *py.Runtime, item: py.BridgeRequest) void {
     var r = item.request;
     defer r.deinit(app.gpa);
     if (r == .finish) app.console.active_await = null;
     const step = handleScriptRequest(app, &r, item.zero_indexed);
     if (step == .await) app.console.active_await = step.await.finish;
-    rt.deliverStepReply(item.seq, step);
+    rt.deliver(item.seq, step);
 }
 
 // ------------------------------------------------ async signal helpers
@@ -163,29 +153,45 @@ fn wakeFnFor(app: *const App) ?*const fn (?*anyopaque) void {
     return if (app.console.use_sdl_wake) console_mod.wakeSdl else null;
 }
 
-fn awaitFrame(app: *App, idx: usize, comptime op_tag: enum { goto, diff_ref }) py.StepReply {
+fn awaitFrame(app: *App, doc_id: u64, idx: usize, comptime op_tag: enum { goto, diff_ref }) py.StepReply {
     const d = &(app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) });
+    if (app.documents_opened != doc_id or idx >= d.frameCount()) {
+        return .{ .done = errReply(app, .runtime, "Navigation superseded by document change", .{}) };
+    }
+    if (d.current != idx) {
+        return .{ .done = errReply(app, .runtime, "Navigation superseded", .{}) };
+    }
     d.stream.request(idx);
     app.pullFrame();
     if (d.display.real.frame != null and d.display.real.index == idx) {
         if (op_tag == .diff_ref) app.setReference();
         return .{ .done = py.Reply.okNone() };
     }
-    if (d.stream.state(idx) == .failed) {
-        return .{ .done = errReply(app, .runtime, "Frame {d} could not be read", .{idx + 1}) };
+    switch (d.stream.state(idx)) {
+        .failed => return .{ .done = errReply(app, .runtime, "Frame {d} could not be read", .{idx + 1}) },
+        .ready => {
+            // The worker may have finished between `pullFrame()` and `state()`.
+            app.pullFrame();
+            if (d.display.real.frame != null and d.display.real.index == idx) {
+                if (op_tag == .diff_ref) app.setReference();
+                return .{ .done = py.Reply.okNone() };
+            }
+            return .{ .done = errReply(app, .runtime, "Could not display frame {d}", .{idx + 1}) };
+        },
+        .pending => {},
     }
     const sig = makeSignal(app) orelse return .{ .done = errReply(app, .runtime, "out of memory", .{}) };
     d.stream.watch(idx, sig, wakeFnFor(app), null);
     const finish_op: py.FinishOp = switch (op_tag) {
-        .goto => .{ .goto = idx },
-        .diff_ref => .{ .diff_ref = idx },
+        .goto => .{ .goto = .{ .document = doc_id, .index = idx } },
+        .diff_ref => .{ .diff_ref = .{ .document = doc_id, .index = idx } },
     };
     return .{ .await = .{ .signal = sig, .finish = finish_op } };
 }
 
 fn settleDocumentFrame(app: *App) py.StepReply {
     const d = &(app.doc orelse return .{ .done = py.Reply.okNone() });
-    return awaitFrame(app, d.current, .goto);
+    return awaitFrame(app, app.documents_opened, d.current, .goto);
 }
 
 fn finishOrAwaitComputedScan(app: *App, v: *computed_mod.ComputedVariable) py.StepReply {
@@ -200,9 +206,8 @@ fn finishOrAwaitComputedScan(app: *App, v: *computed_mod.ComputedVariable) py.St
     v.mutex.unlock(app.io);
     switch (st) {
         .pending, .scanning => {
-            const sig = makeSignal(app) orelse return .{ .done = errReply(app, .runtime, "out of memory", .{}) };
-            v.watchScan(app.io, app.gpa, sig);
-            return .{ .await = .{ .signal = sig, .finish = .{ .computed = v.id } } };
+            computed_mod.removeById(app, v.id);
+            return .{ .done = errReply(app, .runtime, "Computed scan aborted", .{}) };
         },
         .done => return .{ .done = py.Reply.okNone() },
         .cancelled => {
@@ -218,7 +223,7 @@ fn finishOrAwaitComputedScan(app: *App, v: *computed_mod.ComputedVariable) py.St
 }
 
 fn awaitLeaving(app: *App, doc_id: u64, kind: py.LeaveKind) py.StepReply {
-    if (app.leaving != null or app.saving != null) {
+    if (app.leaving != null) {
         const sig = makeSignal(app) orelse return .{ .done = errReply(app, .runtime, "out of memory", .{}) };
         app.watchLeaving(sig);
         return .{ .await = .{ .signal = sig, .finish = .{ .leaving = .{ .document = doc_id, .kind = kind } } } };
@@ -227,9 +232,7 @@ fn awaitLeaving(app: *App, doc_id: u64, kind: py.LeaveKind) py.StepReply {
 }
 
 fn finishLeaving(app: *App, doc_id: u64, kind: py.LeaveKind) py.StepReply {
-    if (app.leaving != null or app.saving != null) {
-        return awaitLeaving(app, doc_id, kind);
-    }
+    if (app.leaving != null) return awaitLeaving(app, doc_id, kind);
     switch (app.leave_outcome) {
         .failed => |e| return .{ .done = errReply(app, .runtime, "Operation failed: {t}", .{e}) },
         .cancelled => return .{ .done = errReply(app, .runtime, "Cancelled by user", .{}) },
@@ -246,13 +249,11 @@ fn finishLeaving(app: *App, doc_id: u64, kind: py.LeaveKind) py.StepReply {
 
 fn finish(app: *App, op: py.FinishOp) py.StepReply {
     switch (op) {
-        .goto => |idx| return awaitFrame(app, idx, .goto),
-        .diff_ref => |idx| return awaitFrame(app, idx, .diff_ref),
+        .goto => |g| return awaitFrame(app, g.document, g.index, .goto),
+        .diff_ref => |g| return awaitFrame(app, g.document, g.index, .diff_ref),
         .save => {
             app.pollSaving();
-            if (app.saving != null) {
-                app.waitSaving();
-            }
+            if (app.saving != null) app.waitSaving();
             if (app.save_cancelled) {
                 app.save_cancelled = false;
                 return .{ .done = errReply(app, .runtime, "Save cancelled", .{}) };
@@ -264,9 +265,9 @@ fn finish(app: *App, op: py.FinishOp) py.StepReply {
             return .{ .done = py.Reply.okNone() };
         },
         .leaving => |lv| return finishLeaving(app, lv.document, lv.kind),
-        .find => {
+        .find => |scan_id| {
             find_mod.update(app);
-            if (app.find.isScanning()) {
+            if (app.find.scan_id != scan_id or app.find.isScanning()) {
                 return .{ .done = errReply(app, .runtime, "Find scan was superseded", .{}) };
             }
             return .{ .done = switch (app.find.status) {
@@ -292,12 +293,12 @@ fn finish(app: *App, op: py.FinishOp) py.StepReply {
 // ------------------------------------------------ script request dispatch
 
 fn handleScriptRequest(app: *App, req: *py.Request, zero_indexed: bool) py.StepReply {
-    switch (req.*) {
-        .query => |q| return .{ .done = executeQuery(app, q) },
-        .finish => |op| return finish(app, op),
-        .find_callable => |fc| {
-            const sig = makeSignal(app) orelse return .{ .done = errReply(app, .runtime, "out of memory", .{}) };
-            find_mod.startScanWithSignal(
+    return switch (req.*) {
+        .query => |q| .{ .done = executeQuery(app, q) },
+        .finish => |op| finish(app, op),
+        .find_callable => |fc| blk: {
+            const sig = makeSignal(app) orelse break :blk .{ .done = errReply(app, .runtime, "out of memory", .{}) };
+            const scan_id = find_mod.startScan(
                 app,
                 .{ .callable = .{ .abi = fc.abi, .obj = fc.callable, .label = fc.label } },
                 fc.start,
@@ -306,119 +307,18 @@ fn handleScriptRequest(app: *App, req: *py.Request, zero_indexed: bool) py.StepR
                 sig,
             ) catch |e| {
                 sig.release(app.gpa);
-                return .{ .done = findStartErrReply(app, e) };
+                break :blk .{ .done = findStartErrReply(app, e) };
             };
-            return .{ .await = .{ .signal = sig, .finish = .find } };
+            break :blk .{ .await = .{ .signal = sig, .finish = .{ .find = scan_id } } };
         },
-        .add_variable_callable => |*cb| {
+        .add_variable_callable => |*cb| blk: {
             const v = computed_mod.addCallable(app, cb.callable, cb.abi, cb.name, cb.unit, cb.plot, cb.zero_indexed) catch |e|
-                return .{ .done = addVariableErrReply(app, e, cb.name) };
+                break :blk .{ .done = addVariableErrReply(app, e, cb.name) };
             cb.transferred = true;
-            return finishOrAwaitComputedScan(app, v);
+            break :blk finishOrAwaitComputedScan(app, v);
         },
-        .command => |cmd| {
-            switch (cmd) {
-                .find => |f| {
-                    const sig = makeSignal(app) orelse return .{ .done = errReply(app, .runtime, "out of memory", .{}) };
-                    find_mod.startScanWithSignal(app, .{ .expr = f.expr }, f.start, f.end, zero_indexed, sig) catch |e| {
-                        sig.release(app.gpa);
-                        return .{ .done = findStartErrReply(app, e) };
-                    };
-                    return .{ .await = .{ .signal = sig, .finish = .find } };
-                },
-                .next_match, .prev_match => {
-                    const idx = find_mod.stepMatch(app, cmd == .next_match) catch |e|
-                        return .{ .done = findStepErrReply(app, e) };
-                    return awaitFrame(app, idx, .goto);
-                },
-                .add_variable => |av| {
-                    const v = computed_mod.addExpr(app, av.expr, av.name, av.unit, av.plot, zero_indexed) catch |e|
-                        return .{ .done = addVariableErrReply(app, e, av.name orelse av.expr) };
-                    return finishOrAwaitComputedScan(app, v);
-                },
-                .goto => |g| {
-                    const d = &(app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) });
-                    const idx = g.frame.toZero() orelse return .{ .done = errReply(app, .index, "Frame index must be >= 1", .{}) };
-                    if (idx >= d.frameCount()) return .{ .done = errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() }) };
-                    app.setFrame(idx);
-                    return awaitFrame(app, idx, .goto);
-                },
-                .diff_ref => |dr| {
-                    const d = &(app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) });
-                    if (dr.frame) |fid| {
-                        const idx = fid.toZero() orelse return .{ .done = errReply(app, .index, "Frame index must be >= 1", .{}) };
-                        if (idx >= d.frameCount()) return .{ .done = errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() }) };
-                        app.setFrame(idx);
-                        return awaitFrame(app, idx, .diff_ref);
-                    }
-                    if (d.display.real.frame == null) return .{ .done = errReply(app, .runtime, "No frame is shown", .{}) };
-                    app.setReference();
-                    return .{ .done = py.Reply.okNone() };
-                },
-                .save => |sv| {
-                    const what = resolveSaveWhat(app, sv) catch |e| return .{ .done = saveWhatErrReply(app, e) };
-                    const sig = makeSignal(app) orelse return .{ .done = errReply(app, .runtime, "out of memory", .{}) };
-                    app.startSavingResult(what, sv.path, cv.saving.formatForPath(sv.path, .xyz), sig) catch |e| {
-                        sig.release(app.gpa);
-                        return .{ .done = saveStartErrReply(app, sv.path, e) };
-                    };
-                    return .{ .await = .{ .signal = sig, .finish = .save } };
-                },
-                .open => |op| {
-                    if (!op.discard and (app.session.anyUnsaved() or app.saving != null)) {
-                        const doc_id = app.documents_opened;
-                        app.leave_outcome = .none;
-                        app.leaveToOpenWith(op.path, op.offer_data);
-                        return awaitLeaving(app, doc_id, .open);
-                    }
-                    const rep = exec(app, cmd, .script);
-                    if (rep == .err) return .{ .done = rep };
-                    return settleDocumentFrame(app);
-                },
-                .reload => |rl| {
-                    const d = app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) };
-                    if (d.remembered_as == null) return .{ .done = errReply(app, .runtime, "Current structure has no file on disk to reload", .{}) };
-                    if (!rl.discard and (app.session.anyUnsaved() or app.saving != null)) {
-                        const doc_id = app.documents_opened;
-                        app.leave_outcome = .none;
-                        app.leave(.reload);
-                        return awaitLeaving(app, doc_id, .reload);
-                    }
-                    const rep = exec(app, cmd, .script);
-                    if (rep == .err) return .{ .done = rep };
-                    return settleDocumentFrame(app);
-                },
-                .close => |cl| {
-                    if (app.doc == null) return .{ .done = py.Reply.okNone() };
-                    if (!cl.discard and (app.session.anyUnsaved() or app.saving != null)) {
-                        const doc_id = app.documents_opened;
-                        app.leave_outcome = .none;
-                        app.leave(.close);
-                        return awaitLeaving(app, doc_id, .close);
-                    }
-                    return .{ .done = exec(app, cmd, .script) };
-                },
-                .paste => |p| {
-                    const has_frame = if (app.doc) |d| d.display.real.frame != null else false;
-                    if ((p.as_new or !has_frame) and !p.discard and (app.session.anyUnsaved() or app.saving != null)) {
-                        // Validate structure before popping the modal so bad input raises immediately.
-                        var probe = cv.source.openBytes(app.gpa, p.text) catch |e|
-                            return .{ .done = errReply(app, .value, "Could not parse pasted structure ({t})", .{e}) };
-                        probe.source.deinit(app.io, app.gpa);
-                        const doc_id = app.documents_opened;
-                        app.leave_outcome = .none;
-                        app.leaveToPaste(p.text);
-                        return awaitLeaving(app, doc_id, .paste);
-                    }
-                    const rep = exec(app, cmd, .script);
-                    if (rep == .err) return .{ .done = rep };
-                    if (p.as_new or !has_frame) return settleDocumentFrame(app);
-                    return .{ .done = rep };
-                },
-                else => return .{ .done = exec(app, cmd, .script) },
-            }
-        },
-    }
+        .command => |cmd| execStep(app, cmd, .script, zero_indexed),
+    };
 }
 
 // ------------------------------------------------ error formatting helpers
@@ -522,42 +422,140 @@ fn resolveSaveWhat(app: *const App, sv: @FieldType(Command, "save")) !cv.saving.
 // ------------------------------------------------ single command switch
 
 /// Single command execution path shared by UI and Python scripts.
+/// UI callers are non-blocking; scripts use `execStep` so async operations
+/// suspend on a one-shot `cv.Signal`.
 pub fn exec(app: *App, cmd: Command, origin: Origin) py.Reply {
-    switch (cmd) {
-        // ---- File
-        .open => |op| {
-            app.openFileResult(op.path) catch |e|
-                return errReply(app, .runtime, "Could not open {s}: {t}", .{ std.fs.path.basename(op.path), e });
-            recall_mod.openedWith(app, op.offer_data);
+    return switch (execStep(app, cmd, origin, false)) {
+        .done => |rep| rep,
+        .await => |a| {
+            a.signal.release(app.gpa);
             return py.Reply.okNone();
+        },
+    };
+}
+
+fn execStep(app: *App, cmd: Command, origin: Origin, zero_indexed: bool) py.StepReply {
+    switch (cmd) {
+        .open => |op| {
+            if (origin == .script and !op.discard and (app.session.anyUnsaved() or app.saving != null)) {
+                const doc_id = app.documents_opened;
+                app.leave_outcome = .none;
+                app.leaveToOpenWith(op.path, op.offer_data);
+                return awaitLeaving(app, doc_id, .open);
+            }
+            app.openFileAs(op.path) catch |e|
+                return .{ .done = errReply(app, .runtime, "Could not open {s}: {t}", .{ std.fs.path.basename(op.path), e }) };
+            recall_mod.openedWith(app, op.offer_data);
+            return if (origin == .script) settleDocumentFrame(app) else .{ .done = py.Reply.okNone() };
         },
         .save => |sv| {
-            const what = resolveSaveWhat(app, sv) catch |e| return saveWhatErrReply(app, e);
-            app.startSavingResult(what, sv.path, cv.saving.formatForPath(sv.path, .xyz), null) catch |e|
-                return saveStartErrReply(app, sv.path, e);
-            return py.Reply.okNone();
+            const what = resolveSaveWhat(app, sv) catch |e| return .{ .done = saveWhatErrReply(app, e) };
+            const format = cv.saving.formatForPath(sv.path, .xyz);
+            if (origin == .script) {
+                const sig = makeSignal(app) orelse return .{ .done = errReply(app, .runtime, "out of memory", .{}) };
+                app.startSavingWith(what, sv.path, format, sig) catch |e| {
+                    sig.release(app.gpa);
+                    return .{ .done = saveStartErrReply(app, sv.path, e) };
+                };
+                return .{ .await = .{ .signal = sig, .finish = .save } };
+            }
+            app.startSavingWith(what, sv.path, format, null) catch |e|
+                return .{ .done = saveStartErrReply(app, sv.path, e) };
+            return .{ .done = py.Reply.okNone() };
         },
-        .reload => {
-            recall_mod.reloadResult(app) catch |e| return switch (e) {
+        .reload => |rl| {
+            if (origin == .script and !rl.discard and (app.session.anyUnsaved() or app.saving != null)) {
+                const d = app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) };
+                if (d.remembered_as == null) return .{ .done = errReply(app, .runtime, "Current structure has no file on disk to reload", .{}) };
+                const doc_id = app.documents_opened;
+                app.leave_outcome = .none;
+                app.leave(.reload);
+                return awaitLeaving(app, doc_id, .reload);
+            }
+            recall_mod.reload(app) catch |e| return .{ .done = switch (e) {
                 error.NoDocument => errReply(app, .runtime, "No document is open", .{}),
                 error.NoFileOnDisk => errReply(app, .runtime, "Current structure has no file on disk to reload", .{}),
                 else => errReply(app, .runtime, "Could not reload: {t}", .{e}),
-            };
-            return py.Reply.okNone();
+            } };
+            return if (origin == .script) settleDocumentFrame(app) else .{ .done = py.Reply.okNone() };
         },
-        .close => {
+        .close => |cl| {
+            if (app.doc == null) return .{ .done = py.Reply.okNone() };
+            if (origin == .script and !cl.discard and (app.session.anyUnsaved() or app.saving != null)) {
+                const doc_id = app.documents_opened;
+                app.leave_outcome = .none;
+                app.leave(.close);
+                return awaitLeaving(app, doc_id, .close);
+            }
             app.closeDocument();
-            return py.Reply.okNone();
+            return .{ .done = py.Reply.okNone() };
         },
+        .goto => |g| {
+            const d = app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) };
+            const idx = g.frame.toZero() orelse return .{ .done = errReply(app, .index, "Frame index must be >= 1", .{}) };
+            if (idx >= d.frameCount()) return .{ .done = errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() }) };
+            app.setFrame(idx);
+            return if (origin == .script) awaitFrame(app, app.documents_opened, idx, .goto) else .{ .done = py.Reply.okNone() };
+        },
+        .diff_ref => |dr| {
+            const d = &(app.doc orelse return .{ .done = errReply(app, .runtime, "No document is open", .{}) });
+            if (dr.frame) |fid| {
+                const idx = fid.toZero() orelse return .{ .done = errReply(app, .index, "Frame index must be >= 1", .{}) };
+                if (idx >= d.frameCount()) return .{ .done = errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() }) };
+                app.setFrame(idx);
+                if (origin == .script) return awaitFrame(app, app.documents_opened, idx, .diff_ref);
+                app.pullFrame();
+            }
+            if (d.display.real.frame == null) return .{ .done = errReply(app, .runtime, "No frame is shown", .{}) };
+            app.setReference();
+            return .{ .done = py.Reply.okNone() };
+        },
+        .paste => |p| {
+            const has_frame = if (app.doc) |d| d.display.real.frame != null else false;
+            if (origin == .script and (p.as_new or !has_frame) and !p.discard and (app.session.anyUnsaved() or app.saving != null)) {
+                var probe = cv.source.openBytes(app.gpa, p.text) catch |e|
+                    return .{ .done = errReply(app, .value, "Could not parse pasted structure ({t})", .{e}) };
+                probe.source.deinit(app.io, app.gpa);
+                const doc_id = app.documents_opened;
+                app.leave_outcome = .none;
+                app.leaveToPaste(p.text);
+                return awaitLeaving(app, doc_id, .paste);
+            }
+            const rep = applyPaste(app, p);
+            if (rep == .err) return .{ .done = rep };
+            return if (origin == .script and (p.as_new or !has_frame)) settleDocumentFrame(app) else .{ .done = rep };
+        },
+        .find => |f| {
+            if (origin == .script) {
+                const sig = makeSignal(app) orelse return .{ .done = errReply(app, .runtime, "out of memory", .{}) };
+                const scan_id = find_mod.startScan(app, .{ .expr = f.expr }, f.start, f.end, zero_indexed, sig) catch |e| {
+                    sig.release(app.gpa);
+                    return .{ .done = findStartErrReply(app, e) };
+                };
+                return .{ .await = .{ .signal = sig, .finish = .{ .find = scan_id } } };
+            }
+            _ = find_mod.startScan(app, .{ .expr = f.expr }, f.start, f.end, false, null) catch |e|
+                return .{ .done = findStartErrReply(app, e) };
+            return .{ .done = py.Reply.okNone() };
+        },
+        .next_match, .prev_match => {
+            const idx = find_mod.stepMatch(app, cmd == .next_match) catch |e| return .{ .done = findStepErrReply(app, e) };
+            return if (origin == .script) awaitFrame(app, app.documents_opened, idx, .goto) else .{ .done = py.Reply.okNone() };
+        },
+        .add_variable => |av| {
+            const v = computed_mod.addExpr(app, av.expr, av.name, av.unit, av.plot, if (origin == .script) zero_indexed else false) catch |e|
+                return .{ .done = addVariableErrReply(app, e, av.name orelse av.expr) };
+            return if (origin == .script) finishOrAwaitComputedScan(app, v) else .{ .done = py.Reply.okNone() };
+        },
+        else => return .{ .done = execSync(app, cmd, origin) },
+    }
+}
+
+fn execSync(app: *App, cmd: Command, origin: Origin) py.Reply {
+    switch (cmd) {
+        .open, .save, .reload, .close, .goto, .diff_ref, .paste, .find, .next_match, .prev_match, .add_variable => unreachable,
 
         // ---- Navigation & playback
-        .goto => |g| {
-            const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
-            const idx = g.frame.toZero() orelse return errReply(app, .index, "Frame index must be >= 1", .{});
-            if (idx >= d.frameCount()) return errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() });
-            app.setFrame(idx);
-            return py.Reply.okNone();
-        },
         .play => {
             const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});
             if (d.frameCount() < 2) return errReply(app, .runtime, "Need at least 2 frames to play", .{});
@@ -669,7 +667,6 @@ pub fn exec(app: *App, cmd: Command, origin: Origin) py.Reply {
             };
             return py.Reply.okNone();
         },
-        .paste => |p| return applyPaste(app, p),
         .revert_frame => {
             if (app.doc == null) return errReply(app, .runtime, "No document is open", .{});
             app.revertFrame();
@@ -685,18 +682,6 @@ pub fn exec(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
 
         // ---- Diff
-        .diff_ref => |dr| {
-            const d = &(app.doc orelse return errReply(app, .runtime, "No document is open", .{}));
-            if (dr.frame) |fid| {
-                const idx = fid.toZero() orelse return errReply(app, .index, "Frame index must be >= 1", .{});
-                if (idx >= d.frameCount()) return errReply(app, .index, "Frame {d} out of range (1..{d})", .{ idx + 1, d.frameCount() });
-                app.setFrame(idx);
-                app.pullFrame();
-            }
-            if (d.display.real.frame == null) return errReply(app, .runtime, "No frame is shown", .{});
-            app.setReference();
-            return py.Reply.okNone();
-        },
         .clear_diff => {
             app.clearDiff();
             return py.Reply.okNone();
@@ -1007,29 +992,12 @@ pub fn exec(app: *App, cmd: Command, origin: Origin) py.Reply {
         },
 
         // ---- Find frames
-        .find => |f| {
-            find_mod.startScan(app, .{ .expr = f.expr }, f.start, f.end, false) catch |e| return findStartErrReply(app, e);
-            return py.Reply.okNone();
-        },
         .clear_find => {
             find_mod.clear(app);
             return py.Reply.okNone();
         },
-        .next_match => {
-            _ = find_mod.stepMatch(app, true) catch |e| return findStepErrReply(app, e);
-            return py.Reply.okNone();
-        },
-        .prev_match => {
-            _ = find_mod.stepMatch(app, false) catch |e| return findStepErrReply(app, e);
-            return py.Reply.okNone();
-        },
 
         // ---- Computed variables
-        .add_variable => |av| {
-            _ = computed_mod.addExpr(app, av.expr, av.name, av.unit, av.plot, false) catch |e|
-                return addVariableErrReply(app, e, av.name orelse av.expr);
-            return py.Reply.okNone();
-        },
         .remove_variable => |rv| {
             computed_mod.removeByName(app, rv.name) catch
                 return errReply(app, .value, "No computed variable named '{s}'", .{rv.name});
@@ -1298,7 +1266,7 @@ fn loadFrameForQuery(app: *App, frame_opt: ?FrameId) union(enum) { ok: QueryFram
     return .{ .ok = .{ .frame = shown, .owned = false } };
 }
 
-pub fn executeQuery(app: *App, q: py.Query) py.Reply {
+fn executeQuery(app: *App, q: py.Query) py.Reply {
     switch (q) {
         .frame => {
             const d = app.doc orelse return errReply(app, .runtime, "No document is open", .{});

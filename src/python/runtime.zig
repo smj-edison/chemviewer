@@ -94,11 +94,11 @@ pub const FindCallable = struct {
 pub const LeaveKind = enum { open, reload, close, paste };
 
 pub const FinishOp = union(enum) {
-    goto: usize,
-    diff_ref: usize,
+    goto: struct { document: u64, index: usize },
+    diff_ref: struct { document: u64, index: usize },
     save,
     leaving: struct { document: u64, kind: LeaveKind },
-    find,
+    find: u64,
     computed: u64,
 };
 
@@ -150,11 +150,6 @@ pub const StepReply = union(enum) {
         }
         sr.* = .{ .done = Reply.okNone() };
     }
-};
-
-pub const WaitEvent = union(enum) {
-    request: BridgeRequest,
-    output: OutputChunk,
 };
 
 pub const EvalOp = union(enum) {
@@ -333,14 +328,14 @@ pub const Runtime = struct {
     ctx_one: CapsuleCtx = undefined,
     ctx_zero: CapsuleCtx = undefined,
 
-    /// Compact shared state guarded by `state_mu`; blocking waits use `std.Io`
-    /// queues (`jobs`, `requests`, `replies`, `outputs`) and one-shot events/signals.
+    /// Compact shared state guarded by `state_mu` (lock order: always `GIL -> state_mu`).
+    /// Blocking waits use `std.Io` queues and one-shot events/signals.
     state_mu: Io.Mutex = .init,
     ready_ev: Io.Event = .unset,
     init_ok: bool = false,
     stopping: bool = false,
     stopping_atomic: std.atomic.Value(bool) = .init(false),
-    worker_tid: std.atomic.Value(c_ulong) = .init(0),
+    worker_tid: c_ulong = 0,
     active_scans: usize = 0,
     scans_drained: Io.Event = .unset,
     scan_env: ?scan.ScanEnv = null,
@@ -384,7 +379,8 @@ pub const Runtime = struct {
     pub fn init(io: Io, gpa: Allocator, opts: Options) !*Runtime {
         const a = try ensureGlobalAbi(io, opts.explicit_python, opts.remembered_python);
         const rt = try gpa.create(Runtime);
-        errdefer gpa.destroy(rt);
+        var destroy_on_err = true;
+        errdefer if (destroy_on_err) gpa.destroy(rt);
         rt.* = .{
             .io = io,
             .gpa = gpa,
@@ -404,6 +400,7 @@ pub const Runtime = struct {
         // Wait until the worker finishes initializing its Python namespace.
         rt.ready_ev.waitUncancelable(io);
         if (!rt.init_ok) {
+            destroy_on_err = false;
             rt.deinit();
             return error.ProbeFailed;
         }
@@ -487,12 +484,6 @@ pub const Runtime = struct {
         return rt.running;
     }
 
-    pub fn isCancelRequested(rt: *Runtime) bool {
-        rt.state_mu.lockUncancelable(rt.io);
-        defer rt.state_mu.unlock(rt.io);
-        return rt.cancel_requested;
-    }
-
     pub fn lastJobFailed(rt: *Runtime) bool {
         rt.state_mu.lockUncancelable(rt.io);
         defer rt.state_mu.unlock(rt.io);
@@ -527,9 +518,10 @@ pub const Runtime = struct {
         const owned_file = try rt.gpa.dupe(u8, filename);
         errdefer rt.gpa.free(owned_file);
         const cancel_sig = try cv.Signal.create(rt.gpa);
-        errdefer cancel_sig.release(rt.gpa);
+        var sigs_owned = true;
+        errdefer if (sigs_owned) cancel_sig.release(rt.gpa);
         const done_sig = try cv.Signal.create(rt.gpa);
-        errdefer done_sig.release(rt.gpa);
+        errdefer if (sigs_owned) done_sig.release(rt.gpa);
 
         const old_sigs = blk: {
             rt.state_mu.lockUncancelable(rt.io);
@@ -540,6 +532,7 @@ pub const Runtime = struct {
             const prev_done = rt.job_done;
             rt.job_cancel = cancel_sig;
             rt.job_done = done_sig;
+            sigs_owned = false;
             rt.running = true;
             rt.cancel_requested = false;
             rt.last_job_failed = false;
@@ -553,9 +546,9 @@ pub const Runtime = struct {
             .mode = mode,
             .filename = owned_file,
         }) catch {
-            // `beginShutdown()` raced with submit and closed `jobs`.
-            rt.gpa.free(owned_code);
-            rt.gpa.free(owned_file);
+            // `beginShutdown()` raced with submit and closed `jobs`; `errdefer`
+            // frees `owned_code`/`owned_file` while `rt.job_cancel`/`rt.job_done`
+            // remain owned by `rt` (released on `deinit`).
             const ds: ?*cv.Signal = blk: {
                 rt.state_mu.lockUncancelable(rt.io);
                 defer rt.state_mu.unlock(rt.io);
@@ -580,8 +573,8 @@ pub const Runtime = struct {
             const cs = if (rt.job_cancel) |s| s.acquire() else null;
             const seq = rt.active_req_seq;
             rt.active_req_seq = 0;
-            const inject_async = !rt.in_round_trip;
-            break :blk .{ cs, seq, inject_async };
+            const was_in_round_trip = rt.in_round_trip;
+            break :blk .{ cs, seq, was_in_round_trip };
         };
         if (res[0]) |s| {
             defer s.release(rt.gpa);
@@ -590,15 +583,20 @@ pub const Runtime = struct {
         if (res[1] != 0) {
             rt.replies.putOneUncancelable(rt.io, .{ .interrupted = res[1] }) catch {};
         }
-        if (res[2]) rt.injectKeyboardInterrupt();
+        if (!res[2]) rt.injectKeyboardInterrupt();
     }
 
+    /// Acquire the GIL first, then `state_mu` (matching the `GIL -> state_mu` lock
+    /// order), and inject an async `KeyboardInterrupt` only if the worker is still
+    /// actively executing Python for a cancelled/stopping job.
     fn injectKeyboardInterrupt(rt: *Runtime) void {
-        const tid = rt.worker_tid.load(.acquire);
-        if (tid != 0) {
-            const gstate = rt.abi.PyGILState_Ensure();
-            defer rt.abi.PyGILState_Release(gstate);
-            _ = rt.abi.PyThreadState_SetAsyncExc(tid, rt.abi.keyboard_interrupt);
+        const gstate = rt.abi.PyGILState_Ensure();
+        defer rt.abi.PyGILState_Release(gstate);
+        rt.state_mu.lockUncancelable(rt.io);
+        defer rt.state_mu.unlock(rt.io);
+        if ((rt.cancel_requested or rt.stopping) and rt.worker_tid != 0 and !rt.in_round_trip) {
+            _ = rt.abi.PyThreadState_SetAsyncExc(rt.worker_tid, rt.abi.keyboard_interrupt);
+            rt.cancel_requested = false;
         }
     }
 
@@ -610,8 +608,8 @@ pub const Runtime = struct {
     }
 
     /// Deliver a `StepReply` (`.done` or `.await`) for `seq` obtained from `takeRequest`
-    /// or `waitEvents`. Silently frees `step` if `seq` was already interrupted or closed.
-    pub fn deliverStepReply(rt: *Runtime, seq: u64, step: StepReply) void {
+    /// or `waitRequest`. Silently frees `step` if `seq` was already interrupted or closed.
+    pub fn deliver(rt: *Runtime, seq: u64, step: StepReply) void {
         const accept = blk: {
             rt.state_mu.lockUncancelable(rt.io);
             defer rt.state_mu.unlock(rt.io);
@@ -630,11 +628,6 @@ pub const Runtime = struct {
         };
     }
 
-    /// Shorthand for synchronous completion (`StepReply.done`).
-    pub fn deliverReply(rt: *Runtime, seq: u64, reply: Reply) void {
-        rt.deliverStepReply(seq, .{ .done = reply });
-    }
-
     /// Non-blocking drain of captured stdout/stderr chunks into `out` (caller frees each `.text`).
     pub fn drainOutput(rt: *Runtime, out: *std.ArrayList(OutputChunk)) Allocator.Error!void {
         var buf: [32]OutputChunk = undefined;
@@ -649,112 +642,57 @@ pub const Runtime = struct {
     }
 
     /// Event-driven wait for headless drivers and tests (`driveUntilIdle`).
-    /// Blocks until a `cv.*` request arrives, an output chunk arrives (when
-    /// `include_outputs` is true), or the active job finishes (`return 0`).
-    /// Captures all concurrently completed `Io.Select` branches so no queued
-    /// item is ever dropped or leaked.
-    pub fn waitEvents(rt: *Runtime, out_buf: *[3]WaitEvent, include_outputs: bool) usize {
-        var req_b: [1]BridgeRequest = undefined;
-        if ((rt.requests.getUncancelable(rt.io, &req_b, 0) catch 0) == 1) {
-            out_buf[0] = .{ .request = req_b[0] };
-            return 1;
-        }
-        var out_b: [1]OutputChunk = undefined;
-        if (include_outputs and (rt.outputs.getUncancelable(rt.io, &out_b, 0) catch 0) == 1) {
-            out_buf[0] = .{ .output = out_b[0] };
-            return 1;
-        }
+    /// Blocks until the worker submits a `cv.*` request (returned) or the active
+    /// job finishes (`null`). Never drops a concurrently dequeued request.
+    pub fn waitRequest(rt: *Runtime) ?BridgeRequest {
+        if (rt.takeRequest()) |r| return r;
         const done_sig: *cv.Signal = blk: {
             rt.state_mu.lockUncancelable(rt.io);
             defer rt.state_mu.unlock(rt.io);
-            if (!rt.running or rt.stopping) return 0;
-            const ds = rt.job_done orelse return 0;
+            if (!rt.running or rt.stopping) return null;
+            const ds = rt.job_done orelse return null;
             break :blk ds.acquire();
         };
         defer done_sig.release(rt.gpa);
-
-        if (done_sig.isSet()) {
-            var count: usize = 0;
-            if ((rt.requests.getUncancelable(rt.io, &req_b, 0) catch 0) == 1) {
-                out_buf[count] = .{ .request = req_b[0] };
-                count += 1;
-            }
-            if (include_outputs and (rt.outputs.getUncancelable(rt.io, &out_b, 0) catch 0) == 1) {
-                out_buf[count] = .{ .output = out_b[0] };
-                count += 1;
-            }
-            return count;
-        }
+        if (done_sig.isSet()) return rt.takeRequest();
 
         const Waiters = struct {
             fn getReq(q: *Io.Queue(BridgeRequest), io: Io) ?BridgeRequest {
                 return q.getOne(io) catch null;
             }
-            fn getOut(q: *Io.Queue(OutputChunk), io: Io) ?OutputChunk {
-                return q.getOne(io) catch null;
-            }
-            fn waitDone(s: *cv.Signal, io: Io) bool {
-                s.wait(io) catch return false;
-                return true;
+            fn waitDone(s: *cv.Signal, io: Io) void {
+                s.wait(io) catch {};
             }
         };
-        const Choice = union(enum) {
-            req: ?BridgeRequest,
-            out: ?OutputChunk,
-            done: bool,
-        };
-        var sel_buf: [3]Choice = undefined;
+        const Choice = union(enum) { req: ?BridgeRequest, done: void };
+        var sel_buf: [2]Choice = undefined;
         var sel: Io.Select(Choice) = .init(rt.io, &sel_buf);
 
-        var count: usize = 0;
-        const record = struct {
-            fn push(choice: Choice, dest: *[3]WaitEvent, n: *usize) void {
-                switch (choice) {
-                    .req => |mb| if (mb) |r| {
-                        dest[n.*] = .{ .request = r };
-                        n.* += 1;
-                    },
-                    .out => |mo| if (mo) |o| {
-                        dest[n.*] = .{ .output = o };
-                        n.* += 1;
-                    },
-                    .done => {},
-                }
-            }
-        }.push;
-
+        var got: ?BridgeRequest = null;
         const spawned = blk: {
             sel.concurrent(.req, Waiters.getReq, .{ &rt.requests, rt.io }) catch break :blk false;
-            if (include_outputs) {
-                sel.concurrent(.out, Waiters.getOut, .{ &rt.outputs, rt.io }) catch break :blk false;
-            }
             sel.concurrent(.done, Waiters.waitDone, .{ done_sig, rt.io }) catch break :blk false;
             break :blk true;
         };
         if (spawned) {
             if (sel.await()) |first| {
-                record(first, out_buf, &count);
+                if (first == .req) got = first.req;
             } else |_| {}
         }
         while (sel.cancel()) |extra| {
-            record(extra, out_buf, &count);
+            if (extra == .req and extra.req != null) {
+                if (got == null) got = extra.req else {
+                    var dup = extra.req.?;
+                    dup.deinit(rt.gpa);
+                }
+            }
         }
-        if (count > 0) return count;
-
-        // `.done` fired: pick up any last item that landed before idle.
-        if ((rt.requests.getUncancelable(rt.io, &req_b, 0) catch 0) == 1) {
-            out_buf[count] = .{ .request = req_b[0] };
-            count += 1;
-        }
-        if (include_outputs and (rt.outputs.getUncancelable(rt.io, &out_b, 0) catch 0) == 1) {
-            out_buf[count] = .{ .output = out_b[0] };
-            count += 1;
-        }
-        return count;
+        if (got) |r| return r;
+        if (!spawned) done_sig.waitUncancelable(rt.io);
+        return rt.takeRequest();
     }
 
-    /// Borrowed `ScanEnv` for callers ALREADY holding the CPython GIL (e.g. worker-thread
-    /// synchronous `cv.add_variable` / `cv.find` wrappers). Returns null if Runtime is stopping.
+    /// Borrowed `ScanEnv` for callers inspecting the Console namespace while holding the GIL.
     pub fn scanEnvLocked(rt: *Runtime) ?scan.ScanEnv {
         rt.state_mu.lockUncancelable(rt.io);
         defer rt.state_mu.unlock(rt.io);
@@ -772,13 +710,12 @@ pub const Runtime = struct {
     }
 
     fn endScan(rt: *Runtime) void {
-        const fire_drained = blk: {
-            rt.state_mu.lockUncancelable(rt.io);
-            defer rt.state_mu.unlock(rt.io);
-            rt.active_scans -= 1;
-            break :blk rt.stopping and rt.active_scans == 0;
-        };
-        if (fire_drained) rt.scans_drained.set(rt.io);
+        rt.state_mu.lockUncancelable(rt.io);
+        defer rt.state_mu.unlock(rt.io);
+        rt.active_scans -= 1;
+        // Set inside `state_mu` so `workerMain` teardown cannot observe
+        // `active_scans == 0` and destroy `rt` before `scans_drained.set` returns.
+        if (rt.stopping and rt.active_scans == 0) rt.scans_drained.set(rt.io);
     }
 
     /// Single GIL + shutdown-barrier choke point for chunked scans and single-frame
@@ -820,6 +757,8 @@ pub const Runtime = struct {
         if (rt.wake_fn) |f| f(rt.wake_ctx);
     }
 
+    /// Strictly non-blocking stdout/stderr enqueue (drop-oldest on full) so
+    /// background scans and UI-thread re-evals can never deadlock on a full queue.
     fn enqueueConsoleLine(rt: *Runtime, is_err: bool, text: []const u8) void {
         if (text.len == 0) return;
         const copy = rt.gpa.dupe(u8, text) catch return;
@@ -828,17 +767,17 @@ pub const Runtime = struct {
             rt.gpa.free(copy);
             return;
         };
-        if (n == 1) {
-            rt.wake();
-            return;
+        if (n == 0) {
+            var dropped: [1]OutputChunk = undefined;
+            if ((rt.outputs.getUncancelable(rt.io, &dropped, 0) catch 0) == 1) {
+                rt.gpa.free(dropped[0].text);
+            }
+            if ((rt.outputs.putUncancelable(rt.io, &.{chunk}, 0) catch 0) == 0) {
+                rt.gpa.free(copy);
+                return;
+            }
         }
-        // Bounded queue full: wake UI and block with GIL released until drained or closed.
         rt.wake();
-        const tstate = rt.abi.PyEval_SaveThread();
-        defer rt.abi.PyEval_RestoreThread(tstate);
-        rt.outputs.putOneUncancelable(rt.io, chunk) catch {
-            rt.gpa.free(copy);
-        };
     }
 
     fn clearActiveSeq(rt: *Runtime, seq: u64) void {
@@ -848,16 +787,10 @@ pub const Runtime = struct {
     }
 
     fn drainUnclaimedRequest(rt: *Runtime) void {
-        var rb: [1]BridgeRequest = undefined;
-        if ((rt.requests.getUncancelable(rt.io, &rb, 0) catch 0) == 1) {
-            rb[0].deinit(rt.gpa);
+        if (rt.takeRequest()) |br| {
+            var owned = br;
+            owned.deinit(rt.gpa);
         }
-    }
-
-    fn setInRoundTrip(rt: *Runtime, active: bool) void {
-        rt.state_mu.lockUncancelable(rt.io);
-        defer rt.state_mu.unlock(rt.io);
-        rt.in_round_trip = active;
     }
 
     fn awaitSignalOrCancel(rt: *Runtime, sig: *cv.Signal) bool {
@@ -875,15 +808,11 @@ pub const Runtime = struct {
         if (sig.isSet()) return !cancel_sig.isSet();
 
         const Waiter = struct {
-            fn waitSig(s: *cv.Signal, io: Io) bool {
-                s.wait(io) catch return false;
-                return true;
+            fn waitSig(s: *cv.Signal, io: Io) void {
+                s.wait(io) catch {};
             }
         };
-        const Choice = union(enum) {
-            done: bool,
-            cancelled: bool,
-        };
+        const Choice = union(enum) { done: void, cancelled: void };
         var sel_buf: [2]Choice = undefined;
         var sel: Io.Select(Choice) = .init(rt.io, &sel_buf);
         defer sel.cancelDiscard();
@@ -895,17 +824,13 @@ pub const Runtime = struct {
             sig.waitUncancelable(rt.io);
             return !cancel_sig.isSet();
         };
-        const chosen = sel.await() catch return false;
-        return switch (chosen) {
-            .done => !cancel_sig.isSet(),
-            .cancelled => false,
-        };
+        return (sel.await() catch return false) == .done and !cancel_sig.isSet();
     }
 
     /// Called on the Python worker thread while holding the GIL.
-    /// Releases the GIL, submits `initial_req` to the UI thread, awaits either a
-    /// synchronous `.done` reply (zero task spawns) or `.await(signal, finish)`
-    /// via `Io.Select`, and reacquires the GIL before returning.
+    /// Marks `in_round_trip` BEFORE releasing the GIL (preventing double async
+    /// `KeyboardInterrupt`), sends `initial_req` to the UI thread, and awaits
+    /// either `.done` (zero spawns) or `.await(signal, finish)` via `Io.Select`.
     fn roundTripUi(rt: *Runtime, initial_req: Request, zero_indexed: bool) Reply {
         if (scan.in_scan) {
             var r = initial_req;
@@ -917,10 +842,14 @@ pub const Runtime = struct {
                 .{},
             ) catch .{ .ok = .none };
         }
+        {
+            rt.state_mu.lockUncancelable(rt.io);
+            defer rt.state_mu.unlock(rt.io);
+            rt.in_round_trip = true;
+        }
         const tstate = rt.abi.PyEval_SaveThread();
         defer rt.abi.PyEval_RestoreThread(tstate);
 
-        rt.setInRoundTrip(true);
         var exit_reply: Reply = blk: {
             var cur_req = initial_req;
             while (true) {
@@ -937,11 +866,7 @@ pub const Runtime = struct {
                     break :seq_blk s;
                 };
 
-                const br: BridgeRequest = .{
-                    .seq = seq,
-                    .request = cur_req,
-                    .zero_indexed = zero_indexed,
-                };
+                const br: BridgeRequest = .{ .seq = seq, .request = cur_req, .zero_indexed = zero_indexed };
                 rt.requests.putOneUncancelable(rt.io, br) catch {
                     var owned = br.request;
                     owned.deinit(rt.gpa);
@@ -957,18 +882,15 @@ pub const Runtime = struct {
                         break :blk Reply.makeErr(rt.gpa, .keyboard_interrupt, "Interrupted", .{}) catch .{ .ok = .none };
                     };
                     switch (env) {
-                        .interrupted => |iseq| {
-                            if (iseq == seq) {
-                                rt.clearActiveSeq(seq);
-                                rt.drainUnclaimedRequest();
-                                break :blk Reply.makeErr(rt.gpa, .keyboard_interrupt, "Interrupted", .{}) catch .{ .ok = .none };
-                            }
+                        .interrupted => |iseq| if (iseq == seq) {
+                            rt.clearActiveSeq(seq);
+                            rt.drainUnclaimedRequest();
+                            break :blk Reply.makeErr(rt.gpa, .keyboard_interrupt, "Interrupted", .{}) catch .{ .ok = .none };
                         },
-                        .reply => |r| {
-                            if (r.seq == seq) {
-                                rt.clearActiveSeq(seq);
-                                break :wait_loop r.step;
-                            }
+                        .reply => |r| if (r.seq == seq) {
+                            rt.clearActiveSeq(seq);
+                            break :wait_loop r.step;
+                        } else {
                             var stale = r.step;
                             stale.deinit(rt.gpa);
                         },
@@ -994,7 +916,9 @@ pub const Runtime = struct {
             rt.state_mu.lockUncancelable(rt.io);
             defer rt.state_mu.unlock(rt.io);
             rt.in_round_trip = false;
-            break :blk rt.cancel_requested or rt.stopping;
+            const c = rt.cancel_requested or rt.stopping;
+            rt.cancel_requested = false;
+            break :blk c;
         };
         if (cancelled_on_exit and !(exit_reply == .err and exit_reply.err.kind == .keyboard_interrupt)) {
             exit_reply.deinit(rt.gpa);
@@ -1054,7 +978,15 @@ pub const Runtime = struct {
                 rt.gpa.free(job.filename);
             }
 
-            const outcome = rt.executeJob(g, job);
+            const status: enum { run, cancelled, stopping } = blk: {
+                rt.state_mu.lockUncancelable(rt.io);
+                defer rt.state_mu.unlock(rt.io);
+                if (rt.stopping) break :blk .stopping;
+                if (rt.cancel_requested) break :blk .cancelled;
+                break :blk .run;
+            };
+            if (status == .stopping) return;
+            const outcome: JobOutcome = if (status == .run) rt.executeJob(g, job) else .{ .failed = true };
 
             const done_sig: ?*cv.Signal = blk: {
                 rt.state_mu.lockUncancelable(rt.io);
@@ -1132,8 +1064,19 @@ pub const Runtime = struct {
         defer abi.PyGILState_Release(gstate);
         defer if (abi.PyErr_Occurred() != null) abi.PyErr_Clear();
 
-        rt.worker_tid.store(abi.PyThread_get_thread_ident(), .release);
-        defer rt.worker_tid.store(0, .release);
+        const tid = abi.PyThread_get_thread_ident();
+        {
+            rt.state_mu.lockUncancelable(rt.io);
+            defer rt.state_mu.unlock(rt.io);
+            if (rt.stopping or rt.cancel_requested) return .{ .failed = true };
+            rt.worker_tid = tid;
+        }
+        defer {
+            rt.state_mu.lockUncancelable(rt.io);
+            rt.worker_tid = 0;
+            rt.state_mu.unlock(rt.io);
+            _ = abi.PyThreadState_SetAsyncExc(tid, null);
+        }
 
         // Re-bind active stream redirector to this Runtime's writer callback
         // (supports multiple sequential Runtimes in tests cleanly).
@@ -2105,24 +2048,16 @@ fn pyValueToPy(abi: *const Abi, val: PyValue, zero_indexed: bool) ?*PyObject {
 const testing = std.testing;
 
 /// Helper: drive the runtime until the submitted job finishes via event-driven
-/// `waitEvents` (no sleep-polling), servicing requests through `handler`.
+/// `waitRequest` (no sleep-polling), servicing requests through `handler`.
 fn pumpUntilDone(
     rt: *Runtime,
     ctx: anytype,
     comptime handler: fn (@TypeOf(ctx), Request) Reply,
 ) !void {
-    var evs: [3]WaitEvent = undefined;
-    while (true) {
-        const n = rt.waitEvents(&evs, false);
-        if (n == 0) break;
-        for (evs[0..n]) |ev| switch (ev) {
-            .request => |br| {
-                var r = br.request;
-                defer r.deinit(rt.gpa);
-                rt.deliverReply(br.seq, handler(ctx, r));
-            },
-            .output => |chunk| rt.gpa.free(chunk.text),
-        };
+    while (rt.waitRequest()) |br| {
+        var r = br.request;
+        defer r.deinit(rt.gpa);
+        rt.deliver(br.seq, .{ .done = handler(ctx, r) });
     }
 }
 
@@ -2463,7 +2398,7 @@ test "cv.find callable overload, zero_indexed, and cv.matches query round-trip c
     try testing.expectEqual(@as(usize, 2), h.saw_matches_query);
 }
 
-test "StepReply.await wakes on Signal to send .finish, and stop() interrupts .await cleanly" {
+test "StepReply.await wakes on Signal to send .finish, stop() interrupts cleanly, and non-blocking output/shutdown safety" {
     const rt = try Runtime.init(testing.io, testing.allocator, .{});
     defer rt.deinit();
 
@@ -2472,16 +2407,11 @@ test "StepReply.await wakes on Signal to send .finish, and stop() interrupts .aw
     defer sig.release(testing.allocator);
     try rt.submit("assert cv.frame() == 7", .file, "<await_ok>");
 
-    var evs: [3]WaitEvent = undefined;
-    const n1 = rt.waitEvents(&evs, false);
-    try testing.expectEqual(@as(usize, 1), n1);
-    var br1 = evs[0].request;
+    var br1 = rt.waitRequest() orelse return error.TestUnexpectedResult;
     try testing.expect(br1.request == .query);
     br1.deinit(testing.allocator);
-    // Reply with .await (transferring one acquired ref to the worker).
-    rt.deliverStepReply(br1.seq, .{ .await = .{ .signal = sig.acquire(), .finish = .save } });
+    rt.deliver(br1.seq, .{ .await = .{ .signal = sig.acquire(), .finish = .save } });
 
-    // Fire the signal from a background task and wait for the worker's `.finish(.save)` request.
     const fireTask = struct {
         fn run(s: *cv.Signal, io: Io, gpa: Allocator) void {
             defer s.release(gpa);
@@ -2491,14 +2421,12 @@ test "StepReply.await wakes on Signal to send .finish, and stop() interrupts .aw
     var fut = try testing.io.concurrent(fireTask, .{ sig.acquire(), testing.io, testing.allocator });
     defer fut.await(testing.io);
 
-    const n2 = rt.waitEvents(&evs, false);
-    try testing.expectEqual(@as(usize, 1), n2);
-    var br2 = evs[0].request;
+    var br2 = rt.waitRequest() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(FinishOp.save, br2.request.finish);
     br2.deinit(testing.allocator);
-    rt.deliverReply(br2.seq, .{ .ok = .{ .index = 7 } });
+    rt.deliver(br2.seq, .{ .done = .{ .ok = .{ .index = 7 } } });
 
-    try testing.expectEqual(@as(usize, 0), rt.waitEvents(&evs, false));
+    try testing.expect(rt.waitRequest() == null);
     try testing.expect(!rt.lastJobFailed());
 
     // 2. Interrupting an unsettled .await via rt.stop() raises KeyboardInterrupt with zero leaks.
@@ -2511,13 +2439,19 @@ test "StepReply.await wakes on Signal to send .finish, and stop() interrupts .aw
         \\except KeyboardInterrupt:
         \\    pass
     , .file, "<await_cancel>");
-    const n3 = rt.waitEvents(&evs, false);
-    try testing.expectEqual(@as(usize, 1), n3);
-    var br3 = evs[0].request;
+    var br3 = rt.waitRequest() orelse return error.TestUnexpectedResult;
     br3.deinit(testing.allocator);
-    rt.deliverStepReply(br3.seq, .{ .await = .{ .signal = stuck_sig.acquire(), .finish = .{ .goto = 0 } } });
-    // Cancel without ever firing `stuck_sig`.
+    rt.deliver(br3.seq, .{ .await = .{ .signal = stuck_sig.acquire(), .finish = .{ .goto = .{ .document = 0, .index = 0 } } } });
     rt.stop();
-    try testing.expectEqual(@as(usize, 0), rt.waitEvents(&evs, false));
+    try testing.expect(rt.waitRequest() == null);
     try testing.expect(!rt.lastJobFailed());
+
+    // 3. Printing >512 chunks without draining never blocks or leaks (drop-oldest cap).
+    try rt.submit("for i in range(700): print(i)", .file, "<spam_out>");
+    rt.waitIdle();
+    try testing.expect(!rt.lastJobFailed());
+
+    // 4. Submitting after beginShutdown returns error.Stopping with zero double-free/leaks.
+    rt.beginShutdown();
+    try testing.expectError(error.Stopping, rt.submit("1 + 1", .file, "<after_shutdown>"));
 }

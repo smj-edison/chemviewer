@@ -263,6 +263,9 @@ pub const FrameStream = struct {
     fn nextJob(s: *FrameStream) ?Job {
         const n = s.frameCount();
         if (n == 0) return null;
+        if (s.wait_signal != null and s.wait_index < n and s.isLoadable(s.wait_index)) {
+            return .{ .frame = s.wait_index };
+        }
         const w = @min(s.wanted, n - 1);
         if (s.isLoadable(w)) return .{ .frame = w };
         // Prefetch ahead in the scrub direction, and a little behind.
@@ -302,22 +305,27 @@ pub const FrameStream = struct {
                 .frame => |index| {
                     const result = s.source.loadFrame(io, s.gpa, index);
                     s.mutex.lockUncancelable(io);
-                    const frame = result catch |e| {
+                    var waiter: ?Waiter = null;
+                    if (result) |frame| {
+                        if (s.insert(index, frame)) |_| {
+                            if (frame.energy) |e| s.energies[index].store(e, .monotonic);
+                        } else |e| {
+                            var f = frame;
+                            f.deinit(s.gpa);
+                            s.fail(index, e);
+                        }
+                        waiter = s.takeWaiter(index);
+                    } else |e| {
                         if (e == error.Canceled) return error.Canceled;
                         // Not tried again until `retry`, so it can't become a hot loop.
                         s.fail(index, e);
-                        if (s.takeWaiter(index)) |w| s.fireWaiter(w);
-                        continue;
-                    };
-                    s.insert(index, frame) catch |e| {
-                        var f = frame;
-                        f.deinit(s.gpa);
-                        s.fail(index, e);
-                        if (s.takeWaiter(index)) |w| s.fireWaiter(w);
-                        continue;
-                    };
-                    if (frame.energy) |e| s.energies[index].store(e, .monotonic);
-                    if (s.takeWaiter(index)) |w| s.fireWaiter(w);
+                        waiter = s.takeWaiter(index);
+                    }
+                    if (waiter) |w| {
+                        s.mutex.unlock(io);
+                        s.fireWaiter(w);
+                        s.mutex.lockUncancelable(io);
+                    }
                 },
                 .energy => |start_index| {
                     // Scan a batch outside the lock, then publish.

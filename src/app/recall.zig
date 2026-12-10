@@ -203,12 +203,7 @@ const SavedCallable = struct {
 };
 
 /// Read the trajectory and its data again, keeping what was made of them.
-pub fn reload(app: *App) void {
-    reloadResult(app) catch {};
-}
-
-/// Same as `reload`, returning a typed error instead of only posting a banner.
-pub fn reloadResult(app: *App) !void {
+pub fn reload(app: *App) !void {
     const d = &(app.doc orelse return error.NoDocument);
     const path_now = d.remembered_as orelse {
         app.refuse("Only a file can be reloaded", .{});
@@ -279,7 +274,7 @@ pub fn reloadResult(app: *App) !void {
     }
 
     // It says why not.
-    try app.openFileResult(path);
+    try app.openFileAs(path);
     restore(app, entry, .reload);
     for (callables.items) |*sc| {
         const obj = sc.fn_obj orelse continue;

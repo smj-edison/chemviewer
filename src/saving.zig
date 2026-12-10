@@ -160,12 +160,6 @@ pub const Saving = struct {
 
     /// Until `deinit`, `source` must stay alive; `session` is snapshotted up front
     /// and never touched from the worker thread.
-    pub fn start(gpa: Allocator, io: Io, source: *const Source, session: *const EditSession, what: What, path: []const u8) !*Saving {
-        return startWith(gpa, io, source, session, what, path, .{ .format = formatForPath(path, .xyz) });
-    }
-
-    /// Until `deinit`, `source` must stay alive; `session` is snapshotted up front
-    /// and never touched from the worker thread.
     pub fn startWith(
         gpa: Allocator,
         io: Io,
@@ -344,8 +338,6 @@ pub const Saving = struct {
             if (s.wake_fn) |wake| wake(s.wake_ctx);
         }
         var written: std.ArrayList(Written) = .empty;
-        errdefer written.deinit(s.gpa);
-
         var skipped: usize = 0;
         for (0..s.total) |i| {
             s.io.checkCancel() catch {
@@ -459,7 +451,7 @@ const TestSaving = struct {
     }
 
     fn start(t: *TestSaving, what: What) !*Saving {
-        return Saving.start(testing.allocator, testing.io, &t.source, &t.session, what, t.path);
+        return Saving.startWith(testing.allocator, testing.io, &t.source, &t.session, what, t.path, .{ .format = formatForPath(t.path, .xyz) });
     }
 
     fn save(t: *TestSaving, what: What) !void {
@@ -603,7 +595,7 @@ test "running out of memory leaves the old file, and the edits unsaved" {
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
-        const s = Saving.start(failing.allocator(), testing.io, &t.source, &t.session, .all, t.path) catch |e| {
+        const s = Saving.startWith(failing.allocator(), testing.io, &t.source, &t.session, .all, t.path, .{}) catch |e| {
             try testing.expectEqual(error.OutOfMemory, e);
             continue;
         };
@@ -875,7 +867,7 @@ test "saving matching frames: XYZ and ASE traj, edits omit energy, empty/out-of-
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
-        const s = Saving.start(failing.allocator(), testing.io, &t.source, &t.session, .{ .matches = &.{ 0, 2 } }, t.path) catch |e| {
+        const s = Saving.startWith(failing.allocator(), testing.io, &t.source, &t.session, .{ .matches = &.{ 0, 2 } }, t.path, .{}) catch |e| {
             try testing.expectEqual(error.OutOfMemory, e);
             continue;
         };

@@ -87,8 +87,6 @@ test "Signal: concurrent fire wakes waiter, producer releases first" {
 
 test "Signal: cancelled waiter releases before producer fires without UAF" {
     const sig = try Signal.create(testing.allocator);
-    const gate = try Signal.create(testing.allocator);
-    defer gate.release(testing.allocator);
 
     const waiter = struct {
         fn run(s: *Signal, io: Io, gpa: Allocator) bool {
