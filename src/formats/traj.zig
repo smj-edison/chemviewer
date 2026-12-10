@@ -80,12 +80,240 @@ pub const Traj = struct {
 
     /// Read only the energy of a frame (no array data). Thread-safe.
     pub fn loadEnergy(t: *const Traj, io: Io, gpa: Allocator, index: usize) !?f64 {
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const obj = try t.readItem(io, arena_state.allocator(), index);
+        var head: [512]u8 = undefined;
+        const off = t.offsets[index];
+        const got = try t.file.readPositionalAll(io, &head, off);
+        if (got >= 8) {
+            const len = std.mem.readInt(i64, head[0..8], .little);
+            if (len > 0 and @as(usize, @intCast(len)) + 8 <= got) {
+                const text = head[8 .. 8 + @as(usize, @intCast(len))];
+                if (parseFastEnergyHeader(text)) |e_opt| return e_opt;
+            }
+        }
+        var stack_buf: [8192]u8 = undefined;
+        var heap_arena: ?std.heap.ArenaAllocator = null;
+        defer if (heap_arena) |*a| a.deinit();
+        const obj = try t.readItemFast(io, gpa, index, &stack_buf, &heap_arena);
         const calc = getKey(obj, "calculator") orelse return null;
         if (calc != .object) return null;
         return numberOf(calc.object.get("energy") orelse return null);
+    }
+
+    fn parseFastEnergyHeader(text: []const u8) ??f64 {
+        const calc_pos = std.mem.indexOf(u8, text, "\"calculator") orelse return @as(?f64, null);
+        const open_brace = std.mem.indexOfScalarPos(u8, text, calc_pos, '{') orelse return null;
+        const e_pos = std.mem.indexOfPos(u8, text, open_brace + 1, "\"energy\"") orelse return null;
+        for (text[open_brace + 1 .. e_pos]) |ch| if (ch == '{' or ch == '}') return null;
+        var i = e_pos + "\"energy\"".len;
+        while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) i += 1;
+        if (i >= text.len or text[i] != ':') return null;
+        i += 1;
+        while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) i += 1;
+        const start = i;
+        while (i < text.len) : (i += 1) {
+            const ch = text[i];
+            if ((ch >= '0' and ch <= '9') or ch == '-' or ch == '+' or ch == '.' or ch == 'e' or ch == 'E') continue;
+            break;
+        }
+        if (i == start) return null;
+        const val = std.fmt.parseFloat(f64, text[start..i]) catch return null;
+        return if (std.math.isFinite(val)) @as(?f64, val) else null;
+    }
+
+    /// Read only the positions of `atoms` (0-based indices) in frame `index`,
+    /// seeking directly into the file-backed ndarray without reading or allocating
+    /// the rest of the frame. Thread-safe.
+    pub fn loadAtomPositions(t: *const Traj, io: Io, gpa: Allocator, index: usize, atoms: []const u32, out: []Vec3) !void {
+        std.debug.assert(atoms.len == out.len);
+        if (atoms.len == 0) return;
+
+        // Fast path: one 512-byte read covers the 8-byte length + JSON header for
+        // typical ASE .traj frames, avoiding full JSON DOM/HashMap allocation.
+        var head: [512]u8 = undefined;
+        const off = t.offsets[index];
+        const got = try t.file.readPositionalAll(io, &head, off);
+        if (got >= 8) {
+            const len = std.mem.readInt(i64, head[0..8], .little);
+            if (len > 0 and @as(usize, @intCast(len)) + 8 <= got) {
+                const text = head[8 .. 8 + @as(usize, @intCast(len))];
+                if (parseFastPositionsHeader(text)) |hdr| {
+                    try t.readNdarrayAtoms(io, hdr, atoms, out);
+                    return;
+                }
+            }
+        }
+
+        var stack_buf: [8192]u8 = undefined;
+        var heap_arena: ?std.heap.ArenaAllocator = null;
+        defer if (heap_arena) |*a| a.deinit();
+
+        const obj = try t.readItemFast(io, gpa, index, &stack_buf, &heap_arena);
+        const little = if (obj.get("_little_endian")) |v| v != .bool or v.bool else true;
+        const pos_val = getKey(obj, "positions") orelse return error.InvalidTraj;
+        if (pos_val == .object) {
+            if (pos_val.object.get("ndarray")) |nd| {
+                if (try t.readFileAtomPositions(io, nd, little, atoms, out)) return;
+            }
+        }
+        // Fallback for inline JSON arrays.
+        var frame = try t.loadFrame(io, gpa, index);
+        defer frame.deinit(gpa);
+        for (atoms, out) |a, *dst| {
+            if (a >= frame.positions.len) return error.AtomOutOfRange;
+            dst.* = frame.positions[a];
+        }
+    }
+
+    const NdarrayHeader = struct {
+        natoms: usize,
+        elem_size: usize,
+        offset: u64,
+        little: bool,
+    };
+
+    fn parseFastPositionsHeader(text: []const u8) ?NdarrayHeader {
+        if (std.mem.indexOf(u8, text, "\"_little_endian\"") != null) return null;
+        const key_pos = std.mem.indexOf(u8, text, "\"positions.\"") orelse return null;
+        const nd_rel = std.mem.indexOfPos(u8, text, key_pos + "\"positions.\"".len, "\"ndarray\"") orelse return null;
+        var i = nd_rel + "\"ndarray\"".len;
+        const skipWs = struct {
+            fn f(s: []const u8, p: *usize) void {
+                while (p.* < s.len and (s[p.*] == ' ' or s[p.*] == '\t' or s[p.*] == '\n' or s[p.*] == '\r')) p.* += 1;
+            }
+        }.f;
+        const expectChar = struct {
+            fn f(s: []const u8, p: *usize, ch: u8) bool {
+                skipWs(s, p);
+                if (p.* >= s.len or s[p.*] != ch) return false;
+                p.* += 1;
+                return true;
+            }
+        }.f;
+        const parseUint = struct {
+            fn f(s: []const u8, p: *usize) ?u64 {
+                skipWs(s, p);
+                const start = p.*;
+                while (p.* < s.len and s[p.*] >= '0' and s[p.*] <= '9') p.* += 1;
+                if (p.* == start) return null;
+                return std.fmt.parseInt(u64, s[start..p.*], 10) catch null;
+            }
+        }.f;
+
+        if (!expectChar(text, &i, ':')) return null;
+        if (!expectChar(text, &i, '[')) return null;
+        if (!expectChar(text, &i, '[')) return null;
+        const natoms = parseUint(text, &i) orelse return null;
+        if (!expectChar(text, &i, ',')) return null;
+        const cols = parseUint(text, &i) orelse return null;
+        if (cols != 3) return null;
+        if (!expectChar(text, &i, ']')) return null;
+        if (!expectChar(text, &i, ',')) return null;
+        if (!expectChar(text, &i, '"')) return null;
+        const dt_start = i;
+        while (i < text.len and text[i] != '"') i += 1;
+        if (i >= text.len) return null;
+        const dt = text[dt_start..i];
+        i += 1;
+        const elem_size: usize = if (std.mem.eql(u8, dt, "float64"))
+            8
+        else if (std.mem.eql(u8, dt, "float32"))
+            4
+        else
+            return null;
+        if (!expectChar(text, &i, ',')) return null;
+        const offset = parseUint(text, &i) orelse return null;
+        if (!expectChar(text, &i, ']')) return null;
+        return .{ .natoms = @intCast(natoms), .elem_size = elem_size, .offset = offset, .little = true };
+    }
+
+    fn readNdarrayAtoms(t: *const Traj, io: Io, hdr: NdarrayHeader, atoms: []const u32, out: []Vec3) !void {
+        var min_a: u32 = atoms[0];
+        var max_a: u32 = atoms[0];
+        for (atoms) |a| {
+            if (a >= hdr.natoms) return error.AtomOutOfRange;
+            min_a = @min(min_a, a);
+            max_a = @max(max_a, a);
+        }
+        const endian: std.builtin.Endian = if (hdr.little) .little else .big;
+        const stride: usize = 3 * hdr.elem_size;
+        const decode = struct {
+            fn f(bytes: []const u8, elem_size: usize, end: std.builtin.Endian) Vec3 {
+                if (elem_size == 8) {
+                    return .{
+                        @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, bytes[0..8], end)))),
+                        @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, bytes[8..16], end)))),
+                        @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, bytes[16..24], end)))),
+                    };
+                }
+                return .{
+                    @bitCast(std.mem.readInt(u32, bytes[0..4], end)),
+                    @bitCast(std.mem.readInt(u32, bytes[4..8], end)),
+                    @bitCast(std.mem.readInt(u32, bytes[8..12], end)),
+                };
+            }
+        }.f;
+
+        // If the requested atoms sit within 16 atoms of each other (e.g. d(1,2)),
+        // coalesce into one positional read.
+        const span_atoms: usize = @as(usize, max_a - min_a) + 1;
+        if (span_atoms <= 16) {
+            var span_buf: [16 * 24]u8 = undefined;
+            const span_bytes = span_buf[0 .. span_atoms * stride];
+            if (try t.file.readPositionalAll(io, span_bytes, hdr.offset + @as(u64, min_a) * stride) != span_bytes.len) {
+                return error.InvalidTraj;
+            }
+            for (atoms, out) |a, *dst| {
+                const rel = @as(usize, a - min_a) * stride;
+                dst.* = decode(span_bytes[rel .. rel + stride], hdr.elem_size, endian);
+            }
+            return;
+        }
+        var raw: [24]u8 = undefined;
+        for (atoms, out) |a, *dst| {
+            const bytes = raw[0..stride];
+            if (try t.file.readPositionalAll(io, bytes, hdr.offset + @as(u64, a) * stride) != stride) return error.InvalidTraj;
+            dst.* = decode(bytes, hdr.elem_size, endian);
+        }
+    }
+
+    fn readItemFast(t: *const Traj, io: Io, gpa: Allocator, index: usize, stack_buf: []u8, heap_arena: *?std.heap.ArenaAllocator) !json.ObjectMap {
+        var fba: std.heap.FixedBufferAllocator = .init(stack_buf);
+        return t.readItem(io, fba.allocator(), index) catch |e| switch (e) {
+            error.OutOfMemory => {
+                var arena: std.heap.ArenaAllocator = .init(gpa);
+                errdefer arena.deinit();
+                const obj = try t.readItem(io, arena.allocator(), index);
+                heap_arena.* = arena;
+                return obj;
+            },
+            else => return e,
+        };
+    }
+
+    fn readFileAtomPositions(t: *const Traj, io: Io, nd: json.Value, little: bool, atoms: []const u32, out: []Vec3) !bool {
+        if (nd != .array or nd.array.items.len != 3) return false;
+        const shape = nd.array.items[0];
+        const dtype = nd.array.items[1];
+        const offset_f = numberOf(nd.array.items[2]) orelse return false;
+        if (shape != .array or shape.array.items.len != 2 or dtype != .string) return false;
+        const natoms: usize = @intFromFloat(numberOf(shape.array.items[0]) orelse return false);
+        const cols: usize = @intFromFloat(numberOf(shape.array.items[1]) orelse return false);
+        if (cols != 3) return false;
+
+        const elem_size: usize = if (std.mem.eql(u8, dtype.string, "float64"))
+            8
+        else if (std.mem.eql(u8, dtype.string, "float32"))
+            4
+        else
+            return false;
+
+        try t.readNdarrayAtoms(io, .{
+            .natoms = natoms,
+            .elem_size = elem_size,
+            .offset = @intFromFloat(offset_f),
+            .little = little,
+        }, atoms, out);
+        return true;
     }
 
     fn readItem(t: *const Traj, io: Io, arena: Allocator, index: usize) !json.ObjectMap {
@@ -96,7 +324,8 @@ pub const Traj = struct {
         if (len <= 0 or len > 1 << 30) return error.InvalidTraj;
         const text = try arena.alloc(u8, @intCast(len));
         if (try t.file.readPositionalAll(io, text, off + 8) != text.len) return error.InvalidTraj;
-        const root = json.parseFromSliceLeaky(json.Value, arena, text, .{}) catch return error.InvalidTraj;
+        const root = json.parseFromSliceLeaky(json.Value, arena, text, .{}) catch |e|
+            return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidTraj;
         if (root != .object) return error.InvalidTraj;
         return root.object;
     }
@@ -629,4 +858,42 @@ test "Writer.writeFrame OOM leaves writer and output unchanged" {
         break;
     }
     try std.testing.expect(fail_index > 0);
+}
+
+test "Traj.loadAtomPositions matches loadFrame for nearby and far-apart atoms" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var pos: [32]Vec3 = undefined;
+    var nums: [32]u8 = @splat(6);
+    for (&pos, 0..) |*p, i| {
+        const fi: f32 = @floatFromInt(i);
+        p.* = .{ fi * 0.5, fi * 0.25, -fi };
+    }
+    const frames = [_]Frame{
+        .{ .positions = &pos, .numbers = &nums, .energy = -5.0 },
+    };
+
+    const file = try writeTrajToTmp(&tmp, "atoms32.traj", &frames);
+    var t = try Traj.open(io, gpa, file);
+    defer t.deinit(io, gpa);
+
+    // Coalesced nearby span (span <= 16)
+    var near_out: [3]Vec3 = undefined;
+    try t.loadAtomPositions(io, gpa, 0, &.{ 5, 2, 5 }, &near_out);
+    try std.testing.expectEqual(pos[5], near_out[0]);
+    try std.testing.expectEqual(pos[2], near_out[1]);
+    try std.testing.expectEqual(pos[5], near_out[2]);
+
+    // Far-apart atoms (span > 16)
+    var far_out: [2]Vec3 = undefined;
+    try t.loadAtomPositions(io, gpa, 0, &.{ 0, 31 }, &far_out);
+    try std.testing.expectEqual(pos[0], far_out[0]);
+    try std.testing.expectEqual(pos[31], far_out[1]);
+
+    // Out-of-range index
+    var oob: [1]Vec3 = undefined;
+    try std.testing.expectError(error.AtomOutOfRange, t.loadAtomPositions(io, gpa, 0, &.{32}, &oob));
 }

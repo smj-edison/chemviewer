@@ -385,6 +385,57 @@ pub const Indexed = struct {
         const parsed = try parseFrame(gpa, buf[0..got]) orelse return error.InvalidXyz;
         return parsed.frame;
     }
+
+    /// Read only the positions of `atoms` (0-based indices) in frame `index`
+    /// without parsing or allocating the rest of the frame. Thread-safe.
+    pub fn loadAtomPositions(x: *const Indexed, io: Io, gpa: Allocator, index: usize, atoms: []const u32, out: []Vec3) !void {
+        std.debug.assert(atoms.len == out.len);
+        const start = x.offsets[index];
+        const len: usize = @intCast(x.offsets[index + 1] - start);
+        var stack_buf: [16384]u8 = undefined;
+        const heap_buf: ?[]u8 = if (len > stack_buf.len) try gpa.alloc(u8, len) else null;
+        defer if (heap_buf) |b| gpa.free(b);
+        const buf = if (heap_buf) |b| b else stack_buf[0..len];
+        const got = try x.file.readPositionalAll(io, buf, start);
+        const slice = buf[0..got];
+
+        var lines = text.Lines.init(slice);
+        const count_line = while (lines.next()) |l| {
+            if (!text.isBlank(l)) break l;
+        } else return error.InvalidXyz;
+        var count_tok = text.tokens(count_line);
+        const n = std.fmt.parseInt(usize, count_tok.next() orelse return error.InvalidXyz, 10) catch return error.InvalidXyz;
+        _ = lines.next() orelse return error.InvalidXyz; // comment line
+
+        if (atoms.len == 0) return;
+        var max_atom: usize = 0;
+        for (atoms) |a| {
+            if (a >= n) return error.AtomOutOfRange;
+            max_atom = @max(max_atom, a);
+        }
+
+        var pos = lines.pos;
+        var row: usize = 0;
+        while (row <= max_atom) : (row += 1) {
+            if (pos >= slice.len) return error.InvalidXyz;
+            const nl = std.mem.indexOfScalarPos(u8, slice, pos, '\n') orelse slice.len;
+            const line = slice[pos..nl];
+            pos = if (nl < slice.len) nl + 1 else slice.len;
+            var needed = false;
+            for (atoms) |a| if (a == row) {
+                needed = true;
+                break;
+            };
+            if (!needed) continue;
+            const clean = if (line.len > 0 and line[line.len - 1] == '\r') line[0 .. line.len - 1] else line;
+            var it = text.tokens(clean);
+            _ = it.next() orelse return error.InvalidXyz; // element symbol
+            const p = text.parseVec3(&it) catch return error.InvalidXyz;
+            for (atoms, out) |a, *dst| if (a == row) {
+                dst.* = p;
+            };
+        }
+    }
 };
 
 test "parse multi-frame xyz" {
@@ -468,4 +519,41 @@ test "loose parse of bare coordinates" {
 test "orca trajectory comment" {
     const m = parseComment("Coordinates from ORCA-job input E -76.329871");
     try std.testing.expectApproxEqAbs(@as(f64, -76.329871), m.energy.?, 1e-9);
+}
+
+test "Indexed.loadAtomPositions matches loadFrame and catches out-of-range" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const data =
+        \\3
+        \\f0 energy=-1.0
+        \\O 0.1 0.2 0.3
+        \\H 1.1 1.2 1.3
+        \\H 2.1 2.2 2.3
+        \\3
+        \\f1 energy=-2.0
+        \\O 3.1 3.2 3.3
+        \\H 4.1 4.2 4.3
+        \\H 5.1 5.2 5.3
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "pos.xyz", .data = data });
+    const file = try tmp.dir.openFile(io, "pos.xyz", .{});
+    var idx = try Indexed.open(io, gpa, file);
+    defer idx.deinit(io, gpa);
+
+    var full = try idx.loadFrame(io, gpa, 1);
+    defer full.deinit(gpa);
+
+    var out: [3]Vec3 = undefined;
+    try idx.loadAtomPositions(io, gpa, 1, &.{ 2, 0, 2 }, &out);
+    try std.testing.expectEqual(full.positions[2], out[0]);
+    try std.testing.expectEqual(full.positions[0], out[1]);
+    try std.testing.expectEqual(full.positions[2], out[2]);
+
+    var oob: [1]Vec3 = undefined;
+    try std.testing.expectError(error.AtomOutOfRange, idx.loadAtomPositions(io, gpa, 1, &.{3}, &oob));
 }

@@ -70,6 +70,21 @@ pub const Source = union(enum) {
         };
     }
 
+    /// Read only the positions of `atoms` (0-based indices) in frame `index`
+    /// without parsing or allocating the rest of the frame. Thread-safe.
+    pub fn loadAtomPositions(s: *const Source, io: Io, gpa: Allocator, index: usize, atoms: []const u32, out: []@import("core/math.zig").Vec3) !void {
+        switch (s.*) {
+            .memory => |m| {
+                const pos = m[index].positions;
+                for (atoms, out) |a, *dst| {
+                    if (a >= pos.len) return error.AtomOutOfRange;
+                    dst.* = pos[a];
+                }
+            },
+            inline .xyz, .traj => |*x| try x.loadAtomPositions(io, gpa, index, atoms, out),
+        }
+    }
+
     /// What frame `index` is called, cheaper than a full load; empty if nothing. In
     /// `buf`. Thread-safe.
     pub fn loadTitle(s: *const Source, io: Io, buf: []u8, index: usize) ![]const u8 {

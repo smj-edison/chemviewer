@@ -93,6 +93,15 @@ pub const ScanSnapshot = struct {
     edited: std.AutoHashMapUnmanaged(usize, EditedFrame) = .empty,
     /// Cloned attached-data sources (path, alignment, columns).
     data_sources: []AttachedSourceSnapshot = &.{},
+    /// Optional snapshot of already-scanned frame energies (`NaN` = missing).
+    cached_energies: []f64 = &.{},
+
+    /// Capture already-scanned energies from `stream` so `energy` expressions
+    /// avoid re-reading frame headers from disk.
+    pub fn captureEnergies(s: *ScanSnapshot, gpa: Allocator, stream: *const cv.stream.FrameStream) Allocator.Error!void {
+        if (s.cached_energies.len > 0) gpa.free(s.cached_energies);
+        s.cached_energies = try stream.copyScannedEnergies(gpa);
+    }
 
     /// Capture a full snapshot of the open trajectory, all currently edited frames,
     /// and all attached data sources (briefly locking each attached source).
@@ -230,6 +239,7 @@ pub const ScanSnapshot = struct {
         s.edited.deinit(gpa);
         for (s.data_sources) |*ds| ds.deinit(gpa);
         if (s.data_sources.len > 0) gpa.free(s.data_sources);
+        if (s.cached_energies.len > 0) gpa.free(s.cached_energies);
         s.* = undefined;
     }
 };
@@ -353,11 +363,59 @@ pub const BoolSink = struct {
 const frame_capsule_name: [:0]const u8 = "chemviewer.frame";
 
 const FrameEval = struct {
-    frame: cv.Frame,
+    /// Lazily loaded for streamed sources (`.xyz`, `.traj`); immediately populated
+    /// for `.memory` and edited frames.
+    frame: ?cv.Frame = null,
+    frame_owned: bool = false,
     frame_index: usize,
     is_edited: bool,
     file_energy: ?f64,
+    energy_loaded: bool = false,
+    cached_energy: ?f64 = null,
     touched_stale: bool = false,
+
+    fn init(snapshot: *const ScanSnapshot, frame_index: usize) FrameEval {
+        if (snapshot.edited.get(frame_index)) |ed| {
+            return .{
+                .frame = ed.frame,
+                .frame_owned = false,
+                .frame_index = frame_index,
+                .is_edited = true,
+                .file_energy = ed.file_energy,
+                .energy_loaded = true,
+                .cached_energy = ed.file_energy,
+            };
+        }
+        return switch (snapshot.source.*) {
+            .memory => |frames| blk: {
+                const f = frames[frame_index];
+                break :blk .{
+                    .frame = f,
+                    .frame_owned = false,
+                    .frame_index = frame_index,
+                    .is_edited = false,
+                    .file_energy = f.energy,
+                    .energy_loaded = true,
+                    .cached_energy = f.energy,
+                };
+            },
+            .xyz, .traj => .{
+                .frame = null,
+                .frame_owned = false,
+                .frame_index = frame_index,
+                .is_edited = false,
+                .file_energy = null,
+            },
+        };
+    }
+
+    fn deinit(e: *FrameEval, gpa: Allocator) void {
+        if (e.frame_owned) {
+            if (e.frame) |*f| f.deinit(gpa);
+        }
+        e.frame = null;
+        e.frame_owned = false;
+    }
 };
 
 const ActiveFrameState = struct {
@@ -388,7 +446,9 @@ var test_positions_built: std.atomic.Value(usize) = .init(0);
 /// True on threads currently executing a worker-side scan, preventing re-entrant `cv.*` UI round-trips.
 pub threadlocal var in_scan: bool = false;
 
-fn getActiveState(self_cap: ?*PyObject) ?struct { abi: *const Abi, state: *ActiveFrameState, eval: *FrameEval } {
+const ActiveCtx = struct { abi: *const Abi, state: *ActiveFrameState, eval: *FrameEval };
+
+fn getActiveState(self_cap: ?*PyObject) ?ActiveCtx {
     const fallback_abi = inactive_abi.load(.acquire) orelse return null;
     const raw = fallback_abi.PyCapsule_GetPointer(self_cap, frame_capsule_name.ptr) orelse return null;
     const state: *ActiveFrameState = @ptrCast(@alignCast(raw));
@@ -400,7 +460,7 @@ fn getActiveState(self_cap: ?*PyObject) ?struct { abi: *const Abi, state: *Activ
     return .{ .abi = abi, .state = state, .eval = eval };
 }
 
-fn parseAtomIndex(abi: *const Abi, obj: ?*PyObject, n: usize, zero_indexed: bool) ?u32 {
+fn parseRawAtomIndex(abi: *const Abi, obj: ?*PyObject, zero_indexed: bool) ?u32 {
     if (!abi.isInt(obj)) {
         abi.PyErr_SetString(abi.type_error, "atom index must be an int");
         return null;
@@ -412,26 +472,78 @@ fn parseAtomIndex(abi: *const Abi, obj: ?*PyObject, n: usize, zero_indexed: bool
         return null;
     }
     if (zero_indexed) {
-        if (raw < 0 or raw >= @as(i64, @intCast(n))) {
-            if (n == 0) {
-                abi.setErrorFmt(abi.index_error, "atom index {d} out of range (frame has 0 atoms)", .{raw});
-            } else {
-                abi.setErrorFmt(abi.index_error, "atom index {d} out of range (0..{d})", .{ raw, n - 1 });
-            }
+        if (raw < 0 or raw > std.math.maxInt(u32)) {
+            abi.setErrorFmt(abi.index_error, "atom index {d} out of range", .{raw});
             return null;
         }
         return @intCast(raw);
     } else {
-        if (raw <= 0 or raw > @as(i64, @intCast(n))) {
-            if (n == 0) {
-                abi.setErrorFmt(abi.index_error, "atom index {d} out of range (frame has 0 atoms)", .{raw});
-            } else {
-                abi.setErrorFmt(abi.index_error, "atom index {d} out of range (1..{d})", .{ raw, n });
-            }
+        if (raw <= 0 or raw - 1 > std.math.maxInt(u32)) {
+            abi.setErrorFmt(abi.index_error, "atom index {d} out of range", .{raw});
             return null;
         }
         return @intCast(raw - 1);
     }
+}
+
+fn loadAtomCoords(comptime N: usize, ctx: ActiveCtx, args: ?*PyObject) ?[N]cv.Vec3 {
+    const abi = ctx.abi;
+    var indices: [N]u32 = undefined;
+    inline for (0..N) |k| {
+        indices[k] = parseRawAtomIndex(abi, abi.PyTuple_GetItem(args, @intCast(k)), ctx.state.zero_indexed) orelse return null;
+    }
+    if (ctx.eval.frame) |f| {
+        var coords: [N]cv.Vec3 = undefined;
+        for (indices, &coords) |idx, *dst| {
+            if (idx >= f.positions.len) {
+                abi.setErrorFmt(abi.index_error, "atom index {d} out of range (frame has {d} atoms)", .{
+                    if (ctx.state.zero_indexed) idx else idx + 1,
+                    f.positions.len,
+                });
+                return null;
+            }
+            dst.* = f.positions[idx];
+        }
+        return coords;
+    }
+    const snapshot = ctx.state.snapshot.?;
+    const io = ctx.state.io.?;
+    const gpa = ctx.state.gpa.?;
+    var coords: [N]cv.Vec3 = undefined;
+    const tstate = abi.PyEval_SaveThread();
+    const res = snapshot.source.loadAtomPositions(io, gpa, ctx.eval.frame_index, &indices, &coords);
+    abi.PyEval_RestoreThread(tstate);
+    res catch |e| switch (e) {
+        error.AtomOutOfRange => {
+            abi.PyErr_SetString(abi.index_error, "atom index out of range");
+            return null;
+        },
+        else => {
+            abi.setErrorFmt(abi.runtime_error, "Could not load frame: {t}", .{e});
+            return null;
+        },
+    };
+    return coords;
+}
+
+fn ensureFrameLoaded(ctx: ActiveCtx) ?*const cv.Frame {
+    if (ctx.eval.frame) |*f| return f;
+    const snapshot = ctx.state.snapshot.?;
+    const io = ctx.state.io.?;
+    const gpa = ctx.state.gpa.?;
+    const abi = ctx.abi;
+    const tstate = abi.PyEval_SaveThread();
+    const loaded = snapshot.source.loadFrame(io, gpa, ctx.eval.frame_index) catch |e| {
+        abi.PyEval_RestoreThread(tstate);
+        abi.setErrorFmt(abi.runtime_error, "Could not load frame: {t}", .{e});
+        return null;
+    };
+    abi.PyEval_RestoreThread(tstate);
+    ctx.eval.frame = loaded;
+    ctx.eval.frame_owned = true;
+    ctx.eval.cached_energy = loaded.energy;
+    ctx.eval.energy_loaded = true;
+    return &ctx.eval.frame.?;
 }
 
 fn checkZeroArgs(abi: *const Abi, args: ?*PyObject, name: []const u8) bool {
@@ -449,10 +561,8 @@ fn pyFrameD(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
         abi.PyErr_SetString(abi.type_error, "d() takes exactly 2 arguments (i, j)");
         return null;
     }
-    const n = ctx.eval.frame.len();
-    const i = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 0), n, ctx.state.zero_indexed) orelse return null;
-    const j = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 1), n, ctx.state.zero_indexed) orelse return null;
-    return abi.PyFloat_FromDouble(cv.geometry.distance(ctx.eval.frame.positions, i, j));
+    const coords = loadAtomCoords(2, ctx, args) orelse return null;
+    return abi.PyFloat_FromDouble(cv.geometry.distance(&coords, 0, 1));
 }
 
 fn pyFrameA(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
@@ -462,11 +572,8 @@ fn pyFrameA(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
         abi.PyErr_SetString(abi.type_error, "a() takes exactly 3 arguments (i, j, k)");
         return null;
     }
-    const n = ctx.eval.frame.len();
-    const i = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 0), n, ctx.state.zero_indexed) orelse return null;
-    const j = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 1), n, ctx.state.zero_indexed) orelse return null;
-    const k = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 2), n, ctx.state.zero_indexed) orelse return null;
-    return abi.PyFloat_FromDouble(std.math.radiansToDegrees(cv.geometry.angle(ctx.eval.frame.positions, i, j, k)));
+    const coords = loadAtomCoords(3, ctx, args) orelse return null;
+    return abi.PyFloat_FromDouble(std.math.radiansToDegrees(cv.geometry.angle(&coords, 0, 1, 2)));
 }
 
 fn pyFrameT(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
@@ -476,12 +583,8 @@ fn pyFrameT(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
         abi.PyErr_SetString(abi.type_error, "t() takes exactly 4 arguments (i, j, k, l)");
         return null;
     }
-    const n = ctx.eval.frame.len();
-    const i = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 0), n, ctx.state.zero_indexed) orelse return null;
-    const j = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 1), n, ctx.state.zero_indexed) orelse return null;
-    const k = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 2), n, ctx.state.zero_indexed) orelse return null;
-    const l = parseAtomIndex(abi, abi.PyTuple_GetItem(args, 3), n, ctx.state.zero_indexed) orelse return null;
-    return abi.PyFloat_FromDouble(std.math.radiansToDegrees(cv.geometry.dihedral(ctx.eval.frame.positions, i, j, k, l)));
+    const coords = loadAtomCoords(4, ctx, args) orelse return null;
+    return abi.PyFloat_FromDouble(std.math.radiansToDegrees(cv.geometry.dihedral(&coords, 0, 1, 2, 3)));
 }
 
 fn pyFrameData(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
@@ -557,7 +660,28 @@ fn pyFrameEnergy(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject
         ctx.eval.touched_stale = true;
         return if (ctx.eval.file_energy) |e| ctx.abi.PyFloat_FromDouble(e) else ctx.abi.newNone();
     }
-    return if (ctx.eval.frame.energy) |e| ctx.abi.PyFloat_FromDouble(e) else ctx.abi.newNone();
+    if (ctx.eval.energy_loaded) {
+        return if (ctx.eval.cached_energy) |e| ctx.abi.PyFloat_FromDouble(e) else ctx.abi.newNone();
+    }
+    const snapshot = ctx.state.snapshot.?;
+    if (ctx.eval.frame_index < snapshot.cached_energies.len) {
+        const raw = snapshot.cached_energies[ctx.eval.frame_index];
+        const e_opt: ?f64 = if (std.math.isNan(raw)) null else raw;
+        ctx.eval.cached_energy = e_opt;
+        ctx.eval.energy_loaded = true;
+        return if (e_opt) |e| ctx.abi.PyFloat_FromDouble(e) else ctx.abi.newNone();
+    }
+    const abi = ctx.abi;
+    const tstate = abi.PyEval_SaveThread();
+    const loaded = snapshot.source.loadEnergy(ctx.state.io.?, ctx.state.gpa.?, ctx.eval.frame_index) catch |e| {
+        abi.PyEval_RestoreThread(tstate);
+        abi.setErrorFmt(abi.runtime_error, "Could not load energy: {t}", .{e});
+        return null;
+    };
+    abi.PyEval_RestoreThread(tstate);
+    ctx.eval.cached_energy = loaded;
+    ctx.eval.energy_loaded = true;
+    return if (loaded) |e| abi.PyFloat_FromDouble(e) else abi.newNone();
 }
 
 fn pyFrameIndex(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
@@ -574,8 +698,9 @@ fn pyFramePositions(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObj
     const ctx = getActiveState(self_cap) orelse return null;
     const abi = ctx.abi;
     if (!checkZeroArgs(abi, args, "positions")) return null;
+    const frame = ensureFrameLoaded(ctx) orelse return null;
     if (comptime builtin.is_test) _ = test_positions_built.fetchAdd(1, .monotonic);
-    const pos = ctx.eval.frame.positions;
+    const pos = frame.positions;
     const out = abi.PyList_New(@intCast(pos.len)) orelse return null;
     for (pos, 0..) |p, i| {
         const row = abi.PyList_New(3) orelse {
@@ -599,7 +724,8 @@ fn pyFrameNumbers(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObjec
     const ctx = getActiveState(self_cap) orelse return null;
     const abi = ctx.abi;
     if (!checkZeroArgs(abi, args, "numbers")) return null;
-    const nums = ctx.eval.frame.numbers;
+    const frame = ensureFrameLoaded(ctx) orelse return null;
+    const nums = frame.numbers;
     const out = abi.PyList_New(@intCast(nums.len)) orelse return null;
     for (nums, 0..) |z, i| {
         const item = abi.PyLong_FromLongLong(z) orelse {
@@ -615,7 +741,8 @@ fn pyFrameCell(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
     const ctx = getActiveState(self_cap) orelse return null;
     const abi = ctx.abi;
     if (!checkZeroArgs(abi, args, "cell")) return null;
-    const cell = ctx.eval.frame.cell orelse return abi.newNone();
+    const frame = ensureFrameLoaded(ctx) orelse return null;
+    const cell = frame.cell orelse return abi.newNone();
     const out = abi.PyList_New(3) orelse return null;
     for (0..3) |r| {
         const row = abi.PyList_New(3) orelse {
@@ -639,7 +766,8 @@ fn pyFramePbc(self_cap: ?*PyObject, args: ?*PyObject) callconv(.c) ?*PyObject {
     const ctx = getActiveState(self_cap) orelse return null;
     const abi = ctx.abi;
     if (!checkZeroArgs(abi, args, "pbc")) return null;
-    const pbc = ctx.eval.frame.effectivePbc();
+    const frame = ensureFrameLoaded(ctx) orelse return null;
+    const pbc = frame.effectivePbc();
     const out = abi.PyList_New(3) orelse return null;
     for (0..3) |k| {
         const b = abi.PyBool_FromLong(if (pbc[k]) 1 else 0) orelse {
@@ -834,66 +962,6 @@ fn isCancelled(opts: ScanOptions) bool {
     return false;
 }
 
-const LoadedFrame = struct {
-    eval: FrameEval,
-    owned: bool,
-
-    fn deinit(l: *LoadedFrame, gpa: Allocator) void {
-        if (l.owned) l.eval.frame.deinit(gpa);
-    }
-};
-
-fn loadFrameForScan(
-    snapshot: *const ScanSnapshot,
-    io: Io,
-    gpa: Allocator,
-    frame_index: usize,
-    abi: *const Abi,
-) !LoadedFrame {
-    if (snapshot.edited.get(frame_index)) |ed| {
-        return .{
-            .eval = .{
-                .frame = ed.frame,
-                .frame_index = frame_index,
-                .is_edited = true,
-                .file_energy = ed.file_energy,
-            },
-            .owned = false,
-        };
-    }
-    switch (snapshot.source.*) {
-        .memory => |frames| {
-            const f = frames[frame_index];
-            return .{
-                .eval = .{
-                    .frame = f,
-                    .frame_index = frame_index,
-                    .is_edited = false,
-                    .file_energy = f.energy,
-                },
-                .owned = false,
-            };
-        },
-        .xyz, .traj => {
-            const tstate = abi.PyEval_SaveThread();
-            const loaded = snapshot.source.loadFrame(io, gpa, frame_index) catch |e| {
-                abi.PyEval_RestoreThread(tstate);
-                return e;
-            };
-            abi.PyEval_RestoreThread(tstate);
-            return .{
-                .eval = .{
-                    .frame = loaded,
-                    .frame_index = frame_index,
-                    .is_edited = false,
-                    .file_energy = loaded.energy,
-                },
-                .owned = true,
-            };
-        },
-    }
-}
-
 fn coerceScalar(abi: *const Abi, res: *PyObject) ?f64 {
     if (abi.isNone(res)) return std.math.nan(f64);
     const v = abi.PyFloat_AsDouble(res);
@@ -990,14 +1058,10 @@ pub fn scanScalar(
             return .cancelled;
         }
 
-        var loaded = loadFrameForScan(snapshot, io, gpa, frame_idx, env.abi) catch |e| {
-            const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch
-                return .{ .failed = ScanFailure.static(frame_idx, "OutOfMemory") };
-            return .{ .failed = .{ .frame_index = frame_idx, .message = msg, .owned = true } };
-        };
-        defer loaded.deinit(gpa);
+        var eval = FrameEval.init(snapshot, frame_idx);
+        defer eval.deinit(gpa);
 
-        state.active = &loaded.eval;
+        state.active = &eval;
         const res = prepared.evalCurrent();
         state.active = null;
 
@@ -1006,7 +1070,7 @@ pub fn scanScalar(
 
         const scalar = coerceScalar(env.abi, py_val) orelse return .{ .failed = failFromPy(env.abi, gpa, frame_idx) };
         vals_buf[chunk_len] = scalar;
-        stale_buf[chunk_len] = loaded.eval.touched_stale;
+        stale_buf[chunk_len] = eval.touched_stale;
         chunk_len += 1;
 
         if (chunk_len == chunk_cap) {
@@ -1088,14 +1152,10 @@ pub fn scanBool(
             return .cancelled;
         }
 
-        var loaded = loadFrameForScan(snapshot, io, gpa, frame_idx, env.abi) catch |e| {
-            const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch
-                return .{ .failed = ScanFailure.static(frame_idx, "OutOfMemory") };
-            return .{ .failed = .{ .frame_index = frame_idx, .message = msg, .owned = true } };
-        };
-        defer loaded.deinit(gpa);
+        var eval = FrameEval.init(snapshot, frame_idx);
+        defer eval.deinit(gpa);
 
-        state.active = &loaded.eval;
+        state.active = &eval;
         const res = prepared.evalCurrent();
         state.active = null;
 
@@ -1164,14 +1224,10 @@ pub fn evalScalarFrame(
         return .{ .failed = ScanFailure.static(frame_index, "IndexError: frame index out of range") };
     }
 
-    var loaded = loadFrameForScan(snapshot, io, gpa, frame_index, env.abi) catch |e| {
-        const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch
-            return .{ .failed = ScanFailure.static(frame_index, "OutOfMemory") };
-        return .{ .failed = .{ .frame_index = frame_index, .message = msg, .owned = true } };
-    };
-    defer loaded.deinit(gpa);
+    var eval = FrameEval.init(snapshot, frame_index);
+    defer eval.deinit(gpa);
 
-    state.active = &loaded.eval;
+    state.active = &eval;
     const res = prepared.evalCurrent();
     state.active = null;
 
@@ -1179,7 +1235,7 @@ pub fn evalScalarFrame(
     defer env.abi.decRef(py_val);
 
     const scalar = coerceScalar(env.abi, py_val) orelse return .{ .failed = failFromPy(env.abi, gpa, frame_index) };
-    return .{ .ok = .{ .value = scalar, .stale = loaded.eval.touched_stale } };
+    return .{ .ok = .{ .value = scalar, .stale = eval.touched_stale } };
 }
 
 /// Evaluate a boolean filter expression/callable on a single 0-based frame.
@@ -1215,14 +1271,10 @@ pub fn evalBoolFrame(
         return .{ .failed = ScanFailure.static(frame_index, "IndexError: frame index out of range") };
     }
 
-    var loaded = loadFrameForScan(snapshot, io, gpa, frame_index, env.abi) catch |e| {
-        const msg = std.fmt.allocPrint(gpa, "Could not load frame: {t}", .{e}) catch
-            return .{ .failed = ScanFailure.static(frame_index, "OutOfMemory") };
-        return .{ .failed = .{ .frame_index = frame_index, .message = msg, .owned = true } };
-    };
-    defer loaded.deinit(gpa);
+    var eval = FrameEval.init(snapshot, frame_index);
+    defer eval.deinit(gpa);
 
-    state.active = &loaded.eval;
+    state.active = &eval;
     const res = prepared.evalCurrent();
     state.active = null;
 
@@ -1230,7 +1282,7 @@ pub fn evalBoolFrame(
     defer env.abi.decRef(py_val);
 
     const matched = coerceBool(env.abi, py_val) orelse return .{ .failed = failFromPy(env.abi, gpa, frame_index) };
-    return .{ .ok = .{ .matched = matched, .stale = loaded.eval.touched_stale } };
+    return .{ .ok = .{ .matched = matched, .stale = eval.touched_stale } };
 }
 
 // ------------------------------------------------------------------- tests

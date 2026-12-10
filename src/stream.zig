@@ -245,6 +245,16 @@ pub const FrameStream = struct {
         return s.energy_scan_pos.load(.acquire);
     }
 
+    /// Snapshot already-scanned energies (`0..energiesScanned()`), with `NaN`
+    /// marking frames that have no energy. Caller owns the returned slice.
+    pub fn copyScannedEnergies(s: *const FrameStream, gpa: Allocator) Allocator.Error![]f64 {
+        const n = s.energiesScanned();
+        if (n == 0) return &.{};
+        const out = try gpa.alloc(f64, n);
+        for (0..n) |i| out[i] = s.energies[i].load(.monotonic);
+        return out;
+    }
+
     // ------------------------------------------------------------ worker
 
     const Job = union(enum) { frame: usize, energy: usize };
