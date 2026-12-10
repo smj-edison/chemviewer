@@ -268,13 +268,17 @@ something is picked up.
 - [x] Fit to view based on open panels on start.
   *Done 2026-12-09: moved `fitIfAsked()` out of pre-UI `App.update()` into post-UI `App.refresh()`
   so startup fitting sees the real panel rectangles recorded by `drawUi()`.*
-- [ ] Fit to view seems broken, isn't accounting for timeline position.
+- [x] Fit to view seems broken, isn't accounting for timeline position.
+  *Done 2026-12-10: `fit_room.of` previously skipped any panel crossing both viewport midpoints, which dropped tall timelines (>= 50% height, including default 4+ lane layouts or dragged timelines). Edge-anchored panels spanning the centre now still bound their side, and `least` was lowered to `0.15` for accurate framing.*
 - [ ] Panning also feels a bit off, but tbh it does with most editors. Is there an algorithm
   that implements panning particularly nicely? Or maybe to communicate to the user where
   it's rotating around? Also, dragging the timeline up should also pan up to readjust the viewport.
   Same goes for the other windows.
-- [ ] Shrinking should stop if there's no more room, not scroll more at the bottom.
-- [ ] Windows build is broken. (Shouldn't you test it under wine with Zig's builtin wine support?)
+  *Partial 2026-12-10: live viewport shifting (`App.trackPanelRoom`) now adjusts `camera.shift` in lockstep when dragging the timeline or opening/closing/moving/resizing any panel. Panning feel and rotation-pivot cue remain open for design input.*
+- [x] Shrinking should stop if there's no more room, not scroll more at the bottom.
+  *Done 2026-12-10: clamped drag-scroll tracking (`layout.dragScroll`) to the dragged slot's actual clamped height so shrinking stops scrolling once `Slot.least` is reached; single-plot panel shrink stops at `Slot.least` without scrolling; disabled child scrollbars when content fits.*
+- [x] Windows build is broken. (Shouldn't you test it under wine with Zig's builtin wine support?)
+  *Done 2026-12-10: declared `LoadLibraryW`/`GetProcAddress` via `extern "kernel32"` in `src/python/abi.zig` for Zig 0.17, made Windows/Wine unit tests portable, and verified both `zig build -Dtarget=x86_64-windows-gnu` and `zig build test -Dtarget=x86_64-windows-gnu -fwine`.*
 - [ ] Do an audit of all text the user sees and tidy for consistency and brevity.
   *Triage 2026-12-09: medium (ready). Dedicated copy-audit pass across menus, tooltips, status bar, and panels.*
 - [ ] Titles of XYZ sections often contain info separated by key/value, could we extract

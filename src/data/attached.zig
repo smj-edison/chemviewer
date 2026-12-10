@@ -627,7 +627,9 @@ test "readings: the value at a frame, and the range in view with its last row" {
 test "something that isn't a file is refused" {
     const tmp_path = ".zig-cache/tmp";
     try testing.expectError(error.NotAFile, Attached.start(testing.io, testing.allocator, tmp_path));
-    try testing.expectError(error.NotAFile, Attached.start(testing.io, testing.allocator, "/dev/null"));
+    if (@import("builtin").os.tag != .windows) {
+        try testing.expectError(error.NotAFile, Attached.start(testing.io, testing.allocator, "/dev/null"));
+    }
 }
 
 test "other fields halfway end it, and what was read stays" {

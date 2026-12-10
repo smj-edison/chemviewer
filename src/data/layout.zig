@@ -72,7 +72,11 @@ pub const Drag = struct {
         if (!d.moved and by == 0) return false;
         const i = d.slot orelse {
             d.moved = true;
-            p.resize(d.start + by, window, rest);
+            const target = d.start + by;
+            if (slots.len == 1 and !slots[0].collapsed and target < slots[0].height) {
+                slots[0].resize(target);
+                p.resize(slots[0].height, window, rest);
+            } else p.resize(target, window, rest);
             return true;
         };
         if (i >= slots.len) return false;
@@ -114,6 +118,21 @@ pub fn stretch(slots: []const *Slot, view: f32) f32 {
 
 pub fn drawn(s: Slot, stretched: f32) f32 {
     return if (s.collapsed) Slot.collapsed_height else s.height * stretched;
+}
+
+/// Target vertical scroll offset (in font sizes) while dragging `d`'s plot edge
+/// inside a scrolling viewport of height `view`, so the dragged edge follows the
+/// mouse while the plot is resizing and stops scrolling once it hits its limit.
+pub fn dragScroll(d: Drag, slots: []const *Slot, view: f32, outer_top: f32) ?f32 {
+    if (!d.moved) return null;
+    const idx = d.slot orelse return null;
+    if (idx >= slots.len) return null;
+    const all = content(slots);
+    if (all <= view) return null;
+    var edge: f32 = 0;
+    for (slots[0..idx]) |s| edge += s.natural();
+    const clamped_mouse = d.mouse - (slots[idx].natural() - d.start);
+    return std.math.clamp(edge - (clamped_mouse - outer_top), 0, all - view);
 }
 
 const testing = std.testing;
@@ -216,4 +235,38 @@ test "plots fill a panel that is higher than they need" {
     var closed: Slot = .{ .collapsed = true };
     try testing.expectEqual(1, stretch(&.{&closed}, 50));
     try testing.expectEqual(1, stretch(&.{}, 50));
+}
+
+test "shrinking a plot stops scrolling once it hits its minimum height, and a lone plot never scrolls" {
+    // 6 plots of height 4.3 (total 25.8) inside a 18.0 viewport; scrolled to 6.0.
+    // Slot 3 top edge is at 12.9, so on screen at outer_top + 6.9 (outer_top = 30.0 -> 36.9).
+    var s0: Slot = .{};
+    var s1: Slot = .{};
+    var s2: Slot = .{};
+    var s3: Slot = .{};
+    var s4: Slot = .{};
+    var s5: Slot = .{};
+    const slots = [_]*Slot{ &s0, &s1, &s2, &s3, &s4, &s5 };
+    var p: Panel = .{ .height = 18 };
+    const outer_top: f32 = 30;
+    var d: Drag = .{ .slot = 3, .mouse = 36.9, .start = s3.height };
+    // Drag down by 1.8 (hits Slot.least = 2.5): scroll adjusts from 6.0 to 4.2 to anchor below.
+    try testing.expect(d.apply(&slots, &p, 38.7, 60, 0));
+    try testing.expectApproxEqAbs(Slot.least, s3.height, 1e-4);
+    const at_min = dragScroll(d, &slots, p.view(content(&slots), 60, 0), outer_top).?;
+    try testing.expectApproxEqAbs(@as(f32, 4.2), at_min, 1e-4);
+    // Keep dragging down past Slot.least: scroll must stay frozen at 4.2 instead of sliding to 0.
+    try testing.expect(d.apply(&slots, &p, 45.0, 60, 0));
+    try testing.expectEqual(Slot.least, s3.height);
+    const past_min = dragScroll(d, &slots, p.view(content(&slots), 60, 0), outer_top).?;
+    try testing.expectApproxEqAbs(at_min, past_min, 1e-4);
+
+    // Dragging the panel edge down on a single tall plot shrinks the plot and stops at Slot.least without scrolling.
+    var lone: Slot = .{ .height = 10 };
+    var p1: Panel = .{ .height = 10 };
+    var dp: Drag = .{ .slot = null, .mouse = 20, .start = 10 };
+    try testing.expect(dp.apply(&.{&lone}, &p1, 29, 60, 0));
+    try testing.expectEqual(Slot.least, lone.height);
+    try testing.expectEqual(Slot.least, p1.view(content(&.{&lone}), 60, 0));
+    try testing.expect(content(&.{&lone}) <= p1.view(content(&.{&lone}), 60, 0) + 1e-4);
 }

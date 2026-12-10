@@ -1341,7 +1341,10 @@ test "Slice 1: scalar expression evaluates d, a, t, energy, frame, lazy props wi
     var snap = try ScanSnapshot.capture(gpa, null, &opened.source, &session, &.{});
     defer snap.deinit(gpa);
 
-    const rt = try runtime_mod.Runtime.init(io, gpa, .{});
+    const rt = runtime_mod.Runtime.init(io, gpa, .{}) catch |err| {
+        if (@import("builtin").os.tag == .windows and err == error.PythonNotFound) return error.SkipZigTest;
+        return err;
+    };
     defer rt.deinit();
 
     // Distance d(1, 2) (1-based): frame 0 -> 1.0, frame 1 -> 2.0
@@ -1469,7 +1472,10 @@ test "Slice 2: Console globals, precedence without mutation, comprehensions, cal
     var snap = try ScanSnapshot.capture(gpa, null, &opened.source, &session, &.{});
     defer snap.deinit(gpa);
 
-    const rt = try runtime_mod.Runtime.init(io, gpa, .{});
+    const rt = runtime_mod.Runtime.init(io, gpa, .{}) catch |err| {
+        if (@import("builtin").os.tag == .windows and err == error.PythonNotFound) return error.SkipZigTest;
+        return err;
+    };
     defer rt.deinit();
 
     // Populate Console globals, including names `d` and `energy` that per-frame helpers must shadow without mutating.
@@ -1636,7 +1642,10 @@ test "Slice 3: data(source, variable) strict paths, alignment None, and dynamic 
     var snap = try ScanSnapshot.capture(gpa, doc_abs, &opened.source, &session, &sources);
     defer snap.deinit(gpa);
 
-    const rt = try runtime_mod.Runtime.init(io, gpa, .{});
+    const rt = runtime_mod.Runtime.init(io, gpa, .{}) catch |err| {
+        if (@import("builtin").os.tag == .windows and err == error.PythonNotFound) return error.SkipZigTest;
+        return err;
+    };
     defer rt.deinit();
 
     // 1. Geometry helper reads edited frame 1 live (5.0 Å) and is NOT stale!
@@ -1754,7 +1763,10 @@ test "Slice 4: bool scans, missing None/NaN/Inf, strict errors with frame number
     var snap = try ScanSnapshot.capture(gpa, null, &source, &session, &.{});
     defer snap.deinit(gpa);
 
-    const rt = try runtime_mod.Runtime.init(io, gpa, .{});
+    const rt = runtime_mod.Runtime.init(io, gpa, .{}) catch |err| {
+        if (@import("builtin").os.tag == .windows and err == error.PythonNotFound) return error.SkipZigTest;
+        return err;
+    };
     defer rt.deinit();
 
     // 1. Syntax error fails immediately before scanning (even on empty range), with frame_index == null.

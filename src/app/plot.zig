@@ -397,10 +397,6 @@ fn rest() f32 {
     return px / c.igGetFontSize();
 }
 
-fn mouseY() f32 {
-    return c.igGetMousePos().y;
-}
-
 fn markSize() f32 {
     return c.igGetFontSize() * 0.4;
 }
@@ -783,14 +779,15 @@ fn plot(app: *App, d: *App.Document) void {
     c.igSetCursorScreenPos(outer0);
     c.igPushStyleColor_U32(c.ImGuiCol_ChildBg, 0);
     defer c.igPopStyleColor(1);
-    if (s.drag) |drag| if (drag.moved and drag.slot != null and all_h > view_h) {
-        // Scrolled so that the edge is at the mouse.
-        var edge_y: f32 = 0;
+    const scrolls = all_h > view_h + 0.5;
+    if (s.drag) |drag| if (scrolls) {
         var buf: [max_slots]*cv.layout.Slot = undefined;
-        for (slotsOf(app, &buf)[0..@min(drag.slot.?, app.timeline.drag_slots)]) |slot| edge_y += hs.slot(slot.*);
-        c.igSetNextWindowScroll(ui.v2(-1, std.math.clamp(edge_y - (mouseY() - outer0.y), 0, all_h - view_h)));
+        if (cv.layout.dragScroll(drag, slotsOf(app, &buf), view_h / fs, outer0.y / fs)) |scroll| {
+            c.igSetNextWindowScroll(ui.v2(-1, scroll * fs));
+        }
     };
-    _ = c.igBeginChild_Str("##plots", ui.v2(outer_w, view_h), 0, 0);
+    const child_flags: c.ImGuiWindowFlags = if (scrolls) 0 else c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse;
+    _ = c.igBeginChild_Str("##plots", ui.v2(outer_w, view_h), 0, child_flags);
     const dl = c.igGetWindowDrawList();
     const p0 = ui.v2(left, c.igGetCursorScreenPos().y);
     const p1 = ui.v2(p0.x + w, p0.y + all_h);

@@ -136,6 +136,9 @@ show_frame_times: bool = false,
 /// What the panels drawn last covered of the window, so that fitting keeps clear of it.
 covered: [8]cv.fit_room.Rect = undefined,
 covered_len: usize = 0,
+/// Last free-viewport centre (in `Camera.shift` units) seen after `drawUi`, so
+/// dragging the timeline or moving/toggling panels shifts the view along with it.
+last_room_center: ?[2]f32 = null,
 frame_times: cv.frame_times.FrameTimes = .{},
 
 /// Path delivered by the (possibly off-thread) SDL file dialog callback.
@@ -281,6 +284,7 @@ pub fn closeDocument(app: *App) void {
     if (d.remembered_as) |p| app.gpa.free(p);
     if (d.reaction_path) |*p| p.deinit(app.gpa);
     app.doc = null;
+    app.last_room_center = null;
     app.unlockRotation();
 }
 
@@ -685,10 +689,12 @@ fn sceneKey(app: *const App) SceneKey {
 }
 
 /// Bring the scene in line with everything else after `drawUi`: fits the camera
-/// using the panel rectangles `drawUi` recorded, then updates diff, rotation lock,
-/// and GPU scene buffers so what the UI changed is never drawn half.
+/// using the panel rectangles `drawUi` recorded, shifts the view if panels moved
+/// or resized, then updates diff, rotation lock, and GPU scene buffers so what
+/// the UI changed is never drawn half.
 pub fn refresh(app: *App) void {
     app.fitIfAsked();
+    app.trackPanelRoom();
     app.refreshScene();
 }
 
@@ -829,7 +835,9 @@ fn fitIfAsked(app: *App) void {
 
 pub fn fitCamera(app: *App) void {
     const s = app.boundingSphere() orelse return;
-    app.camera.fit(s.center, s.radius, app.room());
+    const r = app.room();
+    app.camera.fit(s.center, s.radius, r);
+    if (app.covered_len > 0) app.last_room_center = r.center;
 }
 
 /// The least radius a fit of the selection leaves around it: one atom shouldn't fill
@@ -843,7 +851,12 @@ pub fn fitSelection(app: *App) void {
     const sel = app.selected();
     const pos = app.drawnPositions() orelse return;
     const f = app.doc.?.display.real.frame orelse return;
-    if (sel.len == 0) return app.camera.fit(all.center, all.radius, app.room());
+    const r = app.room();
+    if (sel.len == 0) {
+        app.camera.fit(all.center, all.radius, r);
+        if (app.covered_len > 0) app.last_room_center = r.center;
+        return;
+    }
     var lo: Vec3 = pos[sel[0]];
     var hi: Vec3 = lo;
     for (sel) |i| {
@@ -853,13 +866,33 @@ pub fn fitSelection(app: *App) void {
     const center = (lo + hi) * cv.math.splat(0.5);
     var radius: f32 = least_fit_radius;
     for (sel) |i| radius = @max(radius, cv.math.length(pos[i] - center) + app.style.atomRadius(f.numbers[i]));
-    app.camera.fit(center, radius, app.room());
+    app.camera.fit(center, radius, r);
+    if (app.covered_len > 0) app.last_room_center = r.center;
+}
+
+/// Shift the view along with changes in the free viewport centre when panels
+/// are opened, closed, moved, or resized (e.g. dragging the timeline up/down).
+fn trackPanelRoom(app: *App) void {
+    app.trackPanelRoomForSize(app.windowSize());
+}
+
+fn trackPanelRoomForSize(app: *App, ws: [2]f32) void {
+    if (app.covered_len == 0 or app.doc == null) return;
+    const cur = roomForSize(ws, app.covered[0..app.covered_len]).center;
+    if (app.last_room_center) |prev| {
+        app.camera.shift[0] += cur[0] - prev[0];
+        app.camera.shift[1] += cur[1] - prev[1];
+    }
+    app.last_room_center = cur;
 }
 
 /// What panels leave free of the window.
 fn room(app: *const App) Camera.Room {
-    const ws = app.windowSize();
-    const r = cv.fit_room.of(ws[0], ws[1], app.covered[0..app.covered_len]);
+    return roomForSize(app.windowSize(), app.covered[0..app.covered_len]);
+}
+
+fn roomForSize(ws: [2]f32, covered: []const cv.fit_room.Rect) Camera.Room {
+    const r = cv.fit_room.of(ws[0], ws[1], covered);
     const half_h = ws[1] / 2;
     return .{ .center = .{ r.center[0] / half_h, -r.center[1] / half_h }, .half = .{ r.half[0] / half_h, r.half[1] / half_h } };
 }
@@ -6269,7 +6302,7 @@ test "Console and Python worker drive core commands with identical undo and erro
         \\    pass
         \\assert cv.selected() == [1, 3]
     ;
-    try expect(console_mod.startRuntime(&t.app));
+    try startTestRuntime(&t.app);
     try t.app.console.runtime.?.submit(script, .file, "<test_core>");
     dispatch_mod.driveUntilIdle(&t.app);
     try expect(!t.app.console.runtime.?.lastJobFailed());
@@ -6441,8 +6474,22 @@ fn pumpPython(t: *TestApp) !void {
     dispatch_mod.driveUntilIdle(&t.app);
 }
 
+fn startTestRuntime(app: *App) !void {
+    if (!console_mod.startRuntime(app)) {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn ensureTestRuntime(app: *App) !void {
+    if (!console_mod.ensureRuntime(app)) {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        return error.TestUnexpectedResult;
+    }
+}
+
 fn runPython(t: *TestApp, script: []const u8) !void {
-    try expect(console_mod.startRuntime(&t.app));
+    try startTestRuntime(&t.app);
     try t.app.console.runtime.?.submit(script, .file, "<test>");
     try pumpPython(t);
     if (t.app.console.runtime.?.lastJobFailed()) {
@@ -8291,7 +8338,7 @@ test "D37 Ticket 06: reopening without Python keeps computed variables pending a
     try expect(t2.app.data.axis != null and t2.app.data.axis.? == .computed);
 
     // Once Python connects, pending computed variables automatically start and finish evaluating.
-    try expect(console_mod.startRuntime(&t2.app));
+    try startTestRuntime(&t2.app);
     try expect(t2.app.computed.anyScanning(t2.app.io) or t2.app.computed.findByName("d(1, 2)").?.state == .done);
     try waitComputedDone(&t2.app);
 
@@ -8447,7 +8494,7 @@ test "D37 code-review regressions: quit persists recall, zero_indexed plot dedup
         t2.app.keeper = try f.keeper();
         t2.app.openFile(run_path);
         try readAll(&t2.app);
-        try expect(console_mod.ensureRuntime(&t2.app));
+        try ensureTestRuntime(&t2.app);
         computed_mod.update(&t2.app);
         try waitComputedDone(&t2.app);
         const v_hh = t2.app.computed.findByName("hh").?;
@@ -8515,7 +8562,7 @@ test "dispatch: typed error returns independent of app.messages and Stop cancels
     }
 
     // 2. Stopping an in-flight cv.add_variable() removes the half-scanned variable and keeps worker usable.
-    try expect(console_mod.startRuntime(&t.app));
+    try startTestRuntime(&t.app);
     try runPython(&t, "import time");
     try t.app.console.runtime.?.submit(
         \\try:
@@ -8585,4 +8632,38 @@ test "dispatch: typed error returns independent of app.messages and Stop cancels
     t.app.closeDocument();
     dispatch_mod.driveUntilIdle(&t.app);
     try expect(!t.app.console.runtime.?.lastJobFailed());
+}
+
+test "dragging the timeline or opening panels shifts the camera live and returns when restored" {
+    var t: TestApp = try .init(1);
+    defer t.deinit();
+    const ws = [2]f32{ 1400, 900 };
+    const menu: cv.fit_room.Rect = .{ .x0 = 0, .y0 = 0, .x1 = 1400, .y1 = 20 };
+
+    // Initial layout: timeline at y = 650..900.
+    t.app.covered[0] = menu;
+    t.app.covered[1] = .{ .x0 = 0, .y0 = 650, .x1 = 1400, .y1 = 900 };
+    t.app.covered_len = 2;
+    t.app.camera.shift = roomForSize(ws, t.app.covered[0..2]).center;
+    t.app.trackPanelRoomForSize(ws);
+    const shift0 = t.app.camera.shift;
+
+    // Drag timeline up past halfway (y = 320..900): view shifts upward by (650 - 320) / 2 / 450.
+    t.app.covered[1] = .{ .x0 = 0, .y0 = 320, .x1 = 1400, .y1 = 900 };
+    t.app.trackPanelRoomForSize(ws);
+    try std.testing.expectApproxEqAbs(shift0[0], t.app.camera.shift[0], 1e-5);
+    try std.testing.expectApproxEqAbs(shift0[1] + 165.0 / 450.0, t.app.camera.shift[1], 1e-5);
+
+    // Open Inspector on the left (x = 8..308): view shifts right by 308 / 2 / 450.
+    t.app.covered[2] = .{ .x0 = 8, .y0 = 30, .x1 = 308, .y1 = 310 };
+    t.app.covered_len = 3;
+    t.app.trackPanelRoomForSize(ws);
+    try std.testing.expectApproxEqAbs(shift0[0] + 154.0 / 450.0, t.app.camera.shift[0], 1e-5);
+
+    // Close Inspector and restore timeline: shift returns cleanly to shift0.
+    t.app.covered[1] = .{ .x0 = 0, .y0 = 650, .x1 = 1400, .y1 = 900 };
+    t.app.covered_len = 2;
+    t.app.trackPanelRoomForSize(ws);
+    try std.testing.expectApproxEqAbs(shift0[0], t.app.camera.shift[0], 1e-5);
+    try std.testing.expectApproxEqAbs(shift0[1], t.app.camera.shift[1], 1e-5);
 }

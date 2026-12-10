@@ -2061,8 +2061,15 @@ fn pumpUntilDone(
     }
 }
 
+fn initTestRuntime() !*Runtime {
+    return Runtime.init(testing.io, testing.allocator, .{}) catch |err| {
+        if (@import("builtin").os.tag == .windows and err == error.PythonNotFound) return error.SkipZigTest;
+        return err;
+    };
+}
+
 test "exhaustive CPython round-trip: every Command.formatPython decodes identically" {
-    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    const rt = try initTestRuntime();
     defer rt.deinit();
 
     const Recorder = struct {
@@ -2125,7 +2132,7 @@ test "exhaustive CPython round-trip: every Command.formatPython decodes identica
 }
 
 test "cv.zero_indexed() converts 0-based indices without mutating cv" {
-    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    const rt = try initTestRuntime();
     defer rt.deinit();
 
     const Handler = struct {
@@ -2180,7 +2187,7 @@ test "cv.zero_indexed() converts 0-based indices without mutating cv" {
 }
 
 test "stdout/stderr capture and Stop interrupts an infinite Python loop" {
-    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    const rt = try initTestRuntime();
     defer rt.deinit();
 
     const Dummy = struct {
@@ -2221,7 +2228,7 @@ test "stdout/stderr capture and Stop interrupts an infinite Python loop" {
 }
 
 test "REPL line mode accumulates multi-line codeop blocks and recovers from syntax errors" {
-    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    const rt = try initTestRuntime();
     defer rt.deinit();
 
     const Dummy = struct {
@@ -2285,7 +2292,7 @@ test "REPL line mode accumulates multi-line codeop blocks and recovers from synt
 }
 
 test "optional None, invalid optional arg, maxInt overflow, line-buffered print, and clean globals" {
-    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    const rt = try initTestRuntime();
     defer rt.deinit();
 
     const Tracker = struct {
@@ -2339,7 +2346,7 @@ test "optional None, invalid optional arg, maxInt overflow, line-buffered print,
 }
 
 test "cv.find callable overload, zero_indexed, and cv.matches query round-trip cleanly" {
-    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    const rt = try initTestRuntime();
     defer rt.deinit();
 
     const Handler = struct {
@@ -2399,7 +2406,7 @@ test "cv.find callable overload, zero_indexed, and cv.matches query round-trip c
 }
 
 test "StepReply.await wakes on Signal to send .finish, stop() interrupts cleanly, and non-blocking output/shutdown safety" {
-    const rt = try Runtime.init(testing.io, testing.allocator, .{});
+    const rt = try initTestRuntime();
     defer rt.deinit();
 
     // 1. Async completion via Signal -> follow-up .finish(.save) -> ok reply.
