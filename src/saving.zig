@@ -1,11 +1,14 @@
 //! Saving frames, with their edits, as an XYZ or ASE trajectory (.traj) file.
-//! Frame by frame, so that a long trajectory doesn't hold up the UI. The file
-//! appears, or replaces the one that was there, only once all of it is written.
+//! Runs on a background `std.Io` task so a long trajectory doesn't hold up the UI.
+//! Edited frames are snapshotted at save start so the worker never touches `EditSession`;
+//! the atomic file replaces the target and edits are marked saved only when the UI
+//! collects a successful result.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Frame = @import("core/structure.zig").Frame;
 const EditSession = @import("edit.zig").EditSession;
+const Signal = @import("signal.zig").Signal;
 const source_mod = @import("source.zig");
 const Source = source_mod.Source;
 const xyz = @import("formats/xyz.zig");
@@ -43,6 +46,12 @@ pub const Options = struct {
     format: Format = .xyz,
     /// Multiplied into `Frame.energy` when writing `.traj` (e.g. Eh -> eV).
     energy_scale: f64 = 1,
+    /// Optional one-shot signal fired when the worker finishes, fails, or is cancelled.
+    /// `Saving` acquires its own reference and releases it in `deinit`.
+    signal: ?*Signal = null,
+    /// Optional wakeup callback invoked right after firing `signal` (e.g. SDL event wake).
+    wake_fn: ?*const fn (?*anyopaque) void = null,
+    wake_ctx: ?*anyopaque = null,
 };
 
 /// Choose output format from `path`'s extension, falling back to `default`
@@ -89,58 +98,97 @@ pub const What = union(enum) {
     matches: []const usize,
 };
 
+pub const Written = struct {
+    index: usize,
+    hash: u64,
+};
+
+pub const Result = union(enum) {
+    ok: struct {
+        /// Edited frames that were written, with their content hash at save start.
+        /// Apply on the UI thread via `Saving.applySaved(session, ok.written)`.
+        written: []Written,
+        /// Frames that could not be read from the source and were omitted.
+        skipped: usize,
+    },
+    cancelled,
+    failed: anyerror,
+
+    pub fn deinit(r: *Result, gpa: Allocator) void {
+        switch (r.*) {
+            .ok => |ok| gpa.free(ok.written),
+            .cancelled, .failed => {},
+        }
+        r.* = .cancelled;
+    }
+};
+
 pub const Saving = struct {
     gpa: Allocator,
     io: Io,
     source: *const Source,
-    session: *EditSession,
     path: []u8,
     energy_scale: f64,
     atomic: Io.File.Atomic,
     buf: [64 * 1024]u8,
     writer: Io.File.Writer,
     backend: Backend,
+    /// Snapshot of edited frames and their content hashes taken at `startWith`.
+    edited_map: std.AutoHashMapUnmanaged(usize, EditedEntry),
     /// Which frames (null = all of them from `first` on).
     list: ?[]usize,
     first: usize = 0,
-    /// How many of them are behind us, out of `total`.
-    next: usize = 0,
     total: usize,
-    /// Frames that couldn't be read, and so aren't in the file.
-    skipped: usize = 0,
-    /// Edited frames as they were written.
-    written: std.ArrayList(Written) = .empty,
+    /// Frames written so far by the background worker, out of `total`.
+    completed: std.atomic.Value(usize) = .init(0),
+    /// Set by the worker right before returning (enables non-blocking `collect`).
+    done: Io.Event = .unset,
+    signal: ?*Signal = null,
+    wake_fn: ?*const fn (?*anyopaque) void = null,
+    wake_ctx: ?*anyopaque = null,
+    future: ?Io.Future(Result) = null,
 
     const Backend = union(Format) {
         xyz: void,
         traj: traj.Writer,
     };
 
-    const Written = struct { index: usize, hash: u64 };
+    const EditedEntry = struct {
+        frame: Frame,
+        hash: u64,
+    };
 
-    /// Until `deinit`, the source and session stay where they are.
-    pub fn start(gpa: Allocator, io: Io, source: *const Source, session: *EditSession, what: What, path: []const u8) !*Saving {
+    /// Until `deinit`, `source` must stay alive; `session` is snapshotted up front
+    /// and never touched from the worker thread.
+    pub fn start(gpa: Allocator, io: Io, source: *const Source, session: *const EditSession, what: What, path: []const u8) !*Saving {
         return startWith(gpa, io, source, session, what, path, .{ .format = formatForPath(path, .xyz) });
     }
 
-    /// Until `deinit`, the source and session stay where they are.
+    /// Until `deinit`, `source` must stay alive; `session` is snapshotted up front
+    /// and never touched from the worker thread.
     pub fn startWith(
         gpa: Allocator,
         io: Io,
         source: *const Source,
-        session: *EditSession,
+        session: *const EditSession,
         what: What,
         path: []const u8,
         options: Options,
     ) !*Saving {
-        const s = try gpa.create(Saving);
-        errdefer gpa.destroy(s);
-        const own_path = try gpa.dupe(u8, path);
-        errdefer gpa.free(own_path);
         const n = source.frameCount();
         const list: ?[]usize = switch (what) {
-            .frame => |i| try gpa.dupe(usize, &.{i}),
-            .unsaved => try session.unsaved(gpa),
+            .frame => |i| blk: {
+                if (i >= n) return error.FrameOutOfRange;
+                break :blk try gpa.dupe(usize, &.{i});
+            },
+            .unsaved => blk: {
+                const l = try session.unsaved(gpa);
+                if (l.len == 0) {
+                    gpa.free(l);
+                    return error.NothingToSave;
+                }
+                break :blk l;
+            },
             .matches => |indices| blk: {
                 if (indices.len == 0) return error.NothingToSave;
                 for (indices) |i| if (i >= n) return error.FrameOutOfRange;
@@ -149,75 +197,209 @@ pub const Saving = struct {
             .all, .range => null,
         };
         errdefer if (list) |l| gpa.free(l);
+
         const first, const count = switch (what) {
             .range => |r| .{ @min(r[0], r[1], n), @min(@max(r[0], r[1]) + 1, n) -| @min(r[0], r[1]) },
             else => .{ 0, n },
         };
+        const total = if (list) |l| l.len else count;
+        if (total == 0) return error.NothingToSave;
+
+        var edited_map: std.AutoHashMapUnmanaged(usize, EditedEntry) = .empty;
+        errdefer freeEditedMap(gpa, &edited_map);
+        {
+            const snaps = try session.cloneEdited(gpa);
+            defer gpa.free(snaps);
+            var transferred: usize = 0;
+            errdefer for (snaps[transferred..]) |*e| e.frame.deinit(gpa);
+            try edited_map.ensureTotalCapacity(gpa, @intCast(snaps.len));
+            for (snaps) |snap| {
+                const hash = EditSession.contentHash(snap.frame);
+                edited_map.putAssumeCapacityNoClobber(snap.index, .{
+                    .frame = snap.frame,
+                    .hash = hash,
+                });
+                transferred += 1;
+            }
+        }
+
+        const own_path = try gpa.dupe(u8, path);
+        errdefer gpa.free(own_path);
+
+        const s = try gpa.create(Saving);
+        errdefer gpa.destroy(s);
+
         const atomic = try Io.Dir.cwd().createFileAtomic(io, own_path, .{ .replace = true });
         s.* = .{
             .gpa = gpa,
             .io = io,
             .source = source,
-            .session = session,
             .path = own_path,
             .energy_scale = options.energy_scale,
             .atomic = atomic,
             .buf = undefined,
             .writer = undefined,
             .backend = .xyz,
+            .edited_map = edited_map,
             .list = list,
             .first = first,
-            .total = if (list) |l| l.len else count,
+            .total = total,
+            .wake_fn = options.wake_fn,
+            .wake_ctx = options.wake_ctx,
         };
         errdefer s.atomic.deinit(io);
+
         s.writer = s.atomic.file.writer(io, &s.buf);
         s.backend = switch (options.format) {
             .xyz => .xyz,
             .traj => .{ .traj = try traj.Writer.init(gpa, &s.writer.interface) },
         };
+        errdefer switch (s.backend) {
+            .xyz => {},
+            .traj => |*tw| tw.deinit(),
+        };
+
+        const sig = if (options.signal) |sg| sg.acquire() else null;
+        errdefer if (sig) |sg| sg.release(gpa);
+        s.signal = sig;
+
+        s.future = try io.concurrent(runWorker, .{s});
         return s;
     }
 
-    /// Without having finished, nothing is left of the file.
+    /// Without having collected a successful result, nothing is left of the file.
     pub fn deinit(s: *Saving) void {
+        s.cancel();
         switch (s.backend) {
             .xyz => {},
             .traj => |*tw| tw.deinit(),
         }
         s.atomic.deinit(s.io);
-        s.written.deinit(s.gpa);
+        freeEditedMap(s.gpa, &s.edited_map);
         if (s.list) |l| s.gpa.free(l);
         s.gpa.free(s.path);
+        if (s.signal) |sig| sig.release(s.gpa);
         s.gpa.destroy(s);
     }
 
-    /// Write one more frame. True once the file is complete and in place.
-    pub fn step(s: *Saving) !bool {
-        if (s.next < s.total) {
-            const index = if (s.list) |l| l[s.next] else s.first + s.next;
-            try s.writeFrame(index);
-            s.next += 1;
-        }
-        if (s.next < s.total) return false;
-        if (s.skipped == s.total) return error.NothingToSave;
-        switch (s.backend) {
-            .xyz => try s.writer.interface.flush(),
-            .traj => |*tw| try tw.finish(s.io, s.atomic.file),
-        }
-        try s.atomic.replace(s.io);
-        for (s.written.items) |w| s.session.markSaved(w.index, w.hash);
-        return true;
+    pub fn isDone(s: *const Saving) bool {
+        return s.done.isSet();
     }
 
-    fn writeFrame(s: *Saving, index: usize) !void {
-        if (s.session.current(index)) |f| {
-            if (s.session.isEdited(index)) try s.written.append(s.gpa, .{ .index = index, .hash = EditSession.contentHash(f) });
-            return s.emitFrame(f);
+    pub fn progress(s: *const Saving) usize {
+        return s.completed.load(.acquire);
+    }
+
+    /// Non-blocking collection for the UI loop. Returns `null` while the worker
+    /// is still running; once complete, replaces the target file atomically if
+    /// `.ok` and returns the owned `Result` (caller must call `res.deinit(gpa)`).
+    pub fn collect(s: *Saving) ?Result {
+        if (!s.done.isSet()) return null;
+        var fut = s.future orelse return null;
+        s.future = null;
+        return s.finalize(fut.await(s.io));
+    }
+
+    /// Block until the worker completes, atomically replacing the target file if
+    /// `.ok`. Caller owns the returned `Result` and must call `res.deinit(gpa)`.
+    pub fn wait(s: *Saving) Result {
+        var fut = s.future orelse return .cancelled;
+        s.future = null;
+        return s.finalize(fut.await(s.io));
+    }
+
+    /// Request cooperative cancellation and join the background worker.
+    /// Does not replace the target file. Idempotent.
+    pub fn cancel(s: *Saving) void {
+        if (s.future) |*fut| {
+            var res = fut.cancel(s.io);
+            res.deinit(s.gpa);
+            s.future = null;
+        }
+    }
+
+    /// Mark saved edits on the UI thread after collecting an `.ok` result.
+    pub fn applySaved(session: *EditSession, written: []const Written) void {
+        for (written) |w| session.markSaved(w.index, w.hash);
+    }
+
+    fn finalize(s: *Saving, raw: Result) Result {
+        var res = raw;
+        switch (res) {
+            .ok => {
+                s.atomic.replace(s.io) catch |e| {
+                    res.deinit(s.gpa);
+                    return .{ .failed = e };
+                };
+            },
+            .cancelled, .failed => {},
+        }
+        return res;
+    }
+
+    fn runWorker(s: *Saving) Result {
+        defer {
+            s.done.set(s.io);
+            if (s.signal) |sig| sig.fire(s.io);
+            if (s.wake_fn) |wake| wake(s.wake_ctx);
+        }
+        var written: std.ArrayList(Written) = .empty;
+        errdefer written.deinit(s.gpa);
+
+        var skipped: usize = 0;
+        for (0..s.total) |i| {
+            s.io.checkCancel() catch {
+                written.deinit(s.gpa);
+                return .cancelled;
+            };
+            const index = if (s.list) |l| l[i] else s.first + i;
+            s.writeFrame(index, &written, &skipped) catch |e| {
+                written.deinit(s.gpa);
+                return s.classifyError(e);
+            };
+            s.completed.store(i + 1, .release);
+        }
+        if (skipped == s.total) {
+            written.deinit(s.gpa);
+            return .{ .failed = error.NothingToSave };
+        }
+        switch (s.backend) {
+            .xyz => s.writer.interface.flush() catch |e| {
+                written.deinit(s.gpa);
+                return s.classifyError(e);
+            },
+            .traj => |*tw| tw.finish(s.io, s.atomic.file) catch |e| {
+                written.deinit(s.gpa);
+                return s.classifyError(e);
+            },
+        }
+        const owned = written.toOwnedSlice(s.gpa) catch |e| {
+            written.deinit(s.gpa);
+            return .{ .failed = e };
+        };
+        return .{ .ok = .{ .written = owned, .skipped = skipped } };
+    }
+
+    fn classifyError(s: *const Saving, e: anyerror) Result {
+        if (e == error.Canceled) return .cancelled;
+        if (e == error.WriteFailed) {
+            if (s.writer.err) |we| {
+                if (we == error.Canceled) return .cancelled;
+                return .{ .failed = we };
+            }
+        }
+        return .{ .failed = e };
+    }
+
+    fn writeFrame(s: *Saving, index: usize, written: *std.ArrayList(Written), skipped: *usize) !void {
+        if (s.edited_map.get(index)) |ed| {
+            try written.append(s.gpa, .{ .index = index, .hash = ed.hash });
+            return s.emitFrame(ed.frame);
         }
         var f = s.source.loadFrame(s.io, s.gpa, index) catch |e| switch (e) {
-            error.OutOfMemory => return e,
+            error.OutOfMemory, error.Canceled => return e,
             else => {
-                s.skipped += 1;
+                skipped.* += 1;
                 return;
             },
         };
@@ -234,6 +416,12 @@ pub const Saving = struct {
                 return tw.writeFrame(out);
             },
         }
+    }
+
+    fn freeEditedMap(gpa: Allocator, map: *std.AutoHashMapUnmanaged(usize, EditedEntry)) void {
+        var it = map.valueIterator();
+        while (it.next()) |entry| entry.frame.deinit(gpa);
+        map.deinit(gpa);
     }
 };
 
@@ -277,7 +465,13 @@ const TestSaving = struct {
     fn save(t: *TestSaving, what: What) !void {
         const s = try t.start(what);
         defer s.deinit();
-        while (!try s.step()) {}
+        var res = s.wait();
+        defer res.deinit(testing.allocator);
+        switch (res) {
+            .ok => |ok| Saving.applySaved(&t.session, ok.written),
+            .cancelled => return error.Canceled,
+            .failed => |e| return e,
+        }
     }
 
     /// The file has frames with these x.
@@ -357,7 +551,7 @@ test "a save that isn't finished leaves the old file, and the edits unsaved" {
     try t.save(.all);
     try t.edit(0, 5);
     const s = try t.start(.all);
-    try testing.expect(!try s.step());
+    s.cancel();
     s.deinit();
     try t.expectSaved(&.{ 0, 1, 2 });
     try t.expectUnsaved(&.{0});
@@ -384,8 +578,11 @@ test "frames that can't be read are left out, unless there are no others" {
     t.source = .{ .xyz = try xyz.Indexed.open(testing.io, testing.allocator, file) };
     const s = try t.start(.all);
     defer s.deinit();
-    while (!try s.step()) {}
-    try testing.expectEqual(1, s.skipped);
+    var res = s.wait();
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expectEqual(@as(usize, 1), res.ok.skipped);
+    Saving.applySaved(&t.session, res.ok.written);
     try t.expectSaved(&.{ 0, 2 });
     // The file that is there stays.
     try testing.expectError(error.NothingToSave, t.save(.{ .frame = 1 }));
@@ -411,11 +608,16 @@ test "running out of memory leaves the old file, and the edits unsaved" {
             continue;
         };
         defer s.deinit();
-        const failed = while (true) {
-            const done = s.step() catch break true;
-            if (done) break false;
-        };
-        if (!failed) break;
+        var res = s.wait();
+        defer res.deinit(failing.allocator());
+        switch (res) {
+            .ok => |ok| {
+                Saving.applySaved(&t.session, ok.written);
+                break;
+            },
+            .failed => |e| try testing.expectEqual(error.OutOfMemory, e),
+            .cancelled => return error.TestUnexpectedResult,
+        }
         try t.expectSaved(&.{ 0, 1, 2 });
         try t.expectUnsaved(&.{0});
     }
@@ -423,15 +625,37 @@ test "running out of memory leaves the old file, and the edits unsaved" {
     try t.expectSaved(&.{ 5, 1, 2 });
 }
 
-test "an edit made while saving is still unsaved" {
+test "an edit made while saving is still unsaved, and Signal + wake_fn fire on completion" {
     var t: TestSaving = try .init();
     defer t.deinit();
     try t.edit(0, 5);
-    const s = try t.start(.all);
+    const sig = try Signal.create(testing.allocator);
+    defer sig.release(testing.allocator);
+    var woke = std.atomic.Value(bool).init(false);
+    const wake_cb = struct {
+        fn wake(ctx: ?*anyopaque) void {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+            flag.store(true, .release);
+        }
+    }.wake;
+
+    const s = try Saving.startWith(testing.allocator, testing.io, &t.source, &t.session, .all, t.path, .{
+        .format = .xyz,
+        .signal = sig,
+        .wake_fn = wake_cb,
+        .wake_ctx = &woke,
+    });
     defer s.deinit();
-    try testing.expect(!try s.step());
+    // Edit frame 0 after save started: snapshot already holds x=5 with its hash.
     try t.edit(0, 6);
-    while (!try s.step()) {}
+    try sig.wait(testing.io);
+    try testing.expect(s.isDone());
+    try testing.expectEqual(@as(usize, 3), s.progress());
+    var res = s.collect() orelse return error.TestUnexpectedResult;
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    Saving.applySaved(&t.session, res.ok.written);
+    try testing.expect(woke.load(.acquire));
     try t.expectSaved(&.{ 5, 1, 2 });
     try t.expectUnsaved(&.{0});
 }
@@ -504,7 +728,10 @@ test "saving as ASE traj: frames, edits, energy scaling, and OOM leaves old file
             .energy_scale = hartree_to_ev,
         });
         defer s.deinit();
-        while (!try s.step()) {}
+        var res = s.wait();
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        Saving.applySaved(&t.session, res.ok.written);
     }
     try expectTraj(traj_path, &.{ 0, 1, 2 }, &.{ -hartree_to_ev, -2 * hartree_to_ev, -3 * hartree_to_ev });
 
@@ -512,7 +739,7 @@ test "saving as ASE traj: frames, edits, energy scaling, and OOM leaves old file
     try t.edit(0, 5);
     {
         const s = try Saving.startWith(testing.allocator, testing.io, &t.source, &t.session, .all, traj_path, .{ .format = .traj });
-        try testing.expect(!try s.step());
+        s.cancel();
         s.deinit();
         try expectTraj(traj_path, &.{ 0, 1, 2 }, &.{ -hartree_to_ev, -2 * hartree_to_ev, -3 * hartree_to_ev });
         try t.expectUnsaved(&.{0});
@@ -526,11 +753,16 @@ test "saving as ASE traj: frames, edits, energy scaling, and OOM leaves old file
             continue;
         };
         defer s.deinit();
-        const failed = while (true) {
-            const done = s.step() catch break true;
-            if (done) break false;
-        };
-        if (!failed) break;
+        var res = s.wait();
+        defer res.deinit(failing.allocator());
+        switch (res) {
+            .ok => |ok| {
+                Saving.applySaved(&t.session, ok.written);
+                break;
+            },
+            .failed => |e| try testing.expectEqual(error.OutOfMemory, e),
+            .cancelled => return error.TestUnexpectedResult,
+        }
         try expectTraj(traj_path, &.{ 0, 1, 2 }, &.{ -hartree_to_ev, -2 * hartree_to_ev, -3 * hartree_to_ev });
         try t.expectUnsaved(&.{0});
     }
@@ -587,7 +819,10 @@ test "saving matching frames: XYZ and ASE traj, edits omit energy, empty/out-of-
             .energy_scale = hartree_to_ev,
         });
         defer s.deinit();
-        while (!try s.step()) {}
+        var res = s.wait();
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        Saving.applySaved(&t.session, res.ok.written);
     }
     {
         const file = try Io.Dir.cwd().openFile(testing.io, traj_path, .{});
@@ -611,7 +846,10 @@ test "saving matching frames: XYZ and ASE traj, edits omit energy, empty/out-of-
             .energy_scale = hartree_to_ev,
         });
         defer s.deinit();
-        while (!try s.step()) {}
+        var res = s.wait();
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        Saving.applySaved(&t.session, res.ok.written);
     }
     {
         const file = try Io.Dir.cwd().openFile(testing.io, traj_path, .{});
@@ -631,7 +869,7 @@ test "saving matching frames: XYZ and ASE traj, edits omit energy, empty/out-of-
     // Cancelled save and OOM cleanup leave no leaks and keep the previous file intact.
     {
         const s = try t.start(.{ .matches = &.{ 0, 1 } });
-        try testing.expect(!try s.step());
+        s.cancel();
         s.deinit();
     }
     var fail_index: usize = 0;
@@ -642,11 +880,16 @@ test "saving matching frames: XYZ and ASE traj, edits omit energy, empty/out-of-
             continue;
         };
         defer s.deinit();
-        const failed = while (true) {
-            const done = s.step() catch break true;
-            if (done) break false;
-        };
-        if (!failed) break;
+        var res = s.wait();
+        defer res.deinit(failing.allocator());
+        switch (res) {
+            .ok => |ok| {
+                Saving.applySaved(&t.session, ok.written);
+                break;
+            },
+            .failed => |e| try testing.expectEqual(error.OutOfMemory, e),
+            .cancelled => return error.TestUnexpectedResult,
+        }
     }
     try testing.expect(fail_index > 0);
 }

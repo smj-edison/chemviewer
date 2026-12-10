@@ -625,7 +625,7 @@ pub fn update(app: *App) void {
         app.leaveToOpen(copy[0..p.len]);
     }
     app.finishSaveDialog();
-    app.saveSome(0.01);
+    app.pollSaving();
     data_mod.update(app);
     computed_mod.update(app);
     console_mod.update(app);
@@ -2189,11 +2189,11 @@ fn finishSaveDialog(app: *App) void {
     }
 }
 
-/// Write the shown frame (including edits) as XYZ or ASE .traj, all at once.
+/// Write the shown frame (including edits) as XYZ or ASE .traj, waiting for completion.
 pub fn saveFrame(app: *App, path: []const u8) void {
     const d = app.doc orelse return;
     app.startSaving(.{ .frame = d.display.real.index }, path);
-    while (app.saving != null) app.saveSome(1);
+    app.waitSaving();
 }
 
 pub fn startSaving(app: *App, what: cv.saving.What, path: []const u8) void {
@@ -2201,12 +2201,24 @@ pub fn startSaving(app: *App, what: cv.saving.What, path: []const u8) void {
 }
 
 fn startSavingAs(app: *App, what: cv.saving.What, path: []const u8, format: cv.saving.Format) void {
+    app.startSavingWithSignal(what, path, format, null);
+}
+
+pub fn startSavingWithSignal(
+    app: *App,
+    what: cv.saving.What,
+    path: []const u8,
+    format: cv.saving.Format,
+    signal: ?*cv.Signal,
+) void {
     const d = app.doc orelse return;
     if (app.saving != null) return app.refuse("Already saving; Esc stops it", .{});
     app.save_cancelled = false;
     const opts: cv.saving.Options = .{
         .format = format,
         .energy_scale = cv.saving.energyScale(d.format, format),
+        .signal = signal,
+        .wake_fn = if (app.console.use_sdl_wake) console_mod.wakeSdl else null,
     };
     app.saving = cv.saving.Saving.startWith(app.gpa, app.io, d.source, &app.session, what, path, opts) catch |e|
         return app.fail("Could not save {s}: {t}", .{ std.fs.path.basename(path), e });
@@ -2225,31 +2237,49 @@ pub fn stopSavingCancelled(app: *App) void {
     app.stopSaving();
 }
 
-/// Go on saving, for at least a frame and about `budget` seconds.
-fn saveSome(app: *App, budget: f64) void {
+/// Non-blocking check for the UI loop: collect and commit a completed background save.
+pub fn pollSaving(app: *App) void {
     const s = app.saving orelse return;
-    const until = app.seconds() + budget;
-    while (true) {
-        const name = std.fs.path.basename(s.path);
-        const done = s.step() catch |e| {
+    const res = s.collect() orelse return;
+    app.finishSavingResult(s, res);
+}
+
+/// Block until an active background save finishes and commit its result on this thread.
+pub fn waitSaving(app: *App) void {
+    const s = app.saving orelse return;
+    const res = s.wait();
+    app.finishSavingResult(s, res);
+}
+
+fn finishSavingResult(app: *App, s: *cv.saving.Saving, raw: cv.saving.Result) void {
+    var res = raw;
+    defer res.deinit(app.gpa);
+    const name = std.fs.path.basename(s.path);
+    switch (res) {
+        .ok => |ok| {
+            cv.saving.Saving.applySaved(&app.session, ok.written);
+            if (ok.skipped > 0) {
+                app.fail("Saved {s} without {d} unreadable frame{s}", .{ name, ok.skipped, if (ok.skipped == 1) "" else "s" });
+            } else {
+                app.inform("Saved {s}", .{name});
+            }
+        },
+        .cancelled => {
+            app.save_cancelled = true;
+            app.clearLeaving();
+        },
+        .failed => |e| {
             app.fail("Could not save {s}: {t}", .{ name, e });
             app.clearLeaving(); // it may have been waiting for this
-            return app.stopSaving();
-        };
-        if (done) {
-            if (s.skipped > 0) {
-                app.fail("Saved {s} without {d} unreadable frame{s}", .{ name, s.skipped, if (s.skipped == 1) "" else "s" });
-            } else app.inform("Saved {s}", .{name});
-            return app.stopSaving();
-        }
-        if (app.seconds() >= until) return;
+        },
     }
+    app.stopSaving();
 }
 
 /// Shown in the bar while saving takes more than a moment.
 pub fn savingHint(app: *const App, buf: []u8) ?[]const u8 {
     const s = app.saving orelse return null;
-    return std.fmt.bufPrint(buf, "Saving {d} of {d} frames  (Esc stops)", .{ s.next, s.total }) catch null;
+    return std.fmt.bufPrint(buf, "Saving {d} of {d} frames  (Esc stops)", .{ s.progress(), s.total }) catch null;
 }
 
 // ------------------------------------------------------------ leaving
@@ -4945,10 +4975,7 @@ test "stale values: of edited frames, at once through undo, redo and revert; nev
     try expect(std.mem.indexOf(u8, copied, "energy") == null);
     const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/out.xyz", .{&tmp.sub_path});
     t.app.startSaving(.{ .frame = 2 }, path);
-    for (0..1000) |_| {
-        if (t.app.saving == null) break;
-        t.app.saveSome(0.01);
-    }
+    t.app.waitSaving();
     try expect(t.app.saving == null);
     const saved = try tmp.dir.readFileAlloc(TestApp.io, "out.xyz", TestApp.gpa, .limited(1 << 20));
     defer TestApp.gpa.free(saved);
@@ -6007,10 +6034,24 @@ test "Esc during a drag cancels the drag, and a save goes on" {
 test "a save that fails keeps the app from leaving" {
     var t: TestApp = try .init(1);
     defer t.deinit();
-    try t.show(0);
-    t.app.startSaving(.unsaved, ".zig-cache/nothing-unsaved.xyz");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var in_buf: [128]u8 = undefined;
+    const bad_in = try std.fmt.bufPrint(&in_buf, ".zig-cache/tmp/{s}/bad.xyz", .{&tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(TestApp.io, .{ .sub_path = bad_in, .data = "1\nbad\nH x 0 0\n" });
+    const file = try std.Io.Dir.cwd().openFile(TestApp.io, bad_in, .{});
+    const d = &(t.app.doc.?);
+    d.stream.deinit();
+    d.source.deinit(TestApp.io, TestApp.gpa);
+    d.source.* = .{ .xyz = try cv.formats.xyz.Indexed.open(TestApp.io, TestApp.gpa, file) };
+    d.stream.* = try cv.stream.FrameStream.init(TestApp.io, TestApp.gpa, d.source, .{});
+
+    var out_buf: [128]u8 = undefined;
+    const out_path = try std.fmt.bufPrint(&out_buf, ".zig-cache/tmp/{s}/out.xyz", .{&tmp.sub_path});
+    t.app.startSaving(.all, out_path);
+    try expect(t.app.saving != null);
     t.app.leave(.quit);
-    t.app.saveSome(1);
+    t.app.waitSaving();
     try expect(t.app.leaving == null);
     try expect(!t.app.quit_requested);
     try expectEqual(.failure, t.app.messages.last.?.kind);
@@ -6131,7 +6172,7 @@ test "saving as ASE .traj writes a readable trajectory and honours dialog filter
     var list = [_][*c]const u8{ switched.ptr, null };
     saveCallback(&t.app, &list, 1);
     t.app.finishSaveDialog();
-    while (t.app.saving != null) t.app.saveSome(1);
+    t.app.waitSaving();
     // Open via content magic (confirming ULM v3 bytes were written).
     const saved_bytes = try std.Io.Dir.cwd().readFileAlloc(TestApp.io, switched, TestApp.gpa, .unlimited);
     defer TestApp.gpa.free(saved_bytes);
@@ -6354,7 +6395,7 @@ fn pumpPython(t: *TestApp) !void {
         computed_mod.update(&t.app);
         console_mod.update(&t.app);
         t.app.pullFrame();
-        if (t.app.saving != null) t.app.saveSome(0.05);
+        t.app.pollSaving();
         try TestApp.io.sleep(.fromMilliseconds(1), .awake);
     }
     // Drain any final output emitted right before the worker became idle.
@@ -8033,7 +8074,7 @@ test "D37 Ticket 05: save matching frames (XYZ & .traj, edits omit energy, stric
     var list = [_][*c]const u8{ dialog_traj.ptr, null };
     saveCallback(&t.app, &list, -1);
     t.app.finishSaveDialog();
-    while (t.app.saving != null) t.app.saveSome(1);
+    t.app.waitSaving();
 
     // Check dialog-saved .traj has all 3 snapshotted frames.
     {
