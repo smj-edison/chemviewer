@@ -204,13 +204,27 @@ const SavedCallable = struct {
 
 /// Read the trajectory and its data again, keeping what was made of them.
 pub fn reload(app: *App) void {
-    const d = &(app.doc orelse return);
-    const path_now = d.remembered_as orelse return app.refuse("Only a file can be reloaded", .{});
+    reloadResult(app) catch {};
+}
+
+/// Same as `reload`, returning a typed error instead of only posting a banner.
+pub fn reloadResult(app: *App) !void {
+    const d = &(app.doc orelse return error.NoDocument);
+    const path_now = d.remembered_as orelse {
+        app.refuse("Only a file can be reloaded", .{});
+        return error.NoFileOnDisk;
+    };
     var arena: std.heap.ArenaAllocator = .init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const path = a.dupe(u8, path_now) catch |e| return app.fail("Could not reload: {t}", .{e});
-    const entry = (capture(app, a) catch |e| return app.fail("Could not reload: {t}", .{e})).?;
+    const path = a.dupe(u8, path_now) catch |e| {
+        app.fail("Could not reload: {t}", .{e});
+        return e;
+    };
+    const entry = (capture(app, a) catch |e| {
+        app.fail("Could not reload: {t}", .{e});
+        return e;
+    }).?;
     const frame = d.current;
 
     // Session-only Python callables aren't written to `remembered`, but stay alive across F5 reload.
@@ -231,8 +245,14 @@ pub fn reload(app: *App) void {
             .callable => |cb| cb,
             .expr => continue,
         };
-        const name_copy = a.dupe(u8, v.name) catch |e| return app.fail("Could not reload: {t}", .{e});
-        const unit_copy: ?[]const u8 = if (v.unit) |u| a.dupe(u8, u) catch |e| return app.fail("Could not reload: {t}", .{e}) else null;
+        const name_copy = a.dupe(u8, v.name) catch |e| {
+            app.fail("Could not reload: {t}", .{e});
+            return e;
+        };
+        const unit_copy: ?[]const u8 = if (v.unit) |u| a.dupe(u8, u) catch |e| {
+            app.fail("Could not reload: {t}", .{e});
+            return e;
+        } else null;
         {
             const gs = cb.abi.PyGILState_Ensure();
             defer cb.abi.PyGILState_Release(gs);
@@ -253,12 +273,13 @@ pub fn reload(app: *App) void {
             const gs = cb.abi.PyGILState_Ensure();
             defer cb.abi.PyGILState_Release(gs);
             cb.abi.decRef(cb.fn_obj);
-            return app.fail("Could not reload: {t}", .{e});
+            app.fail("Could not reload: {t}", .{e});
+            return e;
         };
     }
 
     // It says why not.
-    if (!app.openFileAs(path)) return;
+    try app.openFileResult(path);
     restore(app, entry, .reload);
     for (callables.items) |*sc| {
         const obj = sc.fn_obj orelse continue;

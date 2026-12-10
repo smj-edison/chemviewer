@@ -7,7 +7,7 @@ const cv = @import("chemviewer");
 const ui = @import("ui.zig");
 const App = @import("App.zig");
 const recall_mod = @import("recall.zig");
-const console_mod = @import("console.zig");
+const dispatch_mod = @import("dispatch.zig");
 const computed_mod = @import("computed.zig");
 const Attached = cv.attached.Attached;
 const Scale = cv.scale.Scale;
@@ -308,7 +308,7 @@ pub fn attach(app: *App, path: []const u8) void {
     const a = add(app, path, null) catch |e| return tellNotAttached(app, name, e);
     app.data.show_panel = true;
     app.inform("Attached {s}", .{name});
-    console_mod.echoUi(app, .{ .attach_data = .{ .path = echoPath(app, a.path) } }, false);
+    dispatch_mod.echo(app, .{ .attach_data = .{ .path = echoPath(app, a.path) } }, false);
 }
 
 /// Why `add` didn't attach the file called `name`.
@@ -595,7 +595,7 @@ pub fn panel(app: *App, timeline_h: f32) void {
     c.igSeparator();
     var show_e = s.show_energy;
     if (c.igCheckbox("Energy (trajectory)", &show_e)) {
-        console_mod.runUi(app, .{ .show_energy = .{ .on = show_e } });
+        dispatch_mod.ui(app, .{ .show_energy = .{ .on = show_e } });
     }
     computed_mod.dataPanelSection(app);
 
@@ -617,8 +617,13 @@ pub fn panel(app: *App, timeline_h: f32) void {
         if (sourceTree(app, s.sources.items[i])) remove = i;
     }
     if (remove) |i| {
-        console_mod.echoUi(app, .{ .detach_data = .{ .source = echoPath(app, s.sources.items[i].path) } }, false);
-        s.detach(i);
+        const src_path = app.gpa.dupe(u8, echoPath(app, s.sources.items[i].path)) catch null;
+        if (src_path) |sp| {
+            defer app.gpa.free(sp);
+            dispatch_mod.ui(app, .{ .detach_data = .{ .source = sp } });
+        } else {
+            s.detach(i);
+        }
     }
     if (forget) |i| s.forget(i);
 }
@@ -745,12 +750,12 @@ fn unitChoice(app: *App, a: *Attached) void {
         for (std.enums.values(cv.units.TimeUnit)) |u| {
             if (c.igSelectable_Bool(@tagName(u).ptr, a.unit.unit == u, 0, ui.v2(0, 0))) {
                 a.unit = .{ .unit = u, .origin = .user };
-                console_mod.echoUi(app, .{ .set_time_unit = .{ .source = echoPath(app, a.path), .unit = timeUnitToCmd(u) } }, false);
+                dispatch_mod.echo(app, .{ .set_time_unit = .{ .source = echoPath(app, a.path), .unit = timeUnitToCmd(u) } }, false);
             }
         }
         if (c.igSelectable_Bool("unknown", a.unit.unit == null, 0, ui.v2(0, 0))) {
             a.unit = .{ .origin = .user };
-            console_mod.echoUi(app, .{ .set_time_unit = .{ .source = echoPath(app, a.path), .unit = .unknown } }, false);
+            dispatch_mod.echo(app, .{ .set_time_unit = .{ .source = echoPath(app, a.path), .unit = .unknown } }, false);
         }
         c.igEndCombo();
     }
@@ -774,7 +779,7 @@ fn position(app: *App, a: *Attached, frames: usize) void {
     c.igBeginDisabled(a.alignment == null and a.preferred == null);
     if (c.igSmallButton("Back to the proposal")) {
         a.unset();
-        console_mod.echoUi(app, .{ .reset_alignment = .{ .source = echoPath(app, a.path) } }, false);
+        dispatch_mod.echo(app, .{ .reset_alignment = .{ .source = echoPath(app, a.path) } }, false);
     }
     c.igEndDisabled();
 
@@ -787,7 +792,7 @@ fn position(app: *App, a: *Attached, frames: usize) void {
             if (a.byRule(rule, frames) == null) continue;
             if (c.igSelectable_Bool(rule.label().ptr, rule == al.rule, 0, ui.v2(0, 0))) {
                 a.prefer(rule);
-                console_mod.echoUi(app, .{ .set_alignment_rule = .{ .source = echoPath(app, a.path), .rule = rule } }, false);
+                dispatch_mod.echo(app, .{ .set_alignment_rule = .{ .source = echoPath(app, a.path), .rule = rule } }, false);
             }
         }
         c.igEndCombo();
@@ -806,7 +811,7 @@ fn position(app: *App, a: *Attached, frames: usize) void {
         a.alignment = x;
     };
     if (committed) if (a.alignment) |x| {
-        console_mod.echoUi(app, .{ .set_alignment = .{
+        dispatch_mod.echo(app, .{ .set_alignment = .{
             .source = echoPath(app, a.path),
             .offset = x.offset,
             .frames_per_sample = x.frames_per_row,
@@ -820,7 +825,7 @@ pub fn confirmButton(app: *App, a: *Attached, frames: usize) void {
     defer c.igEndDisabled();
     if (c.igSmallButton("Confirm")) {
         a.confirm(frames);
-        console_mod.echoUi(app, .{ .confirm_alignment = .{ .source = echoPath(app, a.path) } }, false);
+        dispatch_mod.echo(app, .{ .confirm_alignment = .{ .source = echoPath(app, a.path) } }, false);
     }
     ui.tooltip("Its samples are where they should be. Nothing found later changes that.");
 }
@@ -839,15 +844,15 @@ fn columnBox(app: *App, a: *Attached, k: usize, name: []const u8) void {
             return;
         };
         if (on) {
-            console_mod.echoUi(app, .{ .add_lane = .{ .source = echoPath(app, a.path), .variable = a.table.columns[k].name } }, false);
+            dispatch_mod.echo(app, .{ .add_lane = .{ .source = echoPath(app, a.path), .variable = a.table.columns[k].name } }, false);
         } else {
-            console_mod.echoUi(app, .{ .remove_lane = .{ .source = echoPath(app, a.path), .variable = a.table.columns[k].name } }, false);
+            dispatch_mod.echo(app, .{ .remove_lane = .{ .source = echoPath(app, a.path), .variable = a.table.columns[k].name } }, false);
         }
     }
     if (s.laneOf(a, k)) |i| {
         c.igSameLine(0, c.igGetFontSize());
         if (c.igCheckbox("dots##switch", &s.lanes.items[i].points)) {
-            console_mod.echoUi(app, .{ .lane_dots = .{
+            dispatch_mod.echo(app, .{ .lane_dots = .{
                 .source = echoPath(app, a.path),
                 .variable = a.table.columns[k].name,
                 .on = s.lanes.items[i].points,

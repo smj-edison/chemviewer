@@ -91,12 +91,15 @@ pub const FindCallable = struct {
     }
 };
 
-pub const FinishOp = enum {
-    load_frame,
+pub const LeaveKind = enum { open, reload, close, paste };
+
+pub const FinishOp = union(enum) {
+    goto: usize,
+    diff_ref: usize,
     save,
-    leaving,
+    leaving: struct { document: u64, kind: LeaveKind },
     find,
-    computed,
+    computed: u64,
 };
 
 pub const Request = union(enum) {
@@ -2512,7 +2515,7 @@ test "StepReply.await wakes on Signal to send .finish, and stop() interrupts .aw
     try testing.expectEqual(@as(usize, 1), n3);
     var br3 = evs[0].request;
     br3.deinit(testing.allocator);
-    rt.deliverStepReply(br3.seq, .{ .await = .{ .signal = stuck_sig.acquire(), .finish = .load_frame } });
+    rt.deliverStepReply(br3.seq, .{ .await = .{ .signal = stuck_sig.acquire(), .finish = .{ .goto = 0 } } });
     // Cancel without ever firing `stuck_sig`.
     rt.stop();
     try testing.expectEqual(@as(usize, 0), rt.waitEvents(&evs, false));

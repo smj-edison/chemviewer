@@ -604,7 +604,7 @@ const ReplReader = struct {
     fn stopAndJoin(r: *ReplReader, app: *App) void {
         r.stopping.store(true, .release);
         if (r.started) {
-            App.console_mod.stop(app);
+            App.dispatch_mod.stop(app);
             if (app.console.runtime) |rt| rt.beginShutdown();
         }
         if (r.task) |*t| {
@@ -883,7 +883,7 @@ fn handleEvent(app: *App, ev: *const c.SDL_Event) void {
             c.SDLK_V => if (!widget_active) {
                 return if ((ev.key.mod & c.SDL_KMOD_SHIFT) != 0) app.leave(.paste) else app.pasteXyz(false);
             },
-            c.SDLK_A => if (!widget_active) return app.expandSelection(),
+            c.SDLK_A => if (!widget_active) return App.dispatch_mod.expandSelection(app),
             c.SDLK_O => return app.openDialog(),
             c.SDLK_N => if ((ev.key.mod & c.SDL_KMOD_SHIFT) != 0 and !ev.key.repeat) return app.newWindow(),
             c.SDLK_S => return app.saveDialog(),
@@ -891,8 +891,8 @@ fn handleEvent(app: *App, ev: *const c.SDL_Event) void {
                 return app.leave(.quit);
             },
             else => |key| if (App.historyKey(key, ev.key.mod)) |h| switch (h) {
-                .undo => return app.undo(),
-                .redo => return app.redo(),
+                .undo => return App.dispatch_mod.ui(app, .{ .undo = .{} }),
+                .redo => return App.dispatch_mod.ui(app, .{ .redo = .{} }),
             },
         }
     }
@@ -985,7 +985,7 @@ const Startup = struct {
                     return .none;
                 }
                 if (app.consoleBusy()) return .none;
-                App.console_mod.update(app);
+                App.dispatch_mod.pump(app);
                 if (app.console.runtime.?.lastJobFailed()) return .exit_err;
                 if (s.args.screenshot != null or s.args.repl) {
                     s.start = Io.Timestamp.now(io, .awake);

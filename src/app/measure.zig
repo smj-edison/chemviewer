@@ -87,7 +87,7 @@ fn modeSelector(app: *App, last_label: []const u8) void {
     const lbl = ui.printZ(&buf, "{s} side", .{last_label}) catch "last side";
     _ = c.igRadioButton_IntPtr(lbl.ptr, &mode, @backingInt(geom.Mode.last));
     if (mode != mode_before) {
-        App.console_mod.runUi(app, .{ .edit_mode = .{ .mode = @fromBackingInt(@intCast(mode)) } });
+        App.dispatch_mod.ui(app, .{ .edit_mode = .{ .mode = @fromBackingInt(@intCast(mode)) } });
     }
     ui.tooltip("Everything bonded to the moved atom, through the bonds that are drawn, moves with it (adjust with \"Hide weaker\" / \"Longest bond\"). Inside rings only the atom itself moves.");
 }
@@ -149,7 +149,7 @@ pub fn bar(app: *App) void {
         c.igSameLine(0, fs * 1.5);
         const clear = c.igSmallButton("Clear");
         rowTail(app, f.numbers);
-        if (clear) app.deselect();
+        if (clear) App.dispatch_mod.ui(app, .{ .clear_selection = .{} });
         return;
     }
     var lb: [128]u8 = undefined;
@@ -203,7 +203,7 @@ pub fn bar(app: *App) void {
     const clear = c.igSmallButton("Clear");
     rowTail(app, f.numbers);
     if (do_plot) computed_mod.plotSelection(app);
-    if (clear) app.deselect();
+    if (clear) App.dispatch_mod.ui(app, .{ .clear_selection = .{} });
     if (submitted) |edit| app.applyEdit(edit);
 }
 

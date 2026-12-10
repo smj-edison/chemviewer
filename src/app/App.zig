@@ -17,6 +17,7 @@ const lasso = @import("lasso.zig");
 const drag_mod = @import("drag.zig");
 const messages_mod = @import("messages.zig");
 pub const console_mod = @import("console.zig");
+pub const dispatch_mod = @import("dispatch.zig");
 pub const find_mod = @import("find.zig");
 pub const computed_mod = @import("computed.zig");
 const Frame = cv.Frame;
@@ -154,8 +155,11 @@ save_what: struct {
 save_dialog_matches: ?[]usize = null,
 saving: ?*cv.saving.Saving = null,
 save_cancelled: bool = false,
+last_save_error: ?anyerror = null,
 /// What the user is being asked about (see `leave`).
 leaving: ?Leaving = null,
+leave_signal: ?*cv.Signal = null,
+leave_outcome: LeaveOutcome = .none,
 
 /// The selection and cuts of the shown frame.
 picks: cv.picks.Picks = .{},
@@ -213,6 +217,7 @@ fn deinitState(app: *App) void {
     app.session.deinit();
     app.clearSaveDialogMatches();
     app.clearLeaving();
+    app.fireLeaveSignal();
     app.picks.deinit(app.gpa);
     app.lasso_points.deinit(app.gpa);
 }
@@ -266,7 +271,7 @@ pub fn closeDocument(app: *App) void {
     app.playing = false;
     app.interp_t = 0;
     app.rest = null;
-    app.clearDiffCore();
+    app.clearDiff();
     var d = app.doc orelse return;
     d.stream.deinit();
     app.gpa.destroy(d.stream);
@@ -291,12 +296,17 @@ pub fn openFileWith(app: *App, path: []const u8, offer_data: ?bool) void {
 
 /// Without what was remembered of it. False if it couldn't be opened: it says why.
 pub fn openFileAs(app: *App, path: []const u8) bool {
+    app.openFileResult(path) catch return false;
+    return true;
+}
+
+/// Without what was remembered of it, returning the typed open error after posting a banner.
+pub fn openFileResult(app: *App, path: []const u8) !void {
     app.endDrag(false);
     app.openFileInner(path) catch |e| {
         app.fail("Could not open {s}: {t}", .{ std.fs.path.basename(path), e });
-        return false;
+        return e;
     };
-    return true;
 }
 
 fn openFileInner(app: *App, path: []const u8) !void {
@@ -461,11 +471,11 @@ fn pasteXyzInner(app: *App, as_new: bool) !void {
     if (!as_new and has_frame) {
         defer opened.source.deinit(app.io, app.gpa);
         try app.appendFragment(opened.source.memory[0]);
-        console_mod.echoUi(app, .{ .paste = .{ .text = text, .as_new = false } }, false);
+        dispatch_mod.echo(app, .{ .paste = .{ .text = text, .as_new = false } }, false);
         return;
     }
     try app.install(opened, "clipboard.xyz");
-    console_mod.echoUi(app, .{ .paste = .{ .text = text, .as_new = true } }, false);
+    dispatch_mod.echo(app, .{ .paste = .{ .text = text, .as_new = true } }, false);
     app.inform("Pasted {d} atom{s} from the clipboard", .{
         opened.source.memory[0].len(), if (opened.source.memory[0].len() == 1) "" else "s",
     });
@@ -536,7 +546,7 @@ fn endFineScrub(app: *App) void {
     const moved = app.fine_scrub_travel >= click_travel;
     app.fine_scrub = null;
     _ = c.SDL_SetWindowRelativeMouseMode(app.window, false);
-    if (moved) if (app.doc) |d| console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, false);
+    if (moved) if (app.doc) |d| dispatch_mod.echo(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, false);
 }
 
 fn fineScrubMotion(app: *App, dx: f32) void {
@@ -567,7 +577,7 @@ fn keyFrame(app: *App, index: usize, held: bool) void {
     const d = app.doc orelse return;
     if (held and @min(index, d.frameCount() - 1) == d.current) return;
     app.setFrame(index);
-    console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, held);
+    dispatch_mod.echo(app, .{ .goto = .{ .frame = .fromZero(d.current) } }, held);
 }
 
 /// One frame back; from between two, to the first of them.
@@ -628,7 +638,7 @@ pub fn update(app: *App) void {
     app.pollSaving();
     data_mod.update(app);
     computed_mod.update(app);
-    console_mod.update(app);
+    dispatch_mod.pump(app);
     find_mod.update(app);
 
     const d = &(app.doc orelse return);
@@ -804,10 +814,6 @@ pub fn blendTime(app: *const App) f32 {
 /// Fit the selection, or everything if nothing is selected, once every panel has been
 /// drawn, so that it knows what they cover.
 pub fn requestFit(app: *App) void {
-    console_mod.runUi(app, .{ .fit = .{} });
-}
-
-pub fn requestFitCore(app: *App) void {
     if (app.doc) |*d| {
         d.needs_fit = true;
         d.fit_selection = true;
@@ -929,10 +935,6 @@ fn rebuildScene(app: *App) !void {
 // ------------------------------------------------------------ diff
 
 pub fn setReference(app: *App) void {
-    console_mod.runUi(app, .{ .diff_ref = .{} });
-}
-
-pub fn setReferenceCore(app: *App) void {
     const d = app.doc orelse return;
     const f = d.display.real.frame orelse return;
     const index = d.display.real.index;
@@ -948,10 +950,6 @@ pub fn setReferenceCore(app: *App) void {
 }
 
 pub fn clearDiff(app: *App) void {
-    console_mod.runUi(app, .{ .clear_diff = .{} });
-}
-
-pub fn clearDiffCore(app: *App) void {
     var df = app.diff orelse return;
     app.diff = null;
     // Without the diff, the lock starts again at the current frame.
@@ -1129,10 +1127,10 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 var h: c_int = 0;
                 _ = c.SDL_GetWindowSize(app.window, null, &h);
                 app.camera.pan(m.xrel, m.yrel, @floatFromInt(h));
-                console_mod.echoUi(app, .{ .pan = .{ .dx = m.xrel, .dy = m.yrel } }, true);
+                dispatch_mod.echo(app, .{ .pan = .{ .dx = m.xrel, .dy = m.yrel } }, true);
             } else if (left) {
                 app.camera.orbit(m.xrel, m.yrel);
-                console_mod.echoUi(app, .{ .orbit = .{ .dx = m.xrel, .dy = m.yrel } }, true);
+                dispatch_mod.echo(app, .{ .orbit = .{ .dx = m.xrel, .dy = m.yrel } }, true);
             } else if (right) {
                 app.camera.roll(m.xrel);
                 app.camera.dragZoom(m.yrel);
@@ -1143,7 +1141,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
             const up = if (ev.wheel.direction == c.SDL_MOUSEWHEEL_FLIPPED) -ev.wheel.y else ev.wheel.y;
             if (!want_mouse) {
                 app.camera.zoom(up);
-                console_mod.echoUi(app, .{ .zoom = .{ .steps = up } }, true);
+                dispatch_mod.echo(app, .{ .zoom = .{ .steps = up } }, true);
                 return;
             }
             app.timeline.wheel.x += ev.wheel.x;
@@ -1172,11 +1170,11 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 c.SDLK_ESCAPE => if (app.drag != null) {
                     app.endDrag(false);
                 } else if (app.timeline.hovered and plot_mod.markedRange(app) != null) {
-                    console_mod.runUi(app, .{ .clear_range = .{} });
-                } else app.deselect(),
-                c.SDLK_DELETE, c.SDLK_BACKSPACE => app.deleteSelection(),
-                c.SDLK_N => console_mod.runUi(app, .{ .atom_numbers = .{ .on = !app.show_atom_numbers } }),
-                c.SDLK_SPACE => console_mod.runUi(app, if (app.playing) .{ .pause = .{} } else .{ .play = .{} }),
+                    dispatch_mod.ui(app, .{ .clear_range = .{} });
+                } else dispatch_mod.ui(app, .{ .clear_selection = .{} }),
+                c.SDLK_DELETE, c.SDLK_BACKSPACE => dispatch_mod.ui(app, .{ .delete = .{} }),
+                c.SDLK_N => dispatch_mod.ui(app, .{ .atom_numbers = .{ .on = !app.show_atom_numbers } }),
+                c.SDLK_SPACE => dispatch_mod.ui(app, if (app.playing) .{ .pause = .{} } else .{ .play = .{} }),
                 c.SDLK_RIGHT, c.SDLK_PERIOD => app.keyFrame(d.current + 1, held),
                 c.SDLK_LEFT, c.SDLK_COMMA => app.stepBack(held),
                 c.SDLK_PAGEDOWN => app.keyFrame(d.current + @max(1, n / 20), held),
@@ -1186,7 +1184,7 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 c.SDLK_RIGHTBRACKET => find_mod.stepShortcut(app, true),
                 c.SDLK_LEFTBRACKET => find_mod.stepShortcut(app, false),
                 c.SDLK_F3 => find_mod.stepShortcut(app, (ev.key.mod & c.SDL_KMOD_SHIFT) == 0),
-                c.SDLK_F => if ((ev.key.mod & c.SDL_KMOD_CTRL) == 0) app.requestFit(),
+                c.SDLK_F => if ((ev.key.mod & c.SDL_KMOD_CTRL) == 0) dispatch_mod.ui(app, .{ .fit = .{} }),
                 c.SDLK_F12 => app.show_frame_times = !app.show_frame_times,
                 c.SDLK_F5 => if (!held and d.remembered_as != null) app.leave(.reload),
                 c.SDLK_EQUALS, c.SDLK_PLUS, c.SDLK_KP_PLUS => plot_mod.zoomKey(app, 1.5),
@@ -1261,10 +1259,6 @@ pub fn clearSelection(app: *App) void {
 
 /// Clear the selection by hand.
 pub fn deselect(app: *App) void {
-    console_mod.runUi(app, .{ .clear_selection = .{} });
-}
-
-pub fn deselectCore(app: *App) void {
     var before = app.beginGesture() orelse return;
     defer app.endGesture(&before);
     app.clearSelection();
@@ -1293,11 +1287,7 @@ pub fn deselectAtoms(app: *App, atoms: []const cv.commands.AtomId) void {
 }
 
 /// Cut or restore a bond by hand.
-fn cutBond(app: *App, a: u32, b: u32) void {
-    console_mod.runUi(app, .{ .cut_bond = .{ .i = .fromZero(a), .j = .fromZero(b) } });
-}
-
-pub fn cutBondCore(app: *App, a: u32, b: u32) void {
+pub fn cutBond(app: *App, a: u32, b: u32) void {
     var before = app.beginGesture() orelse return;
     defer app.endGesture(&before);
     app.toggleCutPair(a, b);
@@ -1349,10 +1339,6 @@ pub fn toggleCutPair(app: *App, a: u32, b: u32) void {
 }
 
 pub fn restoreCuts(app: *App) void {
-    console_mod.runUi(app, .{ .restore_cuts = .{} });
-}
-
-pub fn restoreCutsCore(app: *App) void {
     var before = app.beginGesture() orelse return;
     defer app.endGesture(&before);
     app.picks.cuts.clearRetainingCapacity();
@@ -1375,18 +1361,6 @@ fn selectAll(app: *App) void {
 /// Ctrl+A: grow the selection to the whole molecules of the selected atoms;
 /// if that adds nothing (or nothing is selected), select everything.
 pub fn expandSelection(app: *App) void {
-    const d = app.doc orelse return;
-    const f = d.display.real.frame orelse return;
-    const before = app.picks.selection.items.len;
-    app.expandSelectionCore();
-    if (before == 0 or app.picks.selection.items.len == f.len()) {
-        console_mod.echoUi(app, .{ .select_all = .{} }, false);
-    } else {
-        console_mod.echoUi(app, .{ .select_molecule = .{} }, false);
-    }
-}
-
-pub fn expandSelectionCore(app: *App) void {
     const d = app.doc orelse return;
     const f = d.display.real.frame orelse return;
     var step = app.beginGesture() orelse return;
@@ -1578,7 +1552,7 @@ fn hitAt(app: *App, x: f32, y: f32) ?Hit {
 /// their only action is a double click, which cuts or restores them. A double
 /// click on an atom changes nothing beyond the first click.
 pub fn clickAt(app: *App, x: f32, y: f32, clicks: u8) void {
-    const h = app.hitAt(x, y) orelse return app.deselect();
+    const h = app.hitAt(x, y) orelse return dispatch_mod.ui(app, .{ .clear_selection = .{} });
     switch (h.target) {
         .atom => |atom| if (clicks < 2) {
             var before = app.beginGesture() orelse return;
@@ -1586,17 +1560,17 @@ pub fn clickAt(app: *App, x: f32, y: f32, clicks: u8) void {
             app.toggleSelect(atom);
             app.echoSelection();
         },
-        .bond => |pair| if (clicks == 2) app.cutBond(pair[0], pair[1]),
+        .bond => |pair| if (clicks == 2) dispatch_mod.ui(app, .{ .cut_bond = .{ .i = .fromZero(pair[0]), .j = .fromZero(pair[1]) } }),
     }
 }
 
 fn echoSelection(app: *App) void {
     const sel = app.picks.selection.items;
-    if (sel.len == 0) return console_mod.echoUi(app, .{ .clear_selection = .{} }, false);
+    if (sel.len == 0) return dispatch_mod.echo(app, .{ .clear_selection = .{} }, false);
     const ids = app.gpa.alloc(cv.commands.AtomId, sel.len) catch return;
     defer app.gpa.free(ids);
     for (sel, ids) |a, *dst| dst.* = .fromZero(a);
-    console_mod.echoUi(app, .{ .select = .{ .atoms = ids } }, false);
+    dispatch_mod.echo(app, .{ .select = .{ .atoms = ids } }, false);
 }
 
 /// Maps world positions to window points for overlays.
@@ -1755,11 +1729,11 @@ fn echoDrag(app: *App, dr: drag_mod.Drag, verbose_step: bool) void {
     defer app.gpa.free(atoms);
     for (dr.group, atoms) |idx, *dst| dst.* = cv.commands.AtomId.fromZero(idx);
     switch (dr.kind) {
-        .translate => console_mod.echoUi(app, .{ .move = .{
+        .translate => dispatch_mod.echo(app, .{ .move = .{
             .delta = .{ @floatCast(dr.offset[0]), @floatCast(dr.offset[1]), @floatCast(dr.offset[2]) },
             .atoms = atoms,
         } }, verbose_step),
-        .twist => console_mod.echoUi(app, .{ .twist = .{
+        .twist => dispatch_mod.echo(app, .{ .twist = .{
             .degrees = std.math.radiansToDegrees(@as(f64, dr.twist)),
             .base = if (dr.pivot) |pv| cv.commands.AtomId.fromZero(pv) else null,
             .grabbed = cv.commands.AtomId.fromZero(dr.handle),
@@ -1776,7 +1750,7 @@ fn echoDrag(app: *App, dr: drag_mod.Drag, verbose_step: bool) void {
             const sin_half = @sqrt(@as(f64, q.x) * q.x + @as(f64, q.y) * q.y + @as(f64, q.z) * q.z);
             if (sin_half <= 1e-6) return;
             const degrees = std.math.radiansToDegrees(2.0 * std.math.atan2(sin_half, @as(f64, q.w)));
-            console_mod.echoUi(app, .{ .rotate = .{
+            dispatch_mod.echo(app, .{ .rotate = .{
                 .axis = .{ @as(f64, q.x) / sin_half, @as(f64, q.y) / sin_half, @as(f64, q.z) / sin_half },
                 .degrees = degrees,
                 .pivot = .{ @floatCast(dr.center[0]), @floatCast(dr.center[1]), @floatCast(dr.center[2]) },
@@ -1843,18 +1817,18 @@ pub const Edit = union(enum) {
 pub fn applyEdit(app: *App, edit: Edit) void {
     const sel = app.selected();
     switch (edit) {
-        .distance => |v| if (sel.len == 2) console_mod.runUi(app, .{ .set_distance = .{
+        .distance => |v| if (sel.len == 2) dispatch_mod.ui(app, .{ .set_distance = .{
             .i = cv.commands.AtomId.fromZero(sel[0]),
             .j = cv.commands.AtomId.fromZero(sel[1]),
             .value = v,
         } }),
-        .angle => |v| if (sel.len == 3) console_mod.runUi(app, .{ .set_angle = .{
+        .angle => |v| if (sel.len == 3) dispatch_mod.ui(app, .{ .set_angle = .{
             .i = cv.commands.AtomId.fromZero(sel[0]),
             .j = cv.commands.AtomId.fromZero(sel[1]),
             .k = cv.commands.AtomId.fromZero(sel[2]),
             .value = std.math.radiansToDegrees(v),
         } }),
-        .dihedral => |v| if (sel.len == 4) console_mod.runUi(app, .{ .set_dihedral = .{
+        .dihedral => |v| if (sel.len == 4) dispatch_mod.ui(app, .{ .set_dihedral = .{
             .i = cv.commands.AtomId.fromZero(sel[0]),
             .j = cv.commands.AtomId.fromZero(sel[1]),
             .k = cv.commands.AtomId.fromZero(sel[2]),
@@ -1953,24 +1927,32 @@ fn showSessionChange(app: *App, index: usize) void {
     find_mod.onFrameEdited(app, index);
 }
 
-/// Delete the selected atoms from the current frame (undoable).
-pub fn deleteSelection(app: *App) void {
-    console_mod.runUi(app, .{ .delete = .{} });
-}
-
-pub fn deleteSelectionCore(app: *App) void {
-    app.deleteSelectionInner() catch |e| app.fail("Delete failed: {t}", .{e});
+/// Delete the selected atoms from the current frame (undoable), returning a typed
+/// error after posting UI feedback when the deletion is refused or fails.
+pub fn deleteSelection(app: *App) !void {
+    app.deleteSelectionInner() catch |e| {
+        if (e != error.NothingSelected and e != error.CannotDeleteAll) {
+            app.fail("Delete failed: {t}", .{e});
+        }
+        return e;
+    };
 }
 
 fn deleteSelectionInner(app: *App) !void {
     const gpa = app.gpa;
     app.endDrag(false);
-    if (app.selected().len == 0) return app.refuse("Select atoms to delete", .{});
+    if (app.selected().len == 0) {
+        app.refuse("Select atoms to delete", .{});
+        return error.NothingSelected;
+    }
     var edit = try app.beginEdit();
     defer edit.deinit();
     const sel = app.selected();
     const n = sel.len;
-    if (n >= edit.atoms.len()) return app.refuse("Can't delete every atom", .{});
+    if (n >= edit.atoms.len()) {
+        app.refuse("Can't delete every atom", .{});
+        return error.CannotDeleteAll;
+    }
 
     const remove = try gpa.alloc(bool, edit.atoms.len());
     defer gpa.free(remove);
@@ -1982,10 +1964,6 @@ fn deleteSelectionInner(app: *App) !void {
 }
 
 pub fn undo(app: *App) void {
-    console_mod.runUi(app, .{ .undo = .{} });
-}
-
-pub fn undoCore(app: *App) void {
     app.endDrag(false);
     const crossed = app.session.undo(&app.picks) catch |e| return app.fail("Undo failed: {t}", .{e});
     switch (crossed orelse return) {
@@ -1998,10 +1976,6 @@ pub fn undoCore(app: *App) void {
 }
 
 pub fn redo(app: *App) void {
-    console_mod.runUi(app, .{ .redo = .{} });
-}
-
-pub fn redoCore(app: *App) void {
     app.endDrag(false);
     const crossed = app.session.redo(&app.picks) catch |e| return app.fail("Redo failed: {t}", .{e});
     switch (crossed orelse return) {
@@ -2054,10 +2028,6 @@ pub fn historyKey(key: c.SDL_Keycode, mod: c.SDL_Keymod) ?HistoryKey {
 
 /// Make the shown frame its file frame again (one geometry step).
 pub fn revertFrame(app: *App) void {
-    console_mod.runUi(app, .{ .revert_frame = .{} });
-}
-
-pub fn revertFrameCore(app: *App) void {
     const d = &(app.doc orelse return);
     app.endDrag(false);
     if (!app.session.isEdited(d.display.real.index)) return;
@@ -2184,7 +2154,7 @@ fn finishSaveDialog(app: *App) void {
                 .range => |r| .{ .save = .{ .path = path, .what = .range, .range = .{ .fromZero(r[0]), .fromZero(r[1]) } } },
                 .matches => .{ .save = .{ .path = path, .what = .matches } },
             };
-            console_mod.echoUi(app, cmd, false);
+            dispatch_mod.echo(app, cmd, false);
         }
     }
 }
@@ -2201,27 +2171,33 @@ pub fn startSaving(app: *App, what: cv.saving.What, path: []const u8) void {
 }
 
 fn startSavingAs(app: *App, what: cv.saving.What, path: []const u8, format: cv.saving.Format) void {
-    app.startSavingWithSignal(what, path, format, null);
+    app.startSavingResult(what, path, format, null) catch {};
 }
 
-pub fn startSavingWithSignal(
+pub fn startSavingResult(
     app: *App,
     what: cv.saving.What,
     path: []const u8,
     format: cv.saving.Format,
     signal: ?*cv.Signal,
-) void {
-    const d = app.doc orelse return;
-    if (app.saving != null) return app.refuse("Already saving; Esc stops it", .{});
+) !void {
+    const d = app.doc orelse return error.NoDocument;
+    if (app.saving != null) {
+        app.refuse("Already saving; Esc stops it", .{});
+        return error.AlreadySaving;
+    }
     app.save_cancelled = false;
+    app.last_save_error = null;
     const opts: cv.saving.Options = .{
         .format = format,
         .energy_scale = cv.saving.energyScale(d.format, format),
         .signal = signal,
         .wake_fn = if (app.console.use_sdl_wake) console_mod.wakeSdl else null,
     };
-    app.saving = cv.saving.Saving.startWith(app.gpa, app.io, d.source, &app.session, what, path, opts) catch |e|
-        return app.fail("Could not save {s}: {t}", .{ std.fs.path.basename(path), e });
+    app.saving = cv.saving.Saving.startWith(app.gpa, app.io, d.source, &app.session, what, path, opts) catch |e| {
+        app.fail("Could not save {s}: {t}", .{ std.fs.path.basename(path), e });
+        return e;
+    };
 }
 
 /// Give up on what is being saved. The edits in it stay unsaved.
@@ -2231,7 +2207,7 @@ fn stopSaving(app: *App) void {
     app.saving = null;
 }
 
-/// Abort an in-progress save due to Esc or Console Stop, recording cancellation for parked scripts.
+/// Abort an in-progress save due to Esc or Console Stop, recording cancellation for scripts.
 pub fn stopSavingCancelled(app: *App) void {
     if (app.saving != null) app.save_cancelled = true;
     app.stopSaving();
@@ -2257,6 +2233,7 @@ fn finishSavingResult(app: *App, s: *cv.saving.Saving, raw: cv.saving.Result) vo
     const name = std.fs.path.basename(s.path);
     switch (res) {
         .ok => |ok| {
+            app.last_save_error = null;
             cv.saving.Saving.applySaved(&app.session, ok.written);
             if (ok.skipped > 0) {
                 app.fail("Saved {s} without {d} unreadable frame{s}", .{ name, ok.skipped, if (ok.skipped == 1) "" else "s" });
@@ -2266,10 +2243,13 @@ fn finishSavingResult(app: *App, s: *cv.saving.Saving, raw: cv.saving.Result) vo
         },
         .cancelled => {
             app.save_cancelled = true;
+            if (app.leaving != null) app.leave_outcome = .cancelled;
             app.clearLeaving();
         },
         .failed => |e| {
+            app.last_save_error = e;
             app.fail("Could not save {s}: {t}", .{ name, e });
+            if (app.leaving != null) app.leave_outcome = .{ .failed = e };
             app.clearLeaving(); // it may have been waiting for this
         },
     }
@@ -2283,6 +2263,13 @@ pub fn savingHint(app: *const App, buf: []u8) ?[]const u8 {
 }
 
 // ------------------------------------------------------------ leaving
+
+pub const LeaveOutcome = union(enum) {
+    none,
+    completed,
+    cancelled,
+    failed: anyerror,
+};
 
 /// Something that discards the edits of the open file.
 pub const Leaving = union(enum) {
@@ -2298,10 +2285,33 @@ pub const Leaving = union(enum) {
     reload,
 };
 
+/// Arrange for `sig` to fire once the active `Leaving` modal/save finishes or cancels.
+pub fn watchLeaving(app: *App, sig: *cv.Signal) void {
+    app.fireLeaveSignal();
+    if (app.leaving == null and app.saving == null) {
+        sig.fire(app.io);
+        return;
+    }
+    app.leave_signal = sig.acquire();
+}
+
+fn fireLeaveSignal(app: *App) void {
+    const sig = app.leave_signal orelse return;
+    app.leave_signal = null;
+    sig.fire(app.io);
+    sig.release(app.gpa);
+    if (app.console.use_sdl_wake) console_mod.wakeSdl(null);
+}
+
 pub fn clearLeaving(app: *App) void {
-    const old = app.leaving orelse return;
+    const old = app.leaving orelse {
+        app.fireLeaveSignal();
+        return;
+    };
     app.leaving = null;
     if (old == .paste_text) app.gpa.free(old.paste_text);
+    if (app.leave_outcome == .none) app.leave_outcome = .cancelled;
+    app.fireLeaveSignal();
 }
 
 /// Do that, after asking if there are unsaved edits or a save isn't finished.
@@ -2309,6 +2319,7 @@ pub fn clearLeaving(app: *App) void {
 pub fn leave(app: *App, to: Leaving) void {
     app.endDrag(false);
     app.clearLeaving();
+    app.leave_outcome = .none;
     app.leaving = to;
     if (!app.session.anyUnsaved() and app.saving == null) app.leaveNow();
 }
@@ -2319,13 +2330,19 @@ pub fn leaveToOpen(app: *App, path: []const u8) void {
 
 pub fn leaveToOpenWith(app: *App, path: []const u8, offer_data: ?bool) void {
     var to: Leaving = .{ .open = .{ .buf = undefined, .len = path.len, .offer_data = offer_data } };
-    if (path.len > to.open.buf.len) return app.fail("Could not open {s}: the path is too long", .{std.fs.path.basename(path)});
+    if (path.len > to.open.buf.len) {
+        app.leave_outcome = .{ .failed = error.NameTooLong };
+        return app.fail("Could not open {s}: the path is too long", .{std.fs.path.basename(path)});
+    }
     @memcpy(to.open.buf[0..path.len], path);
     app.leave(to);
 }
 
 pub fn leaveToPaste(app: *App, text: []const u8) void {
-    const owned = app.gpa.dupe(u8, text) catch return app.fail("Paste failed: OutOfMemory", .{});
+    const owned = app.gpa.dupe(u8, text) catch {
+        app.leave_outcome = .{ .failed = error.OutOfMemory };
+        return app.fail("Paste failed: OutOfMemory", .{});
+    };
     app.leave(.{ .paste_text = owned });
 }
 
@@ -2343,30 +2360,52 @@ fn leaveEsc(app: *App) void {
 fn leaveNow(app: *App) void {
     const to = app.leaving orelse return;
     app.leaving = null;
-    const from_script = app.console.parked != null and app.console.parked.? == .leave;
+    const from_script = app.leave_signal != null;
+    defer app.fireLeaveSignal();
     switch (to) {
-        .quit => app.quit_requested = true,
+        .quit => {
+            app.quit_requested = true;
+            app.leave_outcome = .completed;
+        },
         .close => {
             app.closeDocument();
-            if (!from_script) console_mod.echoUi(app, .{ .close = .{} }, false);
+            app.leave_outcome = .completed;
+            if (!from_script) dispatch_mod.echo(app, .{ .close = .{} }, false);
         },
         .open => |op| {
             const p = op.buf[0..op.len];
-            app.openFileWith(p, op.offer_data);
-            if (!from_script and app.doc != null) console_mod.echoUi(app, .{ .open = .{ .path = p, .offer_data = op.offer_data } }, false);
+            app.openFileResult(p) catch |e| {
+                app.leave_outcome = .{ .failed = e };
+                return;
+            };
+            recall_mod.openedWith(app, op.offer_data);
+            app.leave_outcome = .completed;
+            if (!from_script and app.doc != null) dispatch_mod.echo(app, .{ .open = .{ .path = p, .offer_data = op.offer_data } }, false);
         },
-        .paste => app.pasteXyz(true),
+        .paste => {
+            app.pasteXyz(true);
+            app.leave_outcome = .completed;
+        },
         .paste_text => |text| {
             defer app.gpa.free(text);
-            var opened = cv.source.openBytes(app.gpa, text) catch |e| return app.fail("Paste failed: {t}", .{e});
-            app.install(opened, "script.xyz") catch |e| {
-                opened.source.deinit(app.io, app.gpa);
+            var opened = cv.source.openBytes(app.gpa, text) catch |e| {
+                app.leave_outcome = .{ .failed = e };
                 return app.fail("Paste failed: {t}", .{e});
             };
+            app.install(opened, "script.xyz") catch |e| {
+                opened.source.deinit(app.io, app.gpa);
+                app.leave_outcome = .{ .failed = e };
+                return app.fail("Paste failed: {t}", .{e});
+            };
+            app.leave_outcome = .completed;
         },
         .reload => {
-            recall_mod.reload(app);
-            if (!from_script) console_mod.echoUi(app, .{ .reload = .{} }, false);
+            recall_mod.reloadResult(app) catch |e| {
+                app.leave_outcome = .{ .failed = e };
+                return;
+            };
+            app.leave_outcome = .completed;
+            if (!from_script) dispatch_mod.echo(app, .{ .reload = .{} }, false);
         },
     }
 }
@@ -2503,21 +2542,21 @@ fn menuBar(app: *App) void {
     if (c.igBeginMenu("Edit", true)) {
         var label_buf: [64]u8 = undefined;
         const undo_step = app.session.upcoming(&app.picks, .before);
-        if (c.igMenuItem_Bool(historyLabel(&label_buf, "Undo", undo_step), "Ctrl+Z", false, undo_step != null)) app.undo();
+        if (c.igMenuItem_Bool(historyLabel(&label_buf, "Undo", undo_step), "Ctrl+Z", false, undo_step != null)) dispatch_mod.ui(app, .{ .undo = .{} });
         const redo_step = app.session.upcoming(&app.picks, .after);
-        if (c.igMenuItem_Bool(historyLabel(&label_buf, "Redo", redo_step), "Ctrl+Shift+Z", false, redo_step != null)) app.redo();
+        if (c.igMenuItem_Bool(historyLabel(&label_buf, "Redo", redo_step), "Ctrl+Shift+Z", false, redo_step != null)) dispatch_mod.ui(app, .{ .redo = .{} });
         const edited = if (app.doc) |d| app.session.isEdited(d.display.real.index) else false;
-        if (c.igMenuItem_Bool("Delete selected atoms", "Del", false, app.picks.selection.items.len > 0)) app.deleteSelection();
-        if (c.igMenuItem_Bool("Revert frame to file", null, false, edited)) app.revertFrame();
+        if (c.igMenuItem_Bool("Delete selected atoms", "Del", false, app.picks.selection.items.len > 0)) dispatch_mod.ui(app, .{ .delete = .{} });
+        if (c.igMenuItem_Bool("Revert frame to file", null, false, edited)) dispatch_mod.ui(app, .{ .revert_frame = .{} });
         c.igSeparator();
-        if (c.igMenuItem_Bool("Restore all cut bonds", null, false, app.picks.cuts.count() > 0)) app.restoreCuts();
+        if (c.igMenuItem_Bool("Restore all cut bonds", null, false, app.picks.cuts.count() > 0)) dispatch_mod.ui(app, .{ .restore_cuts = .{} });
         c.igSeparator();
         if (c.igMenuItem_Bool("Copy as XYZ", "Ctrl+C", false, app.doc != null)) app.copyXyz();
         if (c.igMenuItem_Bool("Paste XYZ as fragment", "Ctrl+V", false, true)) app.pasteXyz(false);
         if (c.igMenuItem_Bool("Paste XYZ as new structure", "Ctrl+Shift+V", false, true)) app.leave(.paste);
         c.igSeparator();
-        if (c.igMenuItem_Bool("Select molecule / all", "Ctrl+A", false, app.doc != null)) app.expandSelection();
-        if (c.igMenuItem_Bool("Clear selection", "Esc", false, app.picks.selection.items.len > 0)) app.deselect();
+        if (c.igMenuItem_Bool("Select molecule / all", "Ctrl+A", false, app.doc != null)) dispatch_mod.expandSelection(app);
+        if (c.igMenuItem_Bool("Clear selection", "Esc", false, app.picks.selection.items.len > 0)) dispatch_mod.ui(app, .{ .clear_selection = .{} });
         c.igEndMenu();
     }
     if (c.igBeginMenu("View", true)) {
@@ -2528,7 +2567,7 @@ fn menuBar(app: *App) void {
         const has_cell = if (app.doc) |d| (if (d.display.real.frame) |f| f.cell != null else false) else false;
         var show_cell = app.style.show_cell;
         if (c.igMenuItem_BoolPtr("Unit cell box", null, &show_cell, has_cell)) {
-            console_mod.runUi(app, .{ .unit_cell = .{ .on = show_cell } });
+            dispatch_mod.ui(app, .{ .unit_cell = .{ .on = show_cell } });
         }
         if (c.igIsItemHovered(c.ImGuiHoveredFlags_AllowWhenDisabled)) {
             const why: [:0]const u8 = if (has_cell) "Draw the periodic box that repeats to fill space." else "This frame has no unit cell.";
@@ -2536,15 +2575,15 @@ fn menuBar(app: *App) void {
         }
         var atom_nums = app.show_atom_numbers;
         if (c.igMenuItem_BoolPtr("Atom numbers", "N", &atom_nums, true)) {
-            console_mod.runUi(app, .{ .atom_numbers = .{ .on = atom_nums } });
+            dispatch_mod.ui(app, .{ .atom_numbers = .{ .on = atom_nums } });
         }
         var show_el = app.show_element_labels;
         if (c.igMenuItem_BoolPtr("Element labels", null, &show_el, true)) {
-            console_mod.runUi(app, .{ .element_labels = .{ .on = show_el } });
+            dispatch_mod.ui(app, .{ .element_labels = .{ .on = show_el } });
         }
         ui.tooltip("Show element symbols on atoms whose colour could be mistaken for another element in the structure (the rarer of the two).");
         const fit_label: [:0]const u8 = if (app.selected().len > 0) "Fit to selection" else "Fit to view";
-        if (c.igMenuItem_Bool(fit_label.ptr, "F", false, app.doc != null)) app.requestFit();
+        if (c.igMenuItem_Bool(fit_label.ptr, "F", false, app.doc != null)) dispatch_mod.ui(app, .{ .fit = .{} });
         _ = c.igMenuItem_BoolPtr("Frame times", "F12", &app.show_frame_times, true);
         ui.tooltip("Frames per second, and how long the parts of a frame take (medians of the last 60). The app draws only when something changes.");
         c.igSeparator();
@@ -2675,19 +2714,19 @@ fn bondsSection(app: *App) void {
     c.igSameLine(0, -1);
     _ = c.igRadioButton_IntPtr("Element", &coloring, 1);
     if (coloring != coloring_before) {
-        console_mod.runUi(app, .{ .bond_coloring = .{ .mode = if (coloring == 0) .gradient else .element } });
+        dispatch_mod.ui(app, .{ .bond_coloring = .{ .mode = if (coloring == 0) .gradient else .element } });
     }
     ui.gradientLegend(app.style.theme, app.style.snap);
     _ = c.igSliderFloat("Colour steps", &app.style.snap, 0, 1, "%.2f", 0);
-    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .color_steps = .{ .snap = app.style.snap } }, false);
+    if (c.igIsItemDeactivatedAfterEdit()) dispatch_mod.echo(app, .{ .color_steps = .{ .snap = app.style.snap } }, false);
     ui.tooltip("How strongly colours settle on whole bond orders. 0 = linear in bond character, 1 = flat plateaus at single/double/triple.");
     _ = c.igSliderFloat("Longest bond", &app.bond_params.cutoff_factor, 1.0, 1.8, "%.2f x single", 0);
-    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .longest_bond = .{ .factor = app.bond_params.cutoff_factor } }, false);
+    if (c.igIsItemDeactivatedAfterEdit()) dispatch_mod.echo(app, .{ .longest_bond = .{ .factor = app.bond_params.cutoff_factor } }, false);
     ui.tooltip("Pairs closer than this multiple of their single-bond length are bonded.");
     _ = c.igSliderFloat("Hide weaker", &app.style.min_character, 0, 3, "%.2f", 0);
-    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .hide_weaker = .{ .min_character = app.style.min_character } }, false);
+    if (c.igIsItemDeactivatedAfterEdit()) dispatch_mod.echo(app, .{ .hide_weaker = .{ .min_character = app.style.min_character } }, false);
     ui.tooltip("Hide bonds whose character is below this value (1 = single). Only drawn bonds connect atoms when moving groups or selecting molecules.");
-    if (c.igButton("Reset to defaults##bonds", ui.v2(0, 0))) console_mod.runUi(app, .{ .reset_bonds = .{} });
+    if (c.igButton("Reset to defaults##bonds", ui.v2(0, 0))) dispatch_mod.ui(app, .{ .reset_bonds = .{} });
 }
 
 fn displaySection(app: *App) void {
@@ -2697,7 +2736,7 @@ fn displaySection(app: *App) void {
     c.igSameLine(0, -1);
     _ = c.igRadioButton_IntPtr("Dark", &theme, 1);
     if (theme != theme_before) {
-        console_mod.runUi(app, .{ .theme = .{ .name = if (theme == 0) .light else .dark } });
+        dispatch_mod.ui(app, .{ .theme = .{ .name = if (theme == 0) .light else .dark } });
     }
     inline for (.{
         .{ "Cel", Renderer.Shading.cel, false, cv.commands.Style.cel, "Toon bands with outlines." },
@@ -2710,26 +2749,26 @@ fn displaySection(app: *App) void {
         const plus = app.style.shading == .flat and app.style.flat_pop;
         if (c.igRadioButton_Bool(o[0], app.style.shading == o[1] and plus == o[2])) {
             const cmd_style: cv.commands.Style = if (o[3] == .glass and !app.style.liquid) .glass_solid else o[3];
-            console_mod.runUi(app, .{ .style = .{ .name = cmd_style } });
+            dispatch_mod.ui(app, .{ .style = .{ .name = cmd_style } });
         }
         ui.tooltip(o[4]);
     }
     if (app.style.shading == .glass) {
         var liq = app.style.liquid;
         if (c.igCheckbox("Liquid", &liq)) {
-            console_mod.runUi(app, .{ .style = .{ .name = if (liq) .glass else .glass_solid } });
+            dispatch_mod.ui(app, .{ .style = .{ .name = if (liq) .glass else .glass_solid } });
         }
         ui.tooltip("Bonds flow into the atoms, like drops of liquid glass, instead of separate balls and sticks.");
     }
     if (app.style.shading == .cel) {
         _ = c.igSliderFloat("Outline", &app.style.outline_px, 0, 4, "%.1f px", 0);
-        if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .outline = .{ .px = app.style.outline_px } }, false);
+        if (c.igIsItemDeactivatedAfterEdit()) dispatch_mod.echo(app, .{ .outline = .{ .px = app.style.outline_px } }, false);
     }
     c.igAlignTextToFramePadding();
     ui.text("Background", .{});
     c.igSameLine(0, -1);
     if (c.igRadioButton_Bool("None", !app.style.background_pattern)) {
-        console_mod.runUi(app, .{ .backdrop = .{ .name = .none } });
+        dispatch_mod.ui(app, .{ .backdrop = .{ .name = .none } });
     }
     ui.tooltip("Plain solid colour.");
     inline for (.{
@@ -2738,23 +2777,23 @@ fn displaySection(app: *App) void {
     }) |o| {
         c.igSameLine(0, -1);
         if (c.igRadioButton_Bool(o[0], app.style.background_pattern and app.style.backdrop == o[1])) {
-            console_mod.runUi(app, .{ .backdrop = .{ .name = o[2] } });
+            dispatch_mod.ui(app, .{ .backdrop = .{ .name = o[2] } });
         }
         ui.tooltip(o[3]);
     }
     if (app.style.background_pattern) {
         _ = c.igSliderFloat("Background blur", &app.style.background_blur, 0, 2.5, "%.2f", 0);
-        if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .bg_blur = .{ .amount = app.style.background_blur } }, false);
+        if (c.igIsItemDeactivatedAfterEdit()) dispatch_mod.echo(app, .{ .bg_blur = .{ .amount = app.style.background_blur } }, false);
         ui.tooltip("Depth of field: the molecule stays in focus and the backdrop blurs with distance. Zooming in blurs it more.");
     }
     _ = c.igSliderFloat("Atom scale", &app.style.atom_scale, 0.2, 3.0, "%.2f", 0);
-    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .atom_scale = .{ .scale = app.style.atom_scale } }, false);
+    if (c.igIsItemDeactivatedAfterEdit()) dispatch_mod.echo(app, .{ .atom_scale = .{ .scale = app.style.atom_scale } }, false);
     _ = c.igSliderFloat("Bond radius", &app.style.bond_radius, 0.03, 0.3, "%.2f Å", 0);
-    if (c.igIsItemDeactivatedAfterEdit()) console_mod.echoUi(app, .{ .bond_radius = .{ .radius = app.style.bond_radius } }, false);
+    if (c.igIsItemDeactivatedAfterEdit()) dispatch_mod.echo(app, .{ .bond_radius = .{ .radius = app.style.bond_radius } }, false);
     const fit_button: [:0]const u8 = if (app.selected().len > 0) "Fit to selection (F)###fit" else "Fit to view (F)###fit";
-    if (c.igButton(fit_button.ptr, ui.v2(0, 0))) app.requestFit();
+    if (c.igButton(fit_button.ptr, ui.v2(0, 0))) dispatch_mod.ui(app, .{ .fit = .{} });
     c.igSameLine(0, -1);
-    if (c.igButton("Reset to defaults##display", ui.v2(0, 0))) console_mod.runUi(app, .{ .reset_display = .{} });
+    if (c.igButton("Reset to defaults##display", ui.v2(0, 0))) dispatch_mod.ui(app, .{ .reset_display = .{} });
 }
 
 const help = .{
@@ -3040,24 +3079,24 @@ fn diffPanel(app: *App) void {
         return;
     }
     ui.textWrapped("Line up a reference frame with the current one (same atoms, same order).", .{});
-    if (c.igButton("Use current frame as reference", ui.v2(-1, 0))) app.setReference();
+    if (c.igButton("Use current frame as reference", ui.v2(-1, 0))) dispatch_mod.ui(app, .{ .diff_ref = .{} });
     const df = &(app.diff orelse return);
     c.igAlignTextToFramePadding();
     ui.text("Reference: frame {d}", .{df.reference.index + 1});
     c.igSameLine(0, -1);
-    if (c.igSmallButton("Jump to it")) console_mod.runUi(app, .{ .goto = .{ .frame = .fromZero(df.reference.index) } });
+    if (c.igSmallButton("Jump to it")) dispatch_mod.ui(app, .{ .goto = .{ .frame = .fromZero(df.reference.index) } });
     c.igSameLine(0, -1);
     if (c.igSmallButton("Clear")) {
-        app.clearDiff();
+        dispatch_mod.ui(app, .{ .clear_diff = .{} });
         return;
     }
     // What of the reference is drawn: both start off.
     var ov = df.overlay;
-    if (c.igCheckbox("Overlay", &ov)) console_mod.runUi(app, .{ .overlay = .{ .on = ov } });
+    if (c.igCheckbox("Overlay", &ov)) dispatch_mod.ui(app, .{ .overlay = .{ .on = ov } });
     ui.tooltip("Draw the reference frame over the current one, lined up with it.");
     c.igSameLine(0, fs);
     var rb = df.frozen_bonds;
-    if (c.igCheckbox("Bonds of the reference", &rb)) console_mod.runUi(app, .{ .ref_bonds = .{ .on = rb } });
+    if (c.igCheckbox("Bonds of the reference", &rb)) dispatch_mod.ui(app, .{ .ref_bonds = .{ .on = rb } });
     ui.tooltip("Draw the reference frame's bonds on every frame, in the colours they had there: only their length and direction follow the atoms. Shows whether the bonds from before still make sense. Moving and selecting go by them too.");
     if (df.overlay) {
         inline for (.{ .{ "reference", reference_color }, .{ "current", current_color } }, 0..) |o, k| {
@@ -3067,7 +3106,7 @@ fn diffPanel(app: *App) void {
             ui.text(o[0], .{});
         }
     }
-    if (c.igSmallButton("Show unaligned")) console_mod.runUi(app, .{ .show_unaligned = .{} });
+    if (c.igSmallButton("Show unaligned")) dispatch_mod.ui(app, .{ .show_unaligned = .{} });
     ui.tooltip("Show both frames where the file has them, without lining the reference up with the current one. This switches Lock rotation off; switching it on lines them up again.");
     if (app.frozenBonds()) {
         const d = &app.doc.?;
@@ -3166,7 +3205,7 @@ const TestApp = struct {
     fn deleteAtom(t: *TestApp, atom: u32) !void {
         const n = t.app.doc.?.display.real.frame.?.len();
         t.select(&.{atom});
-        t.app.deleteSelection();
+        try t.app.deleteSelection();
         try expectEqual(n - 1, t.app.doc.?.display.real.frame.?.len());
     }
 
@@ -3862,7 +3901,7 @@ test "paste and delete are one step that restores the selection and cuts" {
     try t.click(1);
     t.app.cutBond(1, 2);
     t.app.cutBond(0, 1);
-    t.app.deleteSelection();
+    try t.app.deleteSelection();
     try t.expectCuts(&.{});
     t.app.undo();
     try t.expectSelected(&.{ 2, 1 });
@@ -3888,7 +3927,7 @@ test "undoing a delete made before its frame was left restores the selection onl
     try t.openRow(2);
     try t.click(1);
     t.app.cutBond(0, 1);
-    t.app.deleteSelection();
+    try t.app.deleteSelection();
     try t.show(1);
     t.app.undo();
     try t.settle();
@@ -4069,7 +4108,7 @@ test "a delete or paste that fails changes nothing" {
             var failing: std.testing.FailingAllocator = .init(TestApp.gpa, .{ .fail_index = fail_index });
             const gpa = if (in_session) &t.app.session.gpa else &t.app.gpa;
             gpa.* = failing.allocator();
-            if (paste) t.app.appendFragment(frag) catch {} else t.app.deleteSelection();
+            if (paste) t.app.appendFragment(frag) catch {} else t.app.deleteSelection() catch {};
             gpa.* = TestApp.gpa;
             if (t.app.session.isEdited(0)) break;
             try expectEqual(3, t.app.doc.?.display.real.frame.?.len());
@@ -4097,7 +4136,7 @@ test "with selection steps off, only geometry is undone" {
     t.app.redo();
     try expect(t.app.session.isEdited(0));
     try expect(!t.app.canRedo());
-    t.app.deleteSelection();
+    try t.app.deleteSelection();
     t.app.undo();
     try t.expectSelected(&.{});
     try t.expectCuts(&.{});
@@ -4184,7 +4223,7 @@ test "paste and delete abort a drag, then go ahead on the atoms as they were" {
         t.app.toggleSelect(2);
         try t.dragSome();
         if (delete) {
-            t.app.deleteSelection();
+            try t.app.deleteSelection();
         } else {
             var frag = try t.app.doc.?.display.real.frame.?.subset(TestApp.gpa, &.{0});
             defer frag.deinit(TestApp.gpa);
@@ -4248,7 +4287,7 @@ test "an edit during interpolated playback pauses it and applies to the step it 
             },
             .delete => {
                 t.app.toggleSelect(1);
-                t.app.deleteSelection();
+                try t.app.deleteSelection();
             },
         }
         const d = &t.app.doc.?;
@@ -5179,7 +5218,7 @@ test "delete with nothing selected and pasting as new abort a drag" {
         try t.show(0);
         try t.dragSome();
         if (delete) {
-            t.app.deleteSelection();
+            t.app.deleteSelection() catch {};
             try t.expectAborted();
         } else {
             try t.open(1);
@@ -6185,13 +6224,13 @@ test "Console and Python worker drive core commands with identical undo and erro
     try t.show(0);
 
     // 1. UI actions echo runnable Python commands.
-    t.app.cutBond(0, 1);
+    dispatch_mod.ui(&t.app, .{ .cut_bond = .{ .i = .fromZero(0), .j = .fromZero(1) } });
     try expect(t.app.isCut(0, 1));
-    t.app.restoreCuts();
+    dispatch_mod.ui(&t.app, .{ .restore_cuts = .{} });
     try expect(!t.app.isCut(0, 1));
-    t.app.undo();
+    dispatch_mod.ui(&t.app, .{ .undo = .{} });
     try expect(t.app.isCut(0, 1));
-    t.app.redo();
+    dispatch_mod.ui(&t.app, .{ .redo = .{} });
     try expect(!t.app.isCut(0, 1));
     try expectEqual(@as(usize, 4), t.app.console.log.entries.items.len);
     try std.testing.expectEqualStrings("cv.cut_bond(1, 2)", t.app.console.log.entries.items[0].text);
@@ -6220,11 +6259,7 @@ test "Console and Python worker drive core commands with identical undo and erro
     ;
     try expect(console_mod.startRuntime(&t.app));
     try t.app.console.runtime.?.submit(script, .file, "<test_core>");
-    while (t.app.console.busy()) {
-        console_mod.update(&t.app);
-        t.app.pullFrame();
-        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    dispatch_mod.driveUntilIdle(&t.app);
     try expect(!t.app.console.runtime.?.lastJobFailed());
     try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, t.app.selected());
     try expectEqual(@as(usize, 1), t.app.doc.?.current);
@@ -6391,16 +6426,7 @@ test "a drag grabs the atom that was drawn under the cursor" {
 }
 
 fn pumpPython(t: *TestApp) !void {
-    while (t.app.console.busy()) {
-        computed_mod.update(&t.app);
-        console_mod.update(&t.app);
-        t.app.pullFrame();
-        t.app.pollSaving();
-        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    // Drain any final output emitted right before the worker became idle.
-    computed_mod.update(&t.app);
-    console_mod.update(&t.app);
+    dispatch_mod.driveUntilIdle(&t.app);
 }
 
 fn runPython(t: *TestApp, script: []const u8) !void {
@@ -6509,7 +6535,7 @@ test "Ticket 04: Python editing commands, undo parity, save, streamed goto, moda
         \\    pass
     , .file, "<modal_cancel>");
     while (t.app.console.busy()) {
-        console_mod.update(&t.app);
+        dispatch_mod.pump(&t.app);
         if (t.app.leaving != null) t.app.clearLeaving(); // simulate user clicking Cancel
         try TestApp.io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -6519,13 +6545,13 @@ test "Ticket 04: Python editing commands, undo parity, save, streamed goto, moda
     // 3. Stop during parked modal wait interrupts cleanly and keeps worker usable.
     try t.app.console.runtime.?.submit("cv.close()", .file, "<stop_parked>");
     while (t.app.leaving == null and t.app.console.busy()) {
-        console_mod.update(&t.app);
+        dispatch_mod.pump(&t.app);
         try TestApp.io.sleep(.fromMilliseconds(1), .awake);
     }
     try expect(t.app.leaving != null);
-    console_mod.stop(&t.app);
+    dispatch_mod.stop(&t.app);
     try pumpPython(&t);
-    try expect(t.app.console.parked == null);
+    try expect(t.app.console.active_await == null);
     try expect(t.app.leaving == null);
     try expect(t.app.doc != null); // close was cancelled
 
@@ -6567,10 +6593,10 @@ test "Ticket 05: Display, diff, camera, range, data commands and Verbose filteri
 
     // Verbose off: camera echoes are filtered out; Verbose on: camera echoes are kept.
     t.app.console.log.verbose = false;
-    console_mod.echoUi(&t.app, .{ .orbit = .{ .dx = 10, .dy = 5 } }, true);
+    dispatch_mod.echo(&t.app, .{ .orbit = .{ .dx = 10, .dy = 5 } }, true);
     try expectEqual(@as(usize, 0), t.app.console.log.entries.items.len);
     t.app.console.log.verbose = true;
-    console_mod.echoUi(&t.app, .{ .orbit = .{ .dx = 10, .dy = 5 } }, true);
+    dispatch_mod.echo(&t.app, .{ .orbit = .{ .dx = 10, .dy = 5 } }, true);
     try expectEqual(@as(usize, 1), t.app.console.log.entries.items.len);
     t.app.console.log.clear();
 
@@ -6799,7 +6825,7 @@ test "D36 review regressions: streamed open/diff_ref settling, save Esc cancel, 
     , .{cancel_out});
     try t.app.console.runtime.?.submit(save_script, .file, "<save_cancel>");
     while (t.app.console.busy()) {
-        console_mod.update(&t.app);
+        dispatch_mod.pump(&t.app);
         if (t.app.saving != null) t.app.stopSavingCancelled(); // simulate Esc during save
         try TestApp.io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -6997,7 +7023,7 @@ test "Bonds, Display, Diff, Edit-mode, Scale commands and selectable Console log
 
     // Console log buffer renders inputs with `>>> ` and echoed UI commands cleanly, NUL-terminated.
     try t.app.console.log.recordInput("1 + 1");
-    console_mod.runUi(&t.app, .{ .reset_bonds = .{} });
+    dispatch_mod.ui(&t.app, .{ .reset_bonds = .{} });
     console_mod.syncLogBuf(&t.app);
     const items = t.app.console.log_buf.items;
     try expect(items.len > 1);
@@ -7649,9 +7675,9 @@ test "D37 Ticket 04: Find frames end-to-end (expr, callable, zero_indexed, range
 
     // 7. UI-initiated async background scan, replacement cancellation, clear_find, and Console echoing.
     t.app.console.log.clear();
-    console_mod.runUi(&t.app, .{ .find = .{ .expr = "d(1, 2) > 2.2" } });
+    dispatch_mod.ui(&t.app, .{ .find = .{ .expr = "d(1, 2) > 2.2" } });
     // Immediately start a replacement Find to verify cancel & join safety.
-    console_mod.runUi(&t.app, .{ .find = .{ .expr = "d(1, 2) < 2.2", .start = .fromZero(0), .end = .fromZero(2) } });
+    dispatch_mod.ui(&t.app, .{ .find = .{ .expr = "d(1, 2) < 2.2", .start = .fromZero(0), .end = .fromZero(2) } });
     while (t.app.find.isScanning()) {
         find_mod.update(&t.app);
         try TestApp.io.sleep(.fromMilliseconds(1), .awake);
@@ -7659,7 +7685,7 @@ test "D37 Ticket 04: Find frames end-to-end (expr, callable, zero_indexed, range
     try expectEqual(find_mod.Status.done, t.app.find.status);
     try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, t.app.find.matches.items());
 
-    console_mod.runUi(&t.app, .{ .clear_find = .{} });
+    dispatch_mod.ui(&t.app, .{ .clear_find = .{} });
     try expectEqual(@as(usize, 0), t.app.find.matchCount());
     try expect(!t.app.find.isActive());
 
@@ -7676,19 +7702,21 @@ test "D37 Ticket 04: Find frames end-to-end (expr, callable, zero_indexed, range
     try expect(saw_clear_echo);
 
     // Closing document while a scan is in flight cancels/joins cleanly with zero leaks.
-    console_mod.runUi(&t.app, .{ .find = .{ .expr = "True" } });
+    dispatch_mod.ui(&t.app, .{ .find = .{ .expr = "True" } });
     t.app.closeDocument();
     try expect(!t.app.find.isScanning());
     try expect(!t.app.find.isActive());
 }
 
 fn waitComputedDone(app: *App) !void {
-    for (0..500) |_| {
-        computed_mod.update(app);
-        if (!app.computed.anyScanning(app.io)) return;
-        try app.io.sleep(.fromMilliseconds(2), .awake);
+    computed_mod.update(app);
+    for (app.computed.vars.items) |v| {
+        const sig = try cv.Signal.create(app.gpa);
+        defer sig.release(app.gpa);
+        v.watchScan(app.io, app.gpa, sig);
+        try sig.wait(app.io);
     }
-    return error.TimedOut;
+    computed_mod.update(app);
 }
 
 test "D37 Ticket 03: computed variables API, callables, zero_indexed, live edit re-eval, X-axis, one-click Plot, and errors" {
@@ -8068,7 +8096,7 @@ test "D37 Ticket 05: save matching frames (XYZ & .traj, edits omit energy, stric
     t.app.console.log.clear();
     try expect(t.app.captureSaveWhat(.{ .matches = t.app.find.matches.items() }, .{ .xyz, .traj }));
     // Clear Find while dialog is "open": the dialog snapshot must still save all 3 frames!
-    console_mod.runUi(&t.app, .{ .clear_find = .{} });
+    dispatch_mod.ui(&t.app, .{ .clear_find = .{} });
     try expectEqual(@as(usize, 0), t.app.find.matchCount());
     var list = [_][*c]const u8{ dialog_traj.ptr, null };
     saveCallback(&t.app, &list, -1);
@@ -8430,4 +8458,91 @@ test "D37 code-review regressions: quit persists recall, zero_indexed plot dedup
         try expect(v1.has_lane);
         try std.testing.expectApproxEqAbs(@as(f64, 1.5), computed_mod.sampleAt(&t2.app, v1, 0).value.?, 1e-5);
     }
+}
+
+test "dispatch: typed error returns independent of app.messages and Stop cancels async Find/Computed" {
+    var t: TestApp = try .init(3);
+    defer t.deinit();
+    try t.show(0);
+
+    // 1. Pre-populate app.messages with an unrelated failure, then verify dispatch.exec
+    //    returns typed errors directly (never scraping app.messages.last!).
+    t.app.fail("unrelated sentinel message", .{});
+    {
+        var r_del = dispatch_mod.exec(&t.app, .{ .delete = .{} }, .script);
+        defer r_del.deinit(TestApp.gpa);
+        try expect(r_del == .err);
+        try expect(std.mem.indexOf(u8, r_del.err.message, "Select atoms") != null);
+    }
+    t.app.fail("unrelated sentinel message", .{});
+    {
+        var r_open = dispatch_mod.exec(&t.app, .{ .open = .{ .path = "/no/such/chemviewer_missing.xyz", .discard = true } }, .script);
+        defer r_open.deinit(TestApp.gpa);
+        try expect(r_open == .err);
+        try expect(std.mem.indexOf(u8, r_open.err.message, "FileNotFound") != null);
+    }
+    t.app.fail("unrelated sentinel message", .{});
+    {
+        var r_save = dispatch_mod.exec(&t.app, .{ .save = .{ .path = "out.xyz", .what = .unsaved } }, .script);
+        defer r_save.deinit(TestApp.gpa);
+        try expect(r_save == .err);
+        try expect(std.mem.indexOf(u8, r_save.err.message, "Nothing to save") != null);
+    }
+    t.app.fail("unrelated sentinel message", .{});
+    {
+        var r_reload = dispatch_mod.exec(&t.app, .{ .reload = .{ .discard = true } }, .script);
+        defer r_reload.deinit(TestApp.gpa);
+        try expect(r_reload == .err);
+        try expect(std.mem.indexOf(u8, r_reload.err.message, "no file on disk") != null);
+    }
+    // Successful command succeeds even when app.messages.last holds a prior failure!
+    t.app.fail("unrelated sentinel message", .{});
+    {
+        var r_ok = dispatch_mod.exec(&t.app, .{ .loop = .{ .on = false } }, .script);
+        defer r_ok.deinit(TestApp.gpa);
+        try expect(r_ok == .ok);
+        try expect(!t.app.loop_playback);
+    }
+
+    // 2. Stopping an in-flight cv.add_variable() removes the half-scanned variable and keeps worker usable.
+    try expect(console_mod.startRuntime(&t.app));
+    try runPython(&t, "import time");
+    try t.app.console.runtime.?.submit(
+        \\try:
+        \\    cv.add_variable("time.sleep(0.05) or d(1, 2)", name="slow_v")
+        \\    assert False, "expected KeyboardInterrupt"
+        \\except KeyboardInterrupt:
+        \\    pass
+    , .file, "<stop_computed>");
+    // Pump until the async computed scan is awaiting its Signal, then click Stop.
+    for (0..2000) |_| {
+        dispatch_mod.pump(&t.app);
+        if (t.app.console.active_await != null) break;
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try expect(t.app.console.active_await != null);
+    dispatch_mod.stop(&t.app);
+    dispatch_mod.driveUntilIdle(&t.app);
+    try expect(!t.app.console.runtime.?.lastJobFailed());
+    try expect(t.app.computed.findByName("slow_v") == null);
+
+    // 3. Stopping an in-flight cv.find() cancels cleanly and keeps worker usable.
+    try t.app.console.runtime.?.submit(
+        \\try:
+        \\    cv.find("time.sleep(0.05) or True")
+        \\    assert False, "expected KeyboardInterrupt"
+        \\except KeyboardInterrupt:
+        \\    pass
+    , .file, "<stop_find>");
+    for (0..2000) |_| {
+        dispatch_mod.pump(&t.app);
+        if (t.app.console.active_await != null) break;
+        try TestApp.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try expect(t.app.console.active_await != null);
+    dispatch_mod.stop(&t.app);
+    dispatch_mod.driveUntilIdle(&t.app);
+    try expect(!t.app.console.runtime.?.lastJobFailed());
+    // Worker remains completely healthy afterwards.
+    try runPython(&t, "assert cv.frame() == 1");
 }

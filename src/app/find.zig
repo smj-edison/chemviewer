@@ -14,6 +14,7 @@ const App = @import("App.zig");
 const plot = @import("plot.zig");
 const data_mod = @import("data.zig");
 const console_mod = @import("console.zig");
+const dispatch_mod = @import("dispatch.zig");
 const ui = @import("ui.zig");
 
 pub const StepResult = struct {
@@ -569,7 +570,7 @@ pub fn stepShortcut(app: *App, forward: bool) void {
         }
         return;
     }
-    console_mod.runUi(app, if (forward) .{ .next_match = .{} } else .{ .prev_match = .{} });
+    dispatch_mod.ui(app, if (forward) .{ .next_match = .{} } else .{ .prev_match = .{} });
 }
 
 // ------------------------------------------------ Timeline ticks & lane stats
@@ -666,7 +667,7 @@ fn submitUi(app: *App) void {
     const use_range = s.want_range and marked != null;
     const start_id: ?FrameId = if (use_range) .fromZero(marked.?[0]) else null;
     const end_id: ?FrameId = if (use_range) .fromZero(marked.?[1]) else null;
-    console_mod.runUi(app, .{ .find = .{ .expr = trimmed, .start = start_id, .end = end_id } });
+    dispatch_mod.ui(app, .{ .find = .{ .expr = trimmed, .start = start_id, .end = end_id } });
 }
 
 /// Compact floating Find panel (`Ctrl+F`, `View > Find`, or timeline `Find` button).
@@ -771,15 +772,15 @@ pub fn draw(app: *App, timeline_h: f32) void {
     // Row 3: navigation, Clear, Save matches..., and status/progress.
     const count = s.matches.len();
     c.igBeginDisabled(count == 0);
-    if (c.igButton("Prev", ui.v2(0, 0))) console_mod.runUi(app, .{ .prev_match = .{} });
+    if (c.igButton("Prev", ui.v2(0, 0))) dispatch_mod.ui(app, .{ .prev_match = .{} });
     ui.tooltip("Previous matching frame ([ or Shift+F3)");
     c.igSameLine(0, -1);
-    if (c.igButton("Next", ui.v2(0, 0))) console_mod.runUi(app, .{ .next_match = .{} });
+    if (c.igButton("Next", ui.v2(0, 0))) dispatch_mod.ui(app, .{ .next_match = .{} });
     ui.tooltip("Next matching frame (] or F3)");
     c.igEndDisabled();
     c.igSameLine(0, -1);
     c.igBeginDisabled(!s.isActive() and s.error_msg == null);
-    if (c.igButton("Clear", ui.v2(0, 0))) console_mod.runUi(app, .{ .clear_find = .{} });
+    if (c.igButton("Clear", ui.v2(0, 0))) dispatch_mod.ui(app, .{ .clear_find = .{} });
     c.igEndDisabled();
     c.igSameLine(0, -1);
     c.igBeginDisabled(count == 0 or s.isScanning());

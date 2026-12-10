@@ -16,6 +16,7 @@ const lanes = @import("lanes.zig");
 const data_mod = @import("data.zig");
 const find_mod = @import("find.zig");
 const console_mod = @import("console.zig");
+const dispatch_mod = @import("dispatch.zig");
 const Scale = cv.scale.Scale;
 
 /// Computed variables have one sample per frame.
@@ -891,7 +892,7 @@ pub fn plotSelection(app: *App) void {
     const expr = selectionExpr(&buf, sel) orelse return;
     if (app.computed.findByExpr(expr, false)) |v| {
         if (!v.has_lane) {
-            console_mod.runUi(app, .{ .variable_lane = .{ .name = v.name, .on = true } });
+            dispatch_mod.ui(app, .{ .variable_lane = .{ .name = v.name, .on = true } });
         }
         return;
     }
@@ -900,7 +901,7 @@ pub fn plotSelection(app: *App) void {
         app.data.show_panel = true;
         return;
     }
-    console_mod.runUi(app, .{ .add_variable = .{ .expr = expr } });
+    dispatch_mod.ui(app, .{ .add_variable = .{ .expr = expr } });
 }
 
 // --------------------------------------------------------- timeline drawing
@@ -1103,11 +1104,11 @@ pub fn dataPanelSection(app: *App) void {
                 .expr = expr,
                 .name = if (name.len > 0) name else null,
             } };
-            var rep = console_mod.executeCommand(app, cmd, .ui);
+            var rep = dispatch_mod.exec(app, cmd, .ui);
             defer rep.deinit(app.gpa);
             switch (rep) {
                 .ok => {
-                    console_mod.echoUi(app, cmd, false);
+                    dispatch_mod.echo(app, cmd, false);
                     s.expr_buf[0] = 0;
                     s.name_buf[0] = 0;
                     s.setInputError(app.gpa, null);
@@ -1143,7 +1144,7 @@ pub fn dataPanelSection(app: *App) void {
 
         var on = v.has_lane;
         if (c.igCheckbox(label.ptr, &on)) {
-            console_mod.runUi(app, .{ .variable_lane = .{ .name = v.name, .on = on } });
+            dispatch_mod.ui(app, .{ .variable_lane = .{ .name = v.name, .on = on } });
         }
         switch (v.origin) {
             .expr => |e| {
@@ -1156,7 +1157,7 @@ pub fn dataPanelSection(app: *App) void {
             c.igSameLine(0, fs);
             var dots = v.points;
             if (c.igCheckbox("dots##switch", &dots)) {
-                console_mod.runUi(app, .{ .variable_dots = .{ .name = v.name, .on = dots } });
+                dispatch_mod.ui(app, .{ .variable_dots = .{ .name = v.name, .on = dots } });
             }
         }
         c.igSameLine(0, fs * 0.6);
@@ -1195,7 +1196,7 @@ pub fn dataPanelSection(app: *App) void {
         const v = s.vars.items[i];
         if (app.gpa.dupe(u8, v.name)) |name_copy| {
             defer app.gpa.free(name_copy);
-            console_mod.runUi(app, .{ .remove_variable = .{ .name = name_copy } });
+            dispatch_mod.ui(app, .{ .remove_variable = .{ .name = name_copy } });
         } else |_| {}
     }
 }

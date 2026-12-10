@@ -10,7 +10,7 @@ const lanes = @import("lanes.zig");
 const data_mod = @import("data.zig");
 const find_mod = @import("find.zig");
 const computed_mod = @import("computed.zig");
-const console_mod = @import("console.zig");
+const dispatch_mod = @import("dispatch.zig");
 const Window = cv.window.Window;
 pub const Axis = cv.axis.Axis;
 const Coordinate = cv.axis.Coordinate;
@@ -300,11 +300,11 @@ pub fn showAll(app: *App, n: usize) void {
     const was_fitted = isFitted(app);
     app.timeline.window = app.timeline.window.whole(n);
     resetScales(app);
-    console_mod.echoUi(app, .{ .view_window = .{
+    dispatch_mod.echo(app, .{ .view_window = .{
         .start = app.timeline.window.lo + 1,
         .end = app.timeline.window.hi + 1,
     } }, false);
-    if (was_fitted) console_mod.echoUi(app, .{ .reset_scales = .{} }, false);
+    if (was_fitted) dispatch_mod.echo(app, .{ .reset_scales = .{} }, false);
 }
 
 /// Zoom in (`factor` > 1) or out by a key, at the playhead if it is in view.
@@ -315,7 +315,7 @@ pub fn zoomKey(app: *App, factor: f64) void {
     const head = s.place(playhead(app, d));
     const at = if (head != null and s.window.containsAt(head.?)) head.? else s.window.middle();
     s.window = s.window.zoomed(at, factor, n);
-    console_mod.echoUi(app, .{ .view_window = .{
+    dispatch_mod.echo(app, .{ .view_window = .{
         .start = s.window.lo + 1,
         .end = s.window.hi + 1,
     } }, false);
@@ -515,8 +515,7 @@ fn axisMenu(app: *App, n: usize) void {
     defer c.igEndPopup();
     const s = &app.data;
     if (c.igSelectable_Bool("frame", s.axis == null, 0, ui.v2(0, 0))) {
-        s.axis = null;
-        console_mod.echoUi(app, .{ .set_axis = .{ .name = "frame" } }, false);
+        dispatch_mod.ui(app, .{ .set_axis = .{ .name = "frame" } });
     }
     if (app.doc.?.reaction_path) |p| {
         var line: [128]u8 = undefined;
@@ -529,8 +528,7 @@ fn axisMenu(app: *App, n: usize) void {
         }) catch "";
         const chosen = if (s.axis) |x| x == .path else false;
         if (c.igSelectable_Bool(words.ptr, chosen, if (refused != null) c.ImGuiSelectableFlags_Disabled else 0, ui.v2(0, 0))) {
-            s.axis = .path;
-            console_mod.echoUi(app, .{ .set_axis = .{ .name = "path" } }, false);
+            dispatch_mod.ui(app, .{ .set_axis = .{ .name = "path" } });
         }
     }
     if (app.computed.vars.items.len > 0) {
@@ -550,8 +548,7 @@ fn axisMenu(app: *App, n: usize) void {
             const chosen = if (s.axis) |x| x == .computed and x.computed == v.id else false;
             const flags: c_int = if (refused != null) c.ImGuiSelectableFlags_Disabled else 0;
             if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) {
-                s.axis = .{ .computed = v.id };
-                console_mod.echoUi(app, .{ .set_axis = .{ .name = v.name } }, false);
+                dispatch_mod.ui(app, .{ .set_axis = .{ .name = v.name } });
             }
         }
     }
@@ -578,7 +575,7 @@ fn axisMenu(app: *App, n: usize) void {
             const flags: c_int = if (refused != null) c.ImGuiSelectableFlags_Disabled else 0;
             if (c.igSelectable_Bool(words.ptr, chosen, flags, ui.v2(0, 0))) {
                 s.axis = .{ .variable = .{ .source = a, .column = k } };
-                console_mod.echoUi(app, .{ .set_axis = .{ .name = col.name, .source = data_mod.echoPath(app, a.path) } }, false);
+                dispatch_mod.echo(app, .{ .set_axis = .{ .name = col.name, .source = data_mod.echoPath(app, a.path) } }, false);
             }
         }
     }
@@ -683,7 +680,7 @@ fn wheel(app: *App, axis: Axis, n: usize) void {
     moved.shift = (mods & c.SDL_KMOD_SHIFT) != 0;
     s.window = s.window.wheeled(axis.window.fromX(c.igGetMousePos().x, axis.x0, axis.width), moved, n);
     if (s.window.lo != before.lo or s.window.hi != before.hi) {
-        console_mod.echoUi(app, .{ .view_window = .{
+        dispatch_mod.echo(app, .{ .view_window = .{
             .start = s.window.lo + 1,
             .end = s.window.hi + 1,
         } }, true);
@@ -820,7 +817,7 @@ fn plot(app: *App, d: *App.Document) void {
             s.pan_x = mouse.x;
         } else {
             s.pan_x = null;
-            console_mod.echoUi(app, .{ .view_window = .{
+            dispatch_mod.echo(app, .{ .view_window = .{
                 .start = s.window.lo + 1,
                 .end = s.window.hi + 1,
             } }, false);
@@ -845,8 +842,7 @@ fn plot(app: *App, d: *App.Document) void {
         } else {
             // A click clears it.
             if (app.plot_drag == null and s.range != null) {
-                s.range = null;
-                console_mod.echoUi(app, .{ .clear_range = .{} }, false);
+                dispatch_mod.ui(app, .{ .clear_range = .{} });
             }
             // Holding the button still isn't asking for the frame again (playback
             // may have moved on from it meanwhile).
@@ -855,7 +851,7 @@ fn plot(app: *App, d: *App.Document) void {
         }
     } else {
         if (app.plot_drag) |dragged| {
-            console_mod.echoUi(app, .{ .goto = .{ .frame = .fromZero(dragged) } }, false);
+            dispatch_mod.echo(app, .{ .goto = .{ .frame = .fromZero(dragged) } }, false);
         }
         app.plot_drag = null;
         // Shift+click without a drag marks nothing.
@@ -863,7 +859,7 @@ fn plot(app: *App, d: *App.Document) void {
             if (r[0] == r[1]) {
                 s.range = null;
             } else {
-                console_mod.echoUi(app, .{ .mark_range = .{
+                dispatch_mod.echo(app, .{ .mark_range = .{
                     .start = cv.commands.FrameId.fromZero(r[0]),
                     .end = cv.commands.FrameId.fromZero(r[1]),
                 } }, false);
@@ -1092,7 +1088,7 @@ fn rangeMenu(app: *App, axis: Axis) void {
     const r = markedRange(app) orelse return c.igCloseCurrentPopup();
     ui.textDisabled("Frames {d} to {d}", .{ r[0] + 1, r[1] + 1 });
     if (c.igMenuItem_Bool("Save range...", null, false, true)) app.saveDialogFor(.{ .range = r });
-    if (c.igMenuItem_Bool("Clear range", "Esc", false, true)) console_mod.runUi(app, .{ .clear_range = .{} });
+    if (c.igMenuItem_Bool("Clear range", "Esc", false, true)) dispatch_mod.ui(app, .{ .clear_range = .{} });
 }
 
 /// What frame `i` is called in its file, read when it is first asked for.
@@ -1231,7 +1227,7 @@ fn strip(app: *App, d: *App.Document) void {
     if (s.grab) |*g| {
         if (!c.igIsItemActive()) {
             s.grab = null;
-            console_mod.echoUi(app, .{ .view_window = .{
+            dispatch_mod.echo(app, .{ .view_window = .{
                 .start = s.window.lo + 1,
                 .end = s.window.hi + 1,
             } }, false);
@@ -1277,7 +1273,7 @@ fn strip(app: *App, d: *App.Document) void {
         s.window = s.window.atLevel(level, at, n);
     }
     if (c.igIsItemDeactivatedAfterEdit()) {
-        console_mod.echoUi(app, .{ .view_window = .{
+        dispatch_mod.echo(app, .{ .view_window = .{
             .start = s.window.lo + 1,
             .end = s.window.hi + 1,
         } }, false);
@@ -1285,10 +1281,10 @@ fn strip(app: *App, d: *App.Document) void {
     ui.tooltip("Zoom in around the playhead, or the middle if it is out of view.");
     c.igSameLine(0, -1);
     if (!isFitted(app)) {
-        if (c.igButton("Fit scales##scale", ui.v2(fit_w, 0))) console_mod.runUi(app, .{ .fit_scales = .{} });
+        if (c.igButton("Fit scales##scale", ui.v2(fit_w, 0))) dispatch_mod.ui(app, .{ .fit_scales = .{} });
         ui.tooltip("Fit every plot's scale to what is in view now. They stay so until you reset them.");
     } else {
-        if (c.igButton("Reset scales##scale", ui.v2(fit_w, 0))) console_mod.runUi(app, .{ .reset_scales = .{} });
+        if (c.igButton("Reset scales##scale", ui.v2(fit_w, 0))) dispatch_mod.ui(app, .{ .reset_scales = .{} });
         ui.tooltip("Back to the scales of the whole trajectory.");
     }
 }
