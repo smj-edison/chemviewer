@@ -641,7 +641,7 @@ pub fn update(app: *App) void {
     app.pullFrame();
     app.reportFailures(d);
     app.updateNextFrame();
-    app.refresh();
+    app.refreshScene();
 }
 
 /// The frames of a diff overlay: told apart with any colour vision, and not
@@ -684,12 +684,16 @@ fn sceneKey(app: *const App) SceneKey {
     return key;
 }
 
-/// Bring the scene in line with everything else. Part of `update`; call it
-/// again after `drawUi`, so that what the UI changed is never drawn half (a
-/// moved camera with the old scene).
+/// Bring the scene in line with everything else after `drawUi`: fits the camera
+/// using the panel rectangles `drawUi` recorded, then updates diff, rotation lock,
+/// and GPU scene buffers so what the UI changed is never drawn half.
 pub fn refresh(app: *App) void {
-    app.updateDiff();
     app.fitIfAsked();
+    app.refreshScene();
+}
+
+fn refreshScene(app: *App) void {
+    app.updateDiff();
     app.followRotationLock();
     const key = app.sceneKey();
     if (std.meta.eql(app.scene_key, @as(?SceneKey, key))) return;
@@ -2686,7 +2690,11 @@ fn fileSection(app: *App, d: Document) void {
             const edited = app.session.isEdited(d.display.real.index);
             if (f.energy orelse if (edited) d.stream.energy(d.display.real.index) else null) |e| {
                 c.igAlignTextToFramePadding();
-                ui.text("{s}", .{if (edited) "E (stale) =" else "E ="});
+                if (d.format.energyUnit()) |u| {
+                    ui.text("{s} ({s}) =", .{ if (edited) "E (stale)" else "E", u });
+                } else {
+                    ui.text("{s} =", .{if (edited) "E (stale)" else "E"});
+                }
                 if (edited) ui.tooltip("The file's energy for this frame, from before it was edited. It isn't saved or copied with the edited atoms.");
                 c.igSameLine(0, -1);
                 ui.selectableText("##energy", "{d}", .{e});
@@ -2918,7 +2926,6 @@ fn applyLooks(app: *App, s: cv.settings.Settings) void {
     }
     app.bond_params.cutoff_factor = s.cutoff_factor;
     app.ui_scale = s.ui_scale;
-    app.console.show = s.console_open;
     app.console.log.verbose = s.console_verbose;
 }
 
@@ -2945,7 +2952,6 @@ fn looks(app: *const App) cv.settings.Settings {
     }
     s.cutoff_factor = app.bond_params.cutoff_factor;
     s.ui_scale = app.ui_scale;
-    s.console_open = app.console.show;
     s.console_verbose = app.console.log.verbose;
     s.python_path = app.settings.python_path;
     return s;
@@ -3058,8 +3064,10 @@ fn diffPanel(app: *App) void {
     const vp = c.igGetMainViewport();
     const fs = c.igGetFontSize();
     const cond = app.layoutCond();
-    c.igSetNextWindowPos(ui.v2(vp.*.WorkPos.x + vp.*.WorkSize.x - fs * 25 - 8, vp.*.Pos.y + c.igGetFrameHeight() + 8), cond, ui.v2(0, 0));
-    c.igSetNextWindowSize(ui.v2(fs * 25, 0), cond);
+    const w = fs * 30;
+    const h = @min(fs * 17, @max(fs * 10, vp.*.WorkSize.y - fs * 4));
+    c.igSetNextWindowPos(ui.v2(vp.*.WorkPos.x + vp.*.WorkSize.x - w - 8, vp.*.Pos.y + c.igGetFrameHeight() + 8), cond, ui.v2(0, 0));
+    c.igSetNextWindowSize(ui.v2(w, h), cond);
     defer c.igEnd();
     if (!c.igBegin("Diff", &app.show_diff, 0)) return;
     app.cover();
@@ -4663,6 +4671,7 @@ test "F fits the selection, with room around one atom, or everything without one
     t.app.clearSelection();
     t.app.requestFit();
     t.app.fitIfAsked();
+    try expect(!t.app.doc.?.needs_fit);
     try std.testing.expectApproxEqAbs(all.distance, t.app.camera.distance, 1e-4);
     try expect(!t.app.doc.?.fit_selection);
 }
@@ -6856,13 +6865,13 @@ test "cv.open offer_data kwarg controls Data panel auto-open when companion file
     try expectEqual(@as(usize, 1), t.app.data.offered.items.len);
 
     // 3. After closing (saving offered=true in recall), reopening with default offer_data=None
-    //    rescans the folder and still offers unattached files (deferring to current disk state).
+    //    rescans the folder (deferring to current disk state) without re-opening the Data panel.
     t.app.data.show_panel = false;
     t.app.closeDocument();
     var buf2: [512]u8 = undefined;
     const s_default = try std.fmt.bufPrint(&buf2, "cv.open(\"{s}\", discard=True)", .{run_path});
     try runPython(&t, s_default);
-    try expect(t.app.data.show_panel);
+    try expect(!t.app.data.show_panel);
     try expectEqual(@as(usize, 1), t.app.data.offered.items.len);
 
     // 4. Manually opening the Data panel (`+ Data`) rescans beside the trajectory: picks up

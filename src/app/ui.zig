@@ -176,3 +176,69 @@ fn blend(col: [4]f32, bg: [3]f32) u32 {
         1,
     );
 }
+
+fn isWordChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+fn isDelimiter(ch: u8) bool {
+    return switch (ch) {
+        '(', ')', '[', ']', '{', '}', ',', ';', ':' => true,
+        else => false,
+    };
+}
+
+/// Refine ImGui's double-click word selection (which swallows trailing punctuation
+/// like `"d("` in `"d(2,5)"`) to stop at identifier/token boundaries.
+pub fn trimDoubleClickSelection(s: []const u8, lo: usize, hi: usize) [2]usize {
+    if (lo >= hi or hi > s.len) return .{ lo, hi };
+    const first = s[lo];
+    if (isWordChar(first)) {
+        var start = lo;
+        while (start > 0 and isWordChar(s[start - 1])) start -= 1;
+        var end = lo + 1;
+        while (end < s.len and isWordChar(s[end])) end += 1;
+        return .{ start, end };
+    }
+    if (first == ' ' or first == '\t') {
+        var end = lo + 1;
+        while (end < hi and (s[end] == ' ' or s[end] == '\t')) end += 1;
+        return .{ lo, end };
+    }
+    if (isDelimiter(first)) return .{ lo, lo + 1 };
+    var end = lo + 1;
+    while (end < hi and !isWordChar(s[end]) and !isDelimiter(s[end]) and s[end] != ' ' and s[end] != '\t') end += 1;
+    return .{ lo, end };
+}
+
+/// Call from `ImGuiInputTextFlags_CallbackAlways` so double-clicking an identifier
+/// in Python/expression fields selects only the identifier (e.g. `d` in `d(2,5)`).
+pub fn refineDoubleClickSelection(data: [*c]c.ImGuiInputTextCallbackData) void {
+    if (!c.igIsMouseDoubleClicked_Nil(c.ImGuiMouseButton_Left)) return;
+    const len: usize = @intCast(@max(data.*.BufTextLen, 0));
+    const a: usize = @intCast(@max(data.*.SelectionStart, 0));
+    const b: usize = @intCast(@max(data.*.SelectionEnd, 0));
+    if (a == b or len == 0) return;
+    const lo = @min(a, b);
+    const hi = @max(a, b);
+    if (hi > len) return;
+    const trimmed = trimDoubleClickSelection(data.*.Buf[0..len], lo, hi);
+    data.*.SelectionStart = @intCast(trimmed[0]);
+    data.*.SelectionEnd = @intCast(trimmed[1]);
+    data.*.CursorPos = @intCast(trimmed[1]);
+}
+
+pub fn wordSelectCallback(data: [*c]c.ImGuiInputTextCallbackData) callconv(.c) c_int {
+    refineDoubleClickSelection(data);
+    return 0;
+}
+
+test "double-click word selection stops at parentheses and punctuation" {
+    const expr = "d(2,5) <= 2.5 and energy_1 < -10";
+    try std.testing.expectEqual([2]usize{ 0, 1 }, trimDoubleClickSelection(expr, 0, 2)); // "d(" -> "d"
+    try std.testing.expectEqual([2]usize{ 2, 3 }, trimDoubleClickSelection(expr, 2, 4)); // "2," -> "2"
+    try std.testing.expectEqual([2]usize{ 4, 5 }, trimDoubleClickSelection(expr, 4, 6)); // "5)" -> "5"
+    try std.testing.expectEqual([2]usize{ 7, 9 }, trimDoubleClickSelection(expr, 7, 10)); // "<= " -> "<="
+    try std.testing.expectEqual([2]usize{ 18, 26 }, trimDoubleClickSelection(expr, 18, 27)); // "energy_1 " -> "energy_1"
+    try std.testing.expectEqual([2]usize{ 1, 2 }, trimDoubleClickSelection(expr, 1, 2)); // "(" -> "("
+}

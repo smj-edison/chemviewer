@@ -69,6 +69,8 @@ pub const State = struct {
     /// What is the axis, or is to be once it is read (null = frames).
     axis: ?AxisChoice = null,
     show_panel: bool = false,
+    /// Deferred `recall_mod.save(app)` flag set while holding a source lock (e.g. Confirm).
+    recall_dirty: bool = false,
     /// Recognised files of a folder, to choose from. Owned paths.
     offered: std.ArrayList([]u8) = .empty,
 
@@ -95,6 +97,7 @@ pub const State = struct {
         s.dialog_locate = null;
         s.show_energy = true;
         s.energy_slot = .{};
+        s.recall_dirty = false;
     }
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
@@ -531,6 +534,10 @@ pub fn update(app: *App) void {
     const s = &app.data;
     for (s.sources.items) |a| tellFailure(app, a);
     if (app.doc) |*d| cv.attached.resolve(s.sources.items, d.stream);
+    if (s.recall_dirty) {
+        s.recall_dirty = false;
+        recall_mod.save(app);
+    }
     if (!s.dialog_ready.load(.acquire)) return;
     // Another file may have been opened meanwhile.
     if (s.dialog_document == app.documents_opened) {
@@ -825,6 +832,7 @@ pub fn confirmButton(app: *App, a: *Attached, frames: usize) void {
     defer c.igEndDisabled();
     if (c.igSmallButton("Confirm")) {
         a.confirm(frames);
+        app.data.recall_dirty = true;
         dispatch_mod.echo(app, .{ .confirm_alignment = .{ .source = echoPath(app, a.path) } }, false);
     }
     ui.tooltip("Its samples are where they should be. Nothing found later changes that.");

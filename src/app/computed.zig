@@ -578,6 +578,7 @@ fn launchScan(app: *App, rt: *py.Runtime, v: *ComputedVariable) Allocator.Error!
         app.data.sources.items,
     );
     errdefer snap.deinit(gpa);
+    try snap.captureEnergies(gpa, d.stream);
 
     v.cancel.store(false, .release);
     v.snapshot = snap;
@@ -1049,8 +1050,8 @@ pub fn dataPanelSection(app: *App) void {
         "Expression, e.g. d(1, 2) or a(1, 2, 3)",
         &s.expr_buf,
         s.expr_buf.len,
-        c.ImGuiInputTextFlags_EnterReturnsTrue,
-        null,
+        c.ImGuiInputTextFlags_EnterReturnsTrue | c.ImGuiInputTextFlags_CallbackAlways,
+        ui.wordSelectCallback,
         null,
     );
     ui.tooltip("Python expression per frame: d(i,j), a(i,j,k), t(i,j,k,l), energy, frame, data(\"file\", \"col\"), plus Console globals.");

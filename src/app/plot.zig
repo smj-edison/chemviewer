@@ -1010,7 +1010,18 @@ fn plot(app: *App, d: *App.Document) void {
                 const name = lane.source.table.columns[lane.column].name;
                 const file = std.fs.path.basename(lane.source.path);
                 const stale = if (lanes.staleAt(app, lane, at)) " (stale)" else "";
-                if (lanes.valueAt(app, lane, at)) |v| ui.text("{s}: {s} = {d:.8}{s}", .{ file, name, v, stale }) else ui.text("{s}: {s} = -", .{ file, name });
+                const col_unit = blk: {
+                    lane.source.lock();
+                    defer lane.source.unlock();
+                    break :blk lane.source.unitOf(lane.column);
+                };
+                if (lanes.valueAt(app, lane, at)) |v| {
+                    if (col_unit) |u| {
+                        ui.text("{s}: {s} = {d:.8} {s}{s}", .{ file, name, v, u, stale });
+                    } else {
+                        ui.text("{s}: {s} = {d:.8}{s}", .{ file, name, v, stale });
+                    }
+                } else ui.text("{s}: {s} = -", .{ file, name });
             }
             for (app.computed.vars.items) |v| {
                 if (!v.has_lane) continue;

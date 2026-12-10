@@ -77,11 +77,13 @@ pub const Theme = enum(c_int) {
                 .glow_b = hex(0xCFCBF6), // lavender
             },
             .dark => .{
-                .ink = hex(0x22252F),
-                .deep = hex(0x2C3040),
-                .light = hex(0xB8C0E0),
-                .glow_a = hex(0x9A3A6E), // muted magenta
-                .glow_b = hex(0x2F5E9E), // muted blue
+                // Derived in OKLCh to match light mode's calm perceptual contrast
+                // against dark background (OKLCh L ≈ 0.228, C ≈ 0.010, H = 265).
+                .ink = cv.color.oklchToSrgb(.{ .l = 0.265, .c = 0.016, .h = 265 }),
+                .deep = cv.color.oklchToSrgb(.{ .l = 0.315, .c = 0.024, .h = 265 }),
+                .light = cv.color.oklchToSrgb(.{ .l = 0.340, .c = 0.018, .h = 265 }),
+                .glow_a = cv.color.oklchToSrgb(.{ .l = 0.315, .c = 0.048, .h = 350 }), // muted plum
+                .glow_b = cv.color.oklchToSrgb(.{ .l = 0.315, .c = 0.048, .h = 275 }), // muted indigo
             },
         };
     }
@@ -129,6 +131,17 @@ test "flat's heavy atoms don't stand out as much, and its light ones are unchang
     try std.testing.expectApproxEqAbs(ratio(cel, 1), ratio(flat, 1), 1e-5);
     // Still bigger for bigger atoms.
     try std.testing.expect(ratio(flat, 15) > 1 and ratio(flat, 15) < ratio(flat, 79));
+}
+
+test "dark space backdrop contrast stays calm like light mode" {
+    const dark_bg = cv.color.srgbToOklab(Theme.dark.background());
+    const dark_bd = Theme.dark.backdrop();
+    // Every dark backdrop tone stays within ~0.13 OKLab L of the dark background,
+    // avoiding glaring stars/bokeh that compete with the molecule.
+    for ([_][3]f32{ dark_bd.ink, dark_bd.deep, dark_bd.light, dark_bd.glow_a, dark_bd.glow_b }) |tone| {
+        const lab = cv.color.srgbToOklab(tone);
+        try std.testing.expect(@abs(lab.l - dark_bg.l) <= 0.13);
+    }
 }
 
 /// Background motif (both shadings).

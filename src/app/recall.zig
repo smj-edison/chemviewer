@@ -182,11 +182,17 @@ pub fn openedWith(app: *App, offer_data: ?bool) void {
             if (entry) |e| restore(app, e, .reopen);
         }
     }
-    const should_offer = if (offer_data) |explicit|
-        explicit
-    else
-        app.keeper != null;
-    if (should_offer) data_mod.lookBeside(app, path);
+    if (offer_data) |explicit| {
+        if (explicit) data_mod.lookBeside(app, path);
+    } else if (app.keeper != null) {
+        // Always rescan beside the trajectory so `+ Data` stays current with disk,
+        // but only auto-open the Data panel the first time (not after it was already handled).
+        if (app.data.offered_beside) {
+            data_mod.rescanBeside(app);
+        } else {
+            data_mod.lookBeside(app, path);
+        }
+    }
 }
 
 const SavedCallable = struct {
@@ -296,7 +302,9 @@ pub fn reload(app: *App) !void {
         if (sc.is_axis) app.data.axis = .{ .computed = v.id };
     }
     if (callables.items.len > 0) computed_mod.startPending(app);
-    if (app.keeper != null) data_mod.lookBeside(app, path);
+    if (app.keeper != null) {
+        if (app.data.offered_beside) data_mod.rescanBeside(app) else data_mod.lookBeside(app, path);
+    }
     app.setFrame(@min(frame, app.doc.?.frameCount() - 1));
 }
 

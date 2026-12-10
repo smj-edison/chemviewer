@@ -163,7 +163,7 @@ something is picked up.
   `File > Save frame/edited frames/trajectory/range...`, the save dialog filter (defaulting
   to `.traj` when the open file is `.traj`), and CLI `--save OUT.traj`. Preserves cell,
   per-axis `pbc`, and energy (converting Hartree QM outputs to eV); verified with ASE 3.29.*
-- [ ] Search for constraint criteria. Look into lua or python integration? So
+- [x] Search for constraint criteria. Look into lua or python integration? So
   you can use custom filters. Maybe lua would be better because of luajit and
   embedding, but also python is more familiar to computational chemists.
   Actually this could generalize to both search and plot for constraints. For
@@ -180,8 +180,12 @@ something is picked up.
   Console panel (`` ` ``) echoing UI actions as runnable `cv.*` Python, runtime-loaded
   CPython 3.9+ Stable ABI worker thread (`src/python/`), fast `frame=` queries, and
   CLI `--python`, `--script`, and `--repl` over `stdin`/`stdout` (all 7 tickets under
-  `.scratch/commands-and-console/` resolved). D37 spec and 6 tickets published under
-  `.scratch/computed-and-find/` (embedded Python DSL for computed variables & Find frames).*
+  `.scratch/commands-and-console/` resolved). D37 done 2026-12-09 on
+  `feat/computed-and-find` (all 6 tickets under `.scratch/computed-and-find/` resolved:
+  document-relative source paths & `cv.sources()`, worker-side `_CvFrame` & embedded
+  Python DSL scanner, computed variable lanes + one-click `Plot`, `Ctrl+F` Find panel
+  + coalesced match ticks + `]`/`[` & `F3`/`Shift+F3` stepping + filtered lane min/max,
+  saving matches to XYZ/`.traj`, and `recall` v2 persistence).*
 - [x] Fit to selected.
   *Triage 2026-12-01: small. No new key: F (and Fit to view) fits the selection if
   anything is selected, else the whole structure.*
@@ -249,3 +253,48 @@ something is picked up.
 - [x] Instead of suggesting related files in the bar above the timeline, open the data viewer.
   *Triage 2026-12-01: small. Replaces the bar line (ticket 10, D33): the Data panel
   opens with them under "Found", once per trajectory, never attached by themselves.*
+- [x] Timeline tooltip doesn't show units for things from COLVAR, and nor does
+  "E = ..." in the inspector.
+  *Done 2026-12-09: timeline tooltip now displays `lane.source.unitOf(lane.column)` for attached
+  data lanes, and Inspector shows `E (<unit>) =` using `d.format.energyUnit()`.*
+- [x] Don't reconfirm if already confirmed when opened last time data ingestion.
+  *Done 2026-12-09: clicking Confirm (or `cv.confirm_alignment`) now persists recall immediately
+  instead of waiting for close, and reopening a trajectory whose data was already offered rescans
+  companion files silently for `+ Data` without re-opening the Data panel.*
+- [x] Don't start with python console open by default.
+  *Done 2026-12-09: removed `console_open` persistence from settings (old `console_open=1` lines
+  are ignored safely) so Console always starts closed.*
+- [x] Fit to view based on open panels on start.
+  *Done 2026-12-09: moved `fitIfAsked()` out of pre-UI `App.update()` into post-UI `App.refresh()`
+  so startup fitting sees the real panel rectangles recorded by `drawUi()`.*
+- [ ] Do an audit of all text the user sees and tidy for consistency and brevity.
+  *Triage 2026-12-09: medium (ready). Dedicated copy-audit pass across menus, tooltips, status bar, and panels.*
+- [ ] Titles of XYZ sections often contain info separated by key/value, could we extract
+  that and plot it, using the same data ingestion interface?
+  *Triage 2026-12-09: medium (needs design, best after Timeline `Series`/`Lane` seam — Candidate 1).*
+- [ ] Open up multiple geometry files in the same window (design of this needs
+  to be worked out).
+  *Triage 2026-12-09: large (needs design interview: tabs vs overlay vs multi-doc workspace).*
+- [x] Double-click in find menu on something like `d(2,5)` selects `d(` instead of `d` only.
+  *Done 2026-12-09: added `ui.refineDoubleClickSelection` to Find, Computed expression, and
+  Console inputs so double-clicking stops at `[A-Za-z0-9_]` token boundaries.*
+- [ ] Open a folder instead of a file.
+  *Triage 2026-12-09: medium (needs design: open trajectory + companions, or pick among multiple geometry files in a folder).*
+- [x] Diff menu needs to open bigger.
+  *Done 2026-12-09: Diff panel now opens at `30 * fs` × `17 * fs` (clamped to viewport) so controls
+  and RMSD/Max readouts fit cleanly without scrollbars once a reference is selected.*
+- [x] Dark mode for space is a bit too visually distracting, contrast of background should
+  be similar to contrast of light mode.
+  *Done 2026-12-09: derived dark `backdrop()` tones in OKLCh to match light mode's calm ΔL and
+  low chroma (enforced by unit test; verified via `renders/ux-batch/dark-space.png`).*
+- [ ] Main README needs cleaning up, and should emphasize the features most applicable to
+  the user.
+  *Triage 2026-12-09: small (ready). Follow-up docs pass.*
+- [x] Find menu takes a while to run for large trajectories, is this necessary or unnecessary
+  overhead?
+  *Done 2026-12-09: profiled on 10k frames × 500 atoms (85 MB XYZ / 116 MB `.traj`) and found
+  88–99% was unnecessary eager full-frame parsing. Added lazy frame loading, `FrameStream` energy
+  snapshot reuse, `Source.loadAtomPositions` per-atom reads, and fast `.traj` header parsing:
+  streamed XYZ scans sped up 22×–65× (2.1s → 33–95 ms) and `.traj` scans 1.4×–8× (155–222 ms → 26–116 ms).*
+- [ ] MCP integration?
+  *Triage 2026-12-09: large (needs design). Could ride cleanly on `dispatch.zig` + CLI/socket or stdio JSON-RPC.*

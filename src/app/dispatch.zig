@@ -901,6 +901,7 @@ fn execSync(app: *App, cmd: Command, origin: Origin) py.Reply {
             a.lock();
             defer a.unlock();
             a.confirm(d.frameCount());
+            app.data.recall_dirty = true;
             return py.Reply.okNone();
         },
         .reset_alignment => |ra| {

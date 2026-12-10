@@ -343,6 +343,7 @@ pub fn startScan(
     );
     var snapshot_owned = true;
     errdefer if (snapshot_owned) snapshot.deinit(app.gpa);
+    try snapshot.captureEnergies(app.gpa, d.stream);
 
     const job = try app.gpa.create(ActiveJob);
     errdefer app.gpa.destroy(job);
@@ -627,6 +628,7 @@ fn inputCallback(data: [*c]c.ImGuiInputTextCallbackData) callconv(.c) c_int {
         data.*.SelectionStart = data.*.BufTextLen;
         data.*.SelectionEnd = data.*.BufTextLen;
     }
+    ui.refineDoubleClickSelection(data);
     return 0;
 }
 
