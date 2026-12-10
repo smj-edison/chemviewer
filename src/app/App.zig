@@ -144,8 +144,6 @@ last_room_center: ?[2]f32 = null,
 pan_depth: ?f32 = null,
 /// Smoothly glides `camera.target` to a double-clicked atom without changing zoom.
 pivot_anim: ?PivotAnim = null,
-/// Timestamp (`seconds()`) when the rotation pivot cue was last shown.
-pivot_shown_at: ?f64 = null,
 /// True while an orbit, pan, or roll drag is actively held.
 pivot_held: bool = false,
 frame_times: cv.frame_times.FrameTimes = .{},
@@ -296,7 +294,6 @@ pub fn closeDocument(app: *App) void {
     app.last_room_center = null;
     app.pan_depth = null;
     app.pivot_anim = null;
-    app.pivot_shown_at = null;
     app.pivot_held = false;
     app.unlockRotation();
 }
@@ -653,9 +650,7 @@ pub fn update(app: *App) void {
     find_mod.update(app);
 
     const d = &(app.doc orelse return);
-    const now = app.seconds();
-    app.stepPivotAnim(now);
-    if (!app.pivot_held and app.pivot_shown_at != null and app.pivotAlpha(now) <= 0) app.pivot_shown_at = null;
+    app.stepPivotAnim(app.seconds());
     app.advancePlayback();
     d.stream.request(d.current);
     app.pullFrame();
@@ -671,38 +666,20 @@ const PivotAnim = struct {
     const duration: f64 = 0.18;
 };
 
-pub const pivot_hold_seconds: f64 = 0.15;
-pub const pivot_fade_seconds: f64 = 0.45;
-
 /// True when any short visual fade or camera glide needs ~60 fps redraws while idle.
 pub fn animating(app: *const App) bool {
-    const now = app.seconds();
-    return app.messages.fading(now) or app.pivot_anim != null or (!app.pivot_held and app.pivotAlpha(now) > 0);
+    return app.messages.fading(app.seconds()) or app.pivot_anim != null;
 }
 
-/// Opacity in [0, 1] of the rotation-pivot crosshair at `now` seconds.
-pub fn pivotAlpha(app: *const App, now: f64) f32 {
-    if (app.doc == null) return 0;
-    if (app.pivot_held) return 1;
-    const shown = app.pivot_shown_at orelse return 0;
-    const age = now - shown;
-    if (age < pivot_hold_seconds) return 1;
-    const u = (age - pivot_hold_seconds) / pivot_fade_seconds;
-    if (u >= 1) return 0;
-    const t: f32 = @floatCast(1 - u);
-    return t * t * (3 - 2 * t);
-}
-
-fn showPivot(app: *App, held: bool) void {
-    app.pivot_shown_at = app.seconds();
-    if (held) app.pivot_held = true;
+/// True while the rotation-pivot crosshair should be drawn.
+pub fn showPivotCue(app: *const App) bool {
+    return app.doc != null and (app.pivot_held or app.pivot_anim != null);
 }
 
 fn stepPivotAnim(app: *App, now: f64) void {
     const a = app.pivot_anim orelse return;
     if (now >= a.started + PivotAnim.duration) {
         app.camera.target = a.to;
-        app.pivot_shown_at = now;
         app.pivot_anim = null;
         return;
     }
@@ -710,7 +687,6 @@ fn stepPivotAnim(app: *App, now: f64) void {
     const inv = 1 - u;
     const ease: f32 = @floatCast(1 - inv * inv * inv);
     app.camera.target = a.from + (a.to - a.from) * cv.math.splat(ease);
-    app.pivot_shown_at = now;
 }
 
 fn focusPivot(app: *App, target: Vec3, now: f64) void {
@@ -720,7 +696,6 @@ fn focusPivot(app: *App, target: Vec3, now: f64) void {
     } else {
         app.pivot_anim = .{ .from = app.camera.target, .to = target, .started = now };
     }
-    app.pivot_shown_at = now;
     app.pivot_held = false;
 }
 
@@ -1267,19 +1242,19 @@ pub fn handleEvent(app: *App, ev: *const c.SDL_Event, want_mouse: bool, want_key
                 var h: c_int = 0;
                 _ = c.SDL_GetWindowSize(app.window, null, &h);
                 app.camera.panAtDepth(m.xrel, m.yrel, @floatFromInt(h), depth);
-                app.showPivot(true);
+                app.pivot_held = true;
                 const k = if (app.camera.distance > 0) depth / app.camera.distance else 1;
                 dispatch_mod.echo(app, .{ .pan = .{ .dx = m.xrel * k, .dy = m.yrel * k } }, true);
             } else if (left) {
                 app.pan_depth = null;
                 app.camera.orbit(m.xrel, m.yrel);
-                if (app.press == null or app.press.?.moved >= 5) app.showPivot(true);
+                if (app.press == null or app.press.?.moved >= 5) app.pivot_held = true;
                 dispatch_mod.echo(app, .{ .orbit = .{ .dx = m.xrel, .dy = m.yrel } }, true);
             } else if (right) {
                 app.pan_depth = null;
                 app.camera.roll(m.xrel);
                 app.camera.dragZoom(m.yrel);
-                app.showPivot(true);
+                app.pivot_held = true;
             } else {
                 app.pan_depth = null;
                 app.pivot_held = false;
@@ -8790,13 +8765,14 @@ test "dragging the timeline or opening panels shifts the camera live and returns
     try std.testing.expectApproxEqAbs(shift0[1], t.app.camera.shift[1], 1e-5);
 }
 
-test "double-click atom glides pivot without changing zoom, pivot cue fades, and pan depth matches hit" {
+test "double-click atom glides pivot without changing zoom, pivot cue disappears immediately, and pan depth matches hit" {
     var t: TestApp = try .init(1);
     defer t.deinit();
     try t.settle();
     t.app.fitCamera();
     const dist_before = t.app.camera.distance;
     const rot_before = t.app.camera.rotation;
+    try expect(!t.app.showPivotCue());
 
     // Project atom 2 (at z = 2, off-centre from target at z = 1).
     const pos = t.app.drawnPositions().?;
@@ -8810,30 +8786,27 @@ test "double-click atom glides pivot without changing zoom, pivot cue fades, and
     // Double-click atom 2: starts smooth pivot glide without altering zoom or rotation.
     t.app.clickAt(at.x, at.y, 2);
     try expect(t.app.pivot_anim != null);
+    try expect(t.app.showPivotCue());
     const t0 = t.app.pivot_anim.?.started;
     try std.testing.expectEqual(dist_before, t.app.camera.distance);
     try std.testing.expectEqual(rot_before, t.app.camera.rotation);
-    try std.testing.expectEqual(@as(f32, 1), t.app.pivotAlpha(t0));
 
     // Halfway through the glide, target is strictly between start and atom 2.
     t.app.stepPivotAnim(t0 + PivotAnim.duration * 0.5);
     try expect(t.app.pivot_anim != null);
+    try expect(t.app.showPivotCue());
     try expect(cv.math.length(t.app.camera.target - pos[2]) > 0.05);
 
-    // At the end of the glide, target arrives cleanly at pos[2].
-    const t_done = t0 + PivotAnim.duration;
-    t.app.stepPivotAnim(t_done);
+    // At the end of the glide, target arrives cleanly at pos[2] and the cue hides immediately.
+    t.app.stepPivotAnim(t0 + PivotAnim.duration);
     try expect(t.app.pivot_anim == null);
+    try expect(!t.app.showPivotCue());
     try expect(cv.math.length(t.app.camera.target - pos[2]) < 1e-5);
     try std.testing.expectEqual(dist_before, t.app.camera.distance);
 
-    // Pivot cue holds briefly, fades smoothly, then reaches zero.
-    try std.testing.expectEqual(@as(f32, 1), t.app.pivotAlpha(t_done + pivot_hold_seconds * 0.5));
-    const mid_fade = t.app.pivotAlpha(t_done + pivot_hold_seconds + pivot_fade_seconds * 0.5);
-    try expect(mid_fade > 0.1 and mid_fade < 0.9);
-    try std.testing.expectEqual(@as(f32, 0), t.app.pivotAlpha(t_done + pivot_hold_seconds + pivot_fade_seconds + 0.01));
-
-    // Holding a drag keeps the cue visible regardless of timestamp.
+    // Holding a drag shows the cue; releasing hides it immediately.
     t.app.pivot_held = true;
-    try std.testing.expectEqual(@as(f32, 1), t.app.pivotAlpha(t_done + 100));
+    try expect(t.app.showPivotCue());
+    t.app.pivot_held = false;
+    try expect(!t.app.showPivotCue());
 }

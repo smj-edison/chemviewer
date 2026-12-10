@@ -341,10 +341,9 @@ fn atomCircle(app: *App, proj: App.ScreenProjector, p: cv.math.Vec3, z: u8, col:
 }
 
 /// Subtle ring + crosshair drawn at `camera.target` while orbiting, panning, or
-/// recentering the pivot, fading smoothly after release.
+/// recentering the pivot; disappears immediately on release.
 pub fn pivotCue(app: *const App) void {
-    const alpha = app.pivotAlpha(app.seconds());
-    if (alpha <= 0) return;
+    if (!app.showPivotCue()) return;
     const at = app.screenProjector().toScreen(app.camera.target) orelse return;
     const dl = c.igGetBackgroundDrawList_Nil();
     const fs = c.igGetFontSize();
@@ -352,11 +351,11 @@ pub fn pivotCue(app: *const App) void {
     const tick_in = r + 1.5;
     const tick_out = r + fs * 0.35;
     const ac = app.style.theme.accent();
-    const fg = ui.rgba(ac[0], ac[1], ac[2], 0.8 * alpha);
+    const fg = ui.rgba(ac[0], ac[1], ac[2], 0.8);
     const halo = if (app.style.theme == .dark)
-        ui.rgba(0, 0, 0, 0.45 * alpha)
+        ui.rgba(0, 0, 0, 0.45)
     else
-        ui.rgba(1, 1, 1, 0.65 * alpha);
+        ui.rgba(1, 1, 1, 0.65);
     const dirs = [_][2]f32{ .{ 1, 0 }, .{ -1, 0 }, .{ 0, 1 }, .{ 0, -1 } };
     // Halo pass for contrast over both bright and dark atoms/backdrops.
     c.ImDrawList_AddCircle(dl, at, r, halo, 24, 3.5, 0);

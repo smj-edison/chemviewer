@@ -276,7 +276,8 @@ something is picked up.
   Same goes for the other windows.
   *Done 2026-12-10: live viewport shifting (`App.trackPanelRoom`) tracks timeline/panel drags and toggles;
   grab-point panning (`Camera.panAtDepth`) locks the grabbed atom/bond depth 1:1 to the cursor;
-  a subtle fading pivot crosshair (`measure.pivotCue`) shows `camera.target` while orbiting/panning/recentering;
+  a subtle pivot crosshair (`measure.pivotCue`) shows `camera.target` while orbiting/panning/recentering
+  and disappears immediately on release;
   double-clicking an atom smoothly glides the rotation pivot onto it without changing zoom.*
 - [x] Shrinking should stop if there's no more room, not scroll more at the bottom.
   *Done 2026-12-10: clamped drag-scroll tracking (`layout.dragScroll`) to the dragged slot's actual clamped height so shrinking stops scrolling once `Slot.least` is reached; single-plot panel shrink stops at `Slot.least` without scrolling; disabled child scrollbars when content fits.*
